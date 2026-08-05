@@ -14,6 +14,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 from app.services.speech_service import speech_service
 from app.services.gemini_service import gemini_service
 from app.services.voice_service import voice_service
+from app.services.voice_assistant_manager import voice_assistant_manager
 from app.database import get_database
 from app.config import settings
 from app.models.voice_call import (
@@ -46,7 +47,8 @@ class VoiceCallManager:
             "conversation_history": [],
             "language": "auto",
             "is_emergency": False,
-            "audio_buffer": b""
+            "audio_buffer": b"",
+            "mode": "assistant"
         }
         
         active_connections[session_id] = websocket
@@ -157,7 +159,8 @@ call_manager = VoiceCallManager()
 @router.websocket("/stream")
 async def voice_stream_websocket(
     websocket: WebSocket,
-    user_id: str = Query(..., description="User ID for the voice call")
+    user_id: str = Query(..., description="User ID for the voice call"),
+    mode: str = Query(default="assistant", description="Voice mode: emergency or assistant")
 ):
     """
     WebSocket endpoint for real-time voice streaming
@@ -171,6 +174,8 @@ async def voice_stream_websocket(
     try:
         # Create call session
         session_id = await call_manager.create_session(user_id, websocket)
+        if session_id in call_manager.sessions:
+            call_manager.sessions[session_id]["mode"] = mode if mode in {"emergency", "assistant"} else "assistant"
         
         # Send welcome message
         await websocket.send_json({
@@ -322,13 +327,20 @@ async def generate_and_stream_response(session_id: str, user_message: str, webso
         
         conversation_history = session["conversation_history"]
         
-        # Generate streaming text response
+        mode = session.get("mode", "assistant")
+        prompt = voice_assistant_manager.build_prompt(
+            user_message,
+            mode=mode,
+            session_context=session.get("session_context"),
+            persona=session.get("persona"),
+        )
+
         full_response = ""
         
         await websocket.send_json({"type": "ai_thinking"})
         
         async for text_chunk in gemini_service.generate_streaming_response(
-            user_message, 
+            prompt,
             conversation_history
         ):
             full_response += text_chunk

@@ -1,5 +1,6 @@
 import logging
 import base64
+import os
 import httpx
 from app.config import settings
 
@@ -9,6 +10,13 @@ try:
     EDGE_TTS_AVAILABLE = True
 except ImportError:
     EDGE_TTS_AVAILABLE = False
+
+# Optional Google Cloud Speech synthesis
+try:
+    from google.cloud import texttospeech
+    GOOGLE_TTS_AVAILABLE = True
+except ImportError:
+    GOOGLE_TTS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -121,21 +129,93 @@ class VoiceService:
             logger.error(f"Failed to generate speech using edge-tts: {e}")
             return b""
 
-    async def text_to_speech(self, text: str, voice_type: str = "female") -> bytes:
-        """
-        Synthesizes text into high-quality speech audio.
-        1. Tries Groq TTS if GROQ_API_KEY is configured.
-        2. Tries ElevenLabs if API key is provided and valid.
-        3. Automatically falls back to Microsoft Edge Neural TTS (Indian English accent).
-        """
-        groq_audio = await self._generate_groq_tts(text, voice_type)
-        if groq_audio:
-            return groq_audio
+    async def _generate_google_tts(self, text: str, voice_type: str, language: str = "auto") -> bytes:
+        """Generate speech with Google Cloud Text-to-Speech for clearer Hindi/Marathi output."""
+        if not GOOGLE_TTS_AVAILABLE:
+            logger.warning("google-cloud-texttospeech is not installed")
+            return b""
 
-        has_elevenlabs_key = bool(self.elevenlabs_api_key and "your_elevenlabs_api_key" not in self.elevenlabs_api_key)
+        if not os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
+            logger.warning("GOOGLE_APPLICATION_CREDENTIALS is not set")
+            return b""
+
+        try:
+            client = texttospeech.TextToSpeechClient()
+            input_text = texttospeech.SynthesisInput(text=text)
+
+            language_code = settings.GOOGLE_TTS_LANGUAGE
+            if language == "auto":
+                lang = "hi-IN" if any(ord(c) >= 0x0900 and ord(c) <= 0x097F for c in text) else "en-IN"
+            else:
+                lang = language
+
+            voice_name = "hi-IN-SwaraNeural"
+            if "mr" in lang.lower() or "marathi" in text.lower():
+                voice_name = "mr-IN-AarohiNeural"
+            elif "hi" in lang.lower() or "hindi" in text.lower():
+                voice_name = "hi-IN-SwaraNeural"
+            else:
+                voice_name = "en-IN-NeerjaNeural"
+
+            voice = texttospeech.VoiceSelectionParams(
+                language_code=lang,
+                name=voice_name,
+            )
+            audio_config = texttospeech.AudioConfig(
+                audio_encoding=texttospeech.AudioEncoding.LINEAR16,
+            )
+            response = client.synthesize_speech(
+                request={"input": input_text, "voice": voice, "audio_config": audio_config}
+            )
+            return response.audio_content
+        except Exception as e:
+            logger.warning(f"Google TTS failed: {e}")
+            return b""
+
+    async def text_to_speech(self, text: str, voice_type: str = "female", language: str = "auto") -> bytes:
+        """
+        Synthesizes text into high-quality speech audio with best Indian language support.
+        Priority: Google Cloud TTS (best for natural Hindi/Marathi) > Edge TTS > Groq TTS > ElevenLabs
+        """
+
+        # PRIORITY 1: Google Cloud TTS - Best for Hindi/Marathi naturalness
+        if GOOGLE_TTS_AVAILABLE and os.getenv("GOOGLE_APPLICATION_CREDENTIALS"):
+            logger.info("Trying Google Cloud TTS")
+            google_audio = await self._generate_google_tts(text, voice_type, language)
+            if google_audio and len(google_audio) > 1000:
+                logger.info(f"Google TTS success: {len(google_audio)} bytes")
+                return google_audio
+            logger.warning("Google TTS failed or returned empty audio")
+
+        # PRIORITY 2: Microsoft Edge TTS - FREE and good for Indian languages
+        if EDGE_TTS_AVAILABLE:
+            logger.info("Using Edge TTS (best for Indian languages)")
+            audio_bytes = await self._generate_edge_tts(text, voice_type)
+            if audio_bytes and len(audio_bytes) > 1000:  # Verify audio is valid
+                logger.info(f"Edge TTS success: {len(audio_bytes)} bytes")
+                return audio_bytes
+            logger.warning("Edge TTS returned empty/invalid audio")
+        else:
+            logger.warning("edge-tts not installed. Install: pip install edge-tts")
         
-        # If ElevenLabs API Key is present, attempt to use it
+        # PRIORITY 3: Groq TTS - Fast but English-only
+        if self.groq_api_key:
+            logger.info("Trying Groq TTS as fallback")
+            groq_audio = await self._generate_groq_tts(text, voice_type)
+            if groq_audio and len(groq_audio) > 1000:
+                logger.info(f"Groq TTS success: {len(groq_audio)} bytes")
+                return groq_audio
+            logger.warning("Groq TTS failed or returned empty audio")
+        
+        # PRIORITY 4: ElevenLabs - Premium (if key provided)
+        has_elevenlabs_key = bool(
+            self.elevenlabs_api_key and 
+            "your_elevenlabs_api_key" not in self.elevenlabs_api_key and
+            len(self.elevenlabs_api_key) > 20
+        )
+        
         if has_elevenlabs_key:
+            logger.info("Trying ElevenLabs TTS as last resort")
             voice_id = ELEVENLABS_VOICES.get(voice_type.lower(), ELEVENLABS_VOICES["female"])
             clean_text = text.replace("**", "").replace("*", "").replace("`", "").replace("#", "")
             url = f"{self.base_url}/text-to-speech/{voice_id}"
@@ -154,24 +234,17 @@ class VoiceService:
 
             try:
                 async with httpx.AsyncClient(timeout=30.0) as client:
-                    logger.info(f"Attempting ElevenLabs TTS for voice: {voice_id}")
                     response = await client.post(url, json=data, headers=headers)
                     if response.status_code == 200:
-                        logger.info("ElevenLabs audio generation successful.")
+                        logger.info(f"ElevenLabs TTS success: {len(response.content)} bytes")
                         return response.content
                     else:
-                        logger.warning(f"ElevenLabs failed ({response.status_code}). Falling back to free Edge-TTS.")
+                        logger.warning(f"ElevenLabs failed: {response.status_code}")
             except Exception as e:
-                logger.warning(f"Failed to call ElevenLabs API: {e}. Falling back to free Edge-TTS.")
+                logger.error(f"ElevenLabs API error: {e}")
 
-        # Fallback to 100% free Microsoft Edge Neural TTS (with premium Indian accent)
-        if EDGE_TTS_AVAILABLE:
-            audio_bytes = await self._generate_edge_tts(text, voice_type)
-            if audio_bytes:
-                return audio_bytes
-
-        # Absolute fallback: return empty bytes
-        logger.error("All speech synthesis services failed.")
+        # All methods failed
+        logger.error("❌ ALL TTS services failed. No audio generated.")
         return b""
 
 voice_service = VoiceService()

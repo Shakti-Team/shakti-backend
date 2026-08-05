@@ -280,7 +280,8 @@ class GeminiService:
 
     async def generate_response(self, prompt: str, chat_history: list = None) -> str:
         """
-        Generates response using Groq LLaMA or Gemini.
+        Generates response using Groq LLaMA (Primary) or Gemini (Fallback).
+        Groq is MUCH FASTER for voice conversations.
         """
         # Handle special commands first
         cmd_reply = self._handle_special_commands(prompt)
@@ -289,18 +290,22 @@ class GeminiService:
 
         system_instruction = f"{SYSTEM_INSTRUCTION}\n\nEmergency Numbers Reference:\n{str(emergency_numbers)}\nStatic Resources Reference:\n{str(RESOURCES)}"
 
-        # 1. Try Groq LLaMA if key is present
+        # 1. PRIORITY: Try Groq LLaMA (FASTEST - Best for voice)
         if self.groq_api_key and self.groq_api_key.strip():
             try:
+                logger.info("Using Groq LLaMA (fastest for voice)")
                 reply = await self._call_groq_api(prompt, chat_history, system_instruction)
                 if reply and reply.strip():
+                    logger.info(f"Groq LLaMA response: {len(reply)} chars")
                     return reply
+                logger.warning("Groq returned empty response")
             except Exception as e:
                 logger.error(f"Error calling Groq API: {e}. Falling back to Gemini.")
 
-        # 2. Try Gemini
+        # 2. FALLBACK: Try Gemini
         if self.initialized:
             try:
+                logger.info("Using Gemini AI (fallback)")
                 model = genai.GenerativeModel(
                     model_name="gemini-1.5-flash",
                     system_instruction=system_instruction
@@ -315,11 +320,13 @@ class GeminiService:
                 contents.append({"role": "user", "parts": [prompt]})
                 
                 response = model.generate_content(contents)
+                logger.info(f"Gemini response: {len(response.text)} chars")
                 return response.text
             except Exception as e:
                 logger.error(f"Error calling Gemini API: {e}")
 
         # 3. Fallback safety reply if everything else fails
+        logger.error("❌ Both Groq and Gemini failed")
         return self._fallback_safety_reply(prompt)
 
     def _fallback_safety_reply(self, prompt: str) -> str:

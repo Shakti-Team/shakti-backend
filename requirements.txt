@@ -13,3 +13,8 @@ python-multipart>=0.0.9
 jinja2>=3.1.4
 edge-tts>=6.1.12
 SpeechRecognition>=3.10.0
+google-cloud-texttospeech>=2.5.0
+
+# For live voice chat (optional)
+pyaudio>=0.2.13
+pydub>=0.25.1

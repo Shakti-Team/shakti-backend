@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     GROQ_STT_MODEL: str = Field(default="whisper-large-v3")
     ELEVENLABS_API_KEY: str = Field(default="")
     ELEVENLABS_VOICE_ID: str = Field(default="21m00Tcm4TlvDq8ikWAM")  # Default to Rachel
+    GOOGLE_APPLICATION_CREDENTIALS: str = Field(default="")
+    GOOGLE_TTS_LANGUAGE: str = Field(default="hi-IN")
 
     # Cloudflare R2 Config
     R2_ACCESS_KEY_ID: str = Field(default="")

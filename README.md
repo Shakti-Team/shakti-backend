@@ -274,6 +274,31 @@ This will:
 - ✅ Test emergency detection
 - ✅ Verify audio generation
 
+### 🎤 **Live Voice Chat (NEW!)**
+
+**Talk to AI with your microphone!**
+
+```bash
+# Install dependencies (Windows)
+install_live_voice.bat
+
+# Or manually
+pip install pipwin
+pipwin install pyaudio
+pip install pydub websockets
+
+# Run live chat
+python live_voice_chat.py
+```
+
+**Features:**
+- 🎤 Speak into microphone (Hindi/English/Marathi)
+- 🤖 AI transcribes and responds
+- 🔊 Hear AI voice response
+- 🚨 Real-time emergency detection
+
+**See:** [LIVE_VOICE_CHAT_SETUP.md](shakti-backend/LIVE_VOICE_CHAT_SETUP.md) for detailed setup
+
 ### Manual WebSocket Testing
 ```bash
 # Install wscat
@@ -573,6 +598,8 @@ For issues or questions:
 **Version:** 2.0.0 (with Voice Assistant)  
 **Last Updated:** August 2, 2026  
 **Maintained by:** Shakti Safety Team
-#   s h a k t i - b a c k e n d  
- #   s h a k t i - b a c k e n d  
+#   s h a k t i - b a c k e n d 
+ 
+ #   s h a k t i - b a c k e n d 
+ 
  

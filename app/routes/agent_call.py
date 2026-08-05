@@ -5,6 +5,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
 from pydantic import BaseModel
 from app.services.gemini_service import gemini_service
 from app.services.voice_service import voice_service
+from app.services.voice_assistant_manager import voice_assistant_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent-call", tags=["AI Agent Call"])
@@ -13,25 +14,26 @@ class CallTurnRequest(BaseModel):
     message: str
     user_id: str = "anonymous"
     voice_type: str = "female"  # 'female' or 'male'
+    mode: str = "assistant"
+    persona: str | None = None
+    session_context: str | None = None
 
 class CallTurnResponse(BaseModel):
     reply: str
     audio_base64: str  # Base64 encoded audio bytes
 
-# Specialized prompt for live voice assistant
-CALL_AGENT_SYSTEM_PROMPT = """
-You are Shakti, a best-in-class live AI voice assistant.
-By default, act like a normal friendly voice chatbot: conversational, smart, warm, and useful, like Gemini Voice Assistant.
-Do not make every response about safety. Answer normal questions normally.
-
-Rules:
-1. Tone: Highly conversational, human-like, warm, and natural. If the user speaks casually, reply casually. If they ask facts, answer clearly.
-2. Plain spoken text only. Do not use markdown, asterisks, bullets, numbering, or headers because this reply is read aloud by TTS.
-3. Keep voice replies concise by default, around one to four spoken sentences. If the user asks for detail, give a clear explanation in smooth prose.
-4. Reply in the language the user speaks: Hindi, Hinglish, English, Marathi, or whatever they use.
-5. Switch into safety/emergency mode only when the user clearly says they are unsafe, being followed, threatened, harassed, chased, scared, in danger, or says SOS, emergency, or I need help.
-6. In emergency mode, be short and calm. Tell them to call 112 if immediate danger, move to a public well-lit place, share live location with a trusted contact, and keep evidence if safe.
-"""
+def _build_contextual_prompt(message: str, mode: str = "assistant", persona: str | None = None, session_context: str | None = None) -> str:
+    base_prompt = voice_assistant_manager.build_prompt(
+        message,
+        mode=mode,
+        persona=persona,
+        session_context=session_context,
+    )
+    return (
+        f"{base_prompt}\n\n"
+        "Reply only as spoken text. No markdown, bullets, or headers.\n"
+        "Reply in the same language as the user."
+    )
 
 @router.post("/turn", response_model=CallTurnResponse)
 async def call_turn(request: CallTurnRequest):
@@ -41,10 +43,14 @@ async def call_turn(request: CallTurnRequest):
     and returns text + base64 audio.
     Supports voice_type: 'female' or 'male'.
     """
-    # Build prompt with caller instructions
-    contextual_prompt = f"{CALL_AGENT_SYSTEM_PROMPT}\nUser said: {request.message}"
+    mode = "emergency" if request.mode == "emergency" else "assistant"
+    contextual_prompt = _build_contextual_prompt(
+        request.message,
+        mode=mode,
+        persona=request.persona,
+        session_context=request.session_context,
+    )
     
-    # Query Gemini
     reply = await gemini_service.generate_response(contextual_prompt)
     
     # Generate ElevenLabs TTS audio based on requested voice_type
@@ -71,10 +77,9 @@ async def call_websocket(websocket: WebSocket):
     logger.info("Call WebSocket connection opened.")
     
     try:
-        # Default voice_type
         voice_type = "female"
+        mode = "assistant"
         
-        # Send initial welcome speech
         welcome_msg = "Hello, I am on the line. I'm tracking your location and listening. How can I help you?"
         welcome_audio = await voice_service.text_to_speech(welcome_msg, voice_type=voice_type)
         welcome_audio_b64 = base64.b64encode(welcome_audio).decode("utf-8") if welcome_audio else ""
@@ -90,14 +95,18 @@ async def call_websocket(websocket: WebSocket):
             try:
                 payload = json.loads(data)
                 user_msg = payload.get("content", "")
-                # Read dynamic voice_type from payload if provided
                 voice_type = payload.get("voice_type", "female")
+                mode = payload.get("mode", "assistant")
+                persona = payload.get("persona")
+                session_context = payload.get("session_context")
                 
-                # Check message type
                 if payload.get("type") == "user_speech" and user_msg:
-                    contextual_prompt = f"{CALL_AGENT_SYSTEM_PROMPT}\nUser said: {user_msg}"
-                    
-                    # Generate response
+                    contextual_prompt = _build_contextual_prompt(
+                        user_msg,
+                        mode=mode,
+                        persona=persona,
+                        session_context=session_context,
+                    )
                     reply = await gemini_service.generate_response(contextual_prompt)
                     
                     # Generate Voice
