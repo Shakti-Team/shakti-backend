@@ -5,8 +5,10 @@ from fastapi import File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import connect_to_mongo, close_mongo_connection
-from app.routes import chatbot, voice, agent_call, evidence, alerts, community, voice_stream
+from app.routes import chatbot, voice, agent_call, evidence, alerts, community, voice_stream, social, ws, location, social_chat, friends, chat_api
 from app.services.gemini_service import gemini_service
+import socketio
+from app.services.chat_socket import sio
 
 
 # Setup Logging
@@ -57,6 +59,12 @@ app.include_router(agent_call.router)
 app.include_router(evidence.router)
 app.include_router(alerts.router)
 app.include_router(community.router)
+app.include_router(social.router)
+app.include_router(ws.router)
+app.include_router(location.router)
+app.include_router(social_chat.router)
+app.include_router(friends.router)
+app.include_router(chat_api.router)
 
 
 # Create local uploads folder if it doesn't exist
@@ -66,6 +74,11 @@ if not os.path.exists(UPLOAD_DIR):
 
 # Mount local uploads directory to serve files statically
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+
+# Mount Socket.IO App
+socket_app = socketio.ASGIApp(sio)
+app.mount("/", socket_app)  # Mount at root so /socket.io path works natively
+
 
 @app.get("/", tags=["Health"])
 async def root_health_check():
