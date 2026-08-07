@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Shakti Chat Web Tester</title>
+    <!-- Add Socket.IO Client -->
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background: #f8fafc; }
+        .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); margin-bottom: 20px; }
+        input, button { padding: 10px; margin: 5px 0; border-radius: 6px; border: 1px solid #cbd5e1; }
+        button { background: #2563eb; color: white; border: none; cursor: pointer; font-weight: bold; }
+        button:hover { background: #1d4ed8; }
+        #chatBox { height: 300px; overflow-y: auto; border: 1px solid #e2e8f0; padding: 10px; border-radius: 8px; background: #f1f5f9; margin-bottom: 10px;}
+        .msg { margin-bottom: 8px; padding: 8px 12px; border-radius: 16px; display: inline-block; clear: both;}
+        .msg.me { background: #2563eb; color: white; float: right; border-bottom-right-radius: 4px; }
+        .msg.other { background: white; color: black; border: 1px solid #e2e8f0; float: left; border-bottom-left-radius: 4px; }
+        .clearfix::after { content: ""; clear: both; display: table; }
+    </style>
+</head>
+<body>
+
+    <h2>🤖 Shakti Web Tester (Mock User)</h2>
+    <p>Use this page to act as a second user and test Friend Requests & Chatting.</p>
+
+    <div class="card">
+        <h3>1. Authentication (Mock)</h3>
+        <input type="text" id="token" placeholder="Enter Mock JWT Token (e.g., test_token)" style="width: 100%;">
+        <button onclick="setAuth()">Save Token</button>
+    </div>
+
+    <div class="card">
+        <h3>2. Send a Friend Request to Main App</h3>
+        <input type="text" id="friendId" placeholder="User ID of the Main App Account" style="width: 100%;">
+        <button onclick="sendFriendRequest()">Send Request</button>
+        <p style="font-size: 12px; color: #64748b;">(Check the Flutter app to see the request appear in the top horizontal list!)</p>
+    </div>
+
+    <div class="card">
+        <h3>3. Live Chat Testing</h3>
+        <input type="text" id="roomId" placeholder="Room ID (from Backend)" style="width: 100%;">
+        <button onclick="connectSocket()">Connect to Chat Room</button>
+        <button onclick="shareLiveLocation()" style="background: #10b981;">📍 Share Fake Location</button>
+
+        <div id="chatBox" class="clearfix"></div>
+        <div style="display: flex; gap: 10px;">
+            <input type="text" id="messageInput" placeholder="Type a message..." style="flex: 1;" onkeypress="if(event.key === 'Enter') sendMessage()">
+            <button onclick="sendMessage()">Send</button>
+        </div>
+        <p id="typingIndicator" style="font-size: 12px; color: #2563eb; height: 16px;"></p>
+    </div>
+
+    <script>
+        let socket;
+        let jwtToken = "mock_web_token_123"; // default mock token
+        let myMockUserId = "web_user_999"; 
+
+        document.getElementById('token').value = jwtToken;
+
+        function setAuth() {
+            jwtToken = document.getElementById('token').value;
+            alert("Token saved!");
+        }
+
+        // --- HTTP API ---
+        async function sendFriendRequest() {
+            const targetId = document.getElementById('friendId').value;
+            if(!targetId) return alert("Enter target user ID!");
+            
+            try {
+                // Adjust to your actual FastAPI backend URL if different
+                const res = await fetch("http://127.0.0.1:8000/api/friends/request", {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Authorization": `Bearer ${jwtToken}`
+                    },
+                    body: JSON.stringify({ to_user_id: targetId })
+                });
+                
+                if (res.ok) {
+                    alert("✅ Friend Request Sent! Check the Flutter app.");
+                } else {
+                    alert("Failed to send request. Is backend running and endpoint correct?");
+                }
+            } catch (e) {
+                alert("Error sending request: " + e.message);
+            }
+        }
+
+        // --- Socket.IO ---
+        function connectSocket() {
+            const roomId = document.getElementById('roomId').value;
+            if(!roomId) return alert("Enter a Room ID!");
+
+            if(socket) socket.disconnect();
+
+            socket = io("http://127.0.0.1:8000", {
+                transports: ['websocket'],
+                query: { token: jwtToken }
+            });
+
+            socket.on('connect', () => {
+                console.log("Socket Connected");
+                socket.emit('join_room', { room_id: roomId });
+                appendMsg("System", "Connected to room: " + roomId, 'other');
+            });
+
+            socket.on('receive_message', (data) => {
+                if(data.sender_id !== myMockUserId) {
+                    appendMsg("App User", data.message, 'other');
+                }
+            });
+
+            socket.on('typing_status', (data) => {
+                const indicator = document.getElementById('typingIndicator');
+                if (data.typing) {
+                    indicator.innerText = "App User is typing...";
+                } else {
+                    indicator.innerText = "";
+                }
+            });
+            
+            socket.on('location_update', (data) => {
+                appendMsg("System", `📍 App User shared location: ${data.latitude}, ${data.longitude}`, 'other');
+            });
+        }
+
+        function sendMessage() {
+            if(!socket) return alert("Connect to chat first!");
+            const input = document.getElementById('messageInput');
+            const msg = input.value.trim();
+            const roomId = document.getElementById('roomId').value;
+            
+            if(msg) {
+                socket.emit('send_message', {
+                    room_id: roomId,
+                    message: msg,
+                    sender_id: myMockUserId
+                });
+                appendMsg("You", msg, 'me');
+                input.value = '';
+            }
+        }
+        
+        function shareLiveLocation() {
+            if(!socket) return alert("Connect to chat first!");
+            const roomId = document.getElementById('roomId').value;
+            socket.emit('share_location', {
+                room_id: roomId,
+                latitude: 19.0760,
+                longitude: 72.8777,
+                accuracy: 10
+            });
+            appendMsg("You", "📍 Shared location (Mumbai)", 'me');
+        }
+
+        function appendMsg(sender, text, type) {
+            const box = document.getElementById('chatBox');
+            const div = document.createElement('div');
+            div.className = 'clearfix';
+            div.innerHTML = `<div class="msg ${type}"><strong>${sender}:</strong> ${text}</div>`;
+            box.appendChild(div);
+            box.scrollTop = box.scrollHeight;
+        }
+        
+        // Typing indicator trigger
+        document.getElementById('messageInput').addEventListener('input', (e) => {
+            if(!socket) return;
+            const roomId = document.getElementById('roomId').value;
+            socket.emit('typing', { room_id: roomId, typing: e.target.value.length > 0 });
+        });
+    </script>
+</body>
+</html>
