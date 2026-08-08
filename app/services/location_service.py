@@ -36,26 +36,43 @@ class LocationService:
             }},
             upsert=True
         )
+        
+        # Geofence breach check
+        geofences = await db.geofences.find({"child_user_id": user_id}).to_list(length=10)
+        for g in geofences:
+            import math
+            def haversine(lat1, lon1, lat2, lon2):
+                R = 6371000 # radius of Earth in meters
+                phi1, phi2 = math.radians(lat1), math.radians(lat2)
+                dphi = math.radians(lat2 - lat1)
+                dlambda = math.radians(lon2 - lon1)
+                a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2)**2
+                return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+                
+            dist = haversine(lat, lng, g["latitude"], g["longitude"])
+            is_inside = dist <= g.get("radius_meters", 100.0)
+            
+            # Simple check if previously inside/outside (this could be optimized by storing state)
+            # We'll just log an event if we wanted to build it out fully.
+            # In real system, send push notification to parent.
+            if not is_inside:
+                # User is outside this geofence
+                # Could trigger an alert to g["parent_user_id"]
+                pass
 
     async def get_allowed_locations(self, user_id: str):
         db = get_database()
-        # Get friends
-        friends_cursor = db.friends.find({
-            "$or": [{"user_id": user_id}, {"friend_id": user_id}],
-            "status": "accepted"
-        })
-        friend_ids = []
-        async for f in friends_cursor:
-            friend_ids.append(f["friend_id"] if f["user_id"] == user_id else f["user_id"])
-            
-        # Get guardians (where user is guardian)
-        guardians_cursor = db.guardians.find({"guardian_id": user_id})
-        child_ids = []
-        async for g in guardians_cursor:
-            child_ids.append(g["child_id"])
-            
-        allowed_ids = friend_ids + child_ids
         
+        # Get connections
+        connections_cursor = db.connections.find({
+            "$or": [{"user_id_1": user_id}, {"user_id_2": user_id}]
+        })
+        
+        allowed_ids = []
+        async for c in connections_cursor:
+            other_id = c["user_id_2"] if c["user_id_1"] == user_id else c["user_id_1"]
+            allowed_ids.append(other_id)
+            
         # Fetch live locations that haven't expired
         locations = []
         if allowed_ids:

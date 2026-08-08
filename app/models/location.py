@@ -19,3 +19,18 @@ class LocationHistory(BaseModel):
 
 class LocationShareRequest(BaseModel):
     duration_minutes: int
+
+class Geofence(BaseModel):
+    parent_user_id: str
+    child_user_id: str
+    name: str # e.g. "Home", "College"
+    latitude: float
+    longitude: float
+    radius_meters: float = 100.0
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class GeofenceEvent(BaseModel):
+    geofence_id: str
+    child_user_id: str
+    event_type: str # "enter" or "exit"
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
