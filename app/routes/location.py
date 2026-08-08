@@ -44,3 +44,43 @@ async def get_history(target_id: str, uid: str = Depends(get_current_user)):
         return {"history": history}
     except ValueError as e:
         raise HTTPException(status_code=403, detail=str(e))
+
+class GeofenceCreate(BaseModel):
+    child_user_id: str
+    name: str
+    latitude: float
+    longitude: float
+    radius_meters: float = 100.0
+
+@router.post("/geofences")
+async def create_geofence(req: GeofenceCreate, uid: str = Depends(get_current_user)):
+    # Assuming `location_service.create_geofence` exists or we directly call DB here.
+    # For now, let's implement directly with DB to keep it simple and consistent.
+    from app.database import get_database
+    db = get_database()
+    
+    doc = {
+        "parent_user_id": uid,
+        "child_user_id": req.child_user_id,
+        "name": req.name,
+        "latitude": req.latitude,
+        "longitude": req.longitude,
+        "radius_meters": req.radius_meters,
+        "created_at": __import__("datetime").datetime.utcnow()
+    }
+    
+    res = await db["geofences"].insert_one(doc)
+    return {"status": "success", "geofence_id": str(res.inserted_id)}
+
+@router.get("/geofences/{child_id}")
+async def get_geofences(child_id: str, uid: str = Depends(get_current_user)):
+    from app.database import get_database
+    db = get_database()
+    
+    cursor = db["geofences"].find({"parent_user_id": uid, "child_user_id": child_id})
+    geofences = await cursor.to_list(length=20)
+    
+    for g in geofences:
+        g["_id"] = str(g["_id"])
+        
+    return geofences

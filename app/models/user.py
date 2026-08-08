@@ -12,6 +12,12 @@ class UserBase(BaseModel):
     name: str
     email: EmailStr
     phone_number: Optional[str] = None
+    username: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    gender: Optional[str] = None
+    profile_picture_url: Optional[str] = None
+    is_profile_complete: bool = False
     emergency_contacts: List[EmergencyContact] = Field(default_factory=list)
 
 class UserCreate(UserBase):
@@ -39,6 +45,11 @@ class UserInDB(UserBase):
                 "name": "Jane Doe",
                 "email": "jane@example.com",
                 "phone_number": "+919876543210",
+                "username": "jane_doe_4812",
+                "first_name": "Jane",
+                "last_name": "Doe",
+                "gender": "Female",
+                "is_profile_complete": True,
                 "emergency_contacts": [
                     {
                         "name": "John Doe",

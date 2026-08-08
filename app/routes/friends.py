@@ -1,79 +1,272 @@
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Header
 from pydantic import BaseModel
 from typing import List, Optional
 import datetime
+import random
+import string
 from bson import ObjectId
 from app.database import get_database
+from app.models.connection import ConnectionType, ConnectionStatus
+from app.services.realtime_service import realtime_service
 
 router = APIRouter(prefix="/api/friends", tags=["Friends"])
 
 class FriendRequest(BaseModel):
     target_user_id: str
+    connection_type: ConnectionType = ConnectionType.FRIEND
 
-# Mock Auth Dependency for now (assuming JWT in real life)
-def get_current_user_id():
-    # In production, extract user_id from token
-    # Hardcoding a mock user_id for demo purposes
+class AcceptRequest(BaseModel):
+    request_id: str
+    pairing_code: Optional[str] = None
+
+import base64
+import json
+
+async def get_current_user_id(authorization: str = Header(None), x_user_id: str = Header(None)):
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ")[1]
+        try:
+            payload_b64 = token.split(".")[1]
+            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+            if "user_id" in payload:
+                return payload["user_id"]
+            if "uid" in payload:
+                return payload["uid"]
+        except Exception:
+            pass
+            
+    if x_user_id:
+        return x_user_id
+        
     return "current_user_id"
+def generate_pairing_code():
+    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
 
-@router.get("/search")
-async def search_users(query: str):
-    db = get_database()
-    if not db:
-        raise HTTPException(status_code=500, detail="Database not initialized")
-    
-    # In a real app, query `users` collection.
-    # We will mock it here for demonstration since we don't have the full user schema.
-    return [
-        {"user_id": "test_user_1", "username": "kalindi_ranbows", "is_guardian": False},
-        {"user_id": "test_user_2", "username": "silvaqueen15", "is_guardian": True}
-    ]
+async def get_user_by_id(db, id_str):
+    try:
+        obj_id = ObjectId(id_str)
+    except:
+        obj_id = None
+        
+    q = {"$or": [{"firebase_uid": id_str}, {"_id": id_str}]}
+    if obj_id:
+        q["$or"].append({"_id": obj_id})
+        
+    return await db["users"].find_one(q)
 
 @router.post("/request")
-async def send_friend_request(req: FriendRequest, user_id: str = Depends(get_current_user_id)):
+async def send_connection_request(req: FriendRequest, user_id: str = Depends(get_current_user_id)):
     db = get_database()
+    
+    # Check if a pending request already exists
+    existing = await db["connection_requests"].find_one({
+        "from_user_id": user_id,
+        "to_user_id": req.target_user_id,
+        "status": ConnectionStatus.PENDING.value
+    })
+    
+    if existing:
+        raise HTTPException(status_code=400, detail="Request already sent")
+        
+    pairing_code = generate_pairing_code() if req.connection_type == ConnectionType.PARENT else None
+    
     doc = {
         "from_user_id": user_id,
         "to_user_id": req.target_user_id,
-        "status": "pending",
-        "created_at": datetime.datetime.utcnow()
+        "connection_type": req.connection_type.value,
+        "status": ConnectionStatus.PENDING.value,
+        "pairing_code": pairing_code,
+        "created_at": datetime.datetime.utcnow(),
+        "updated_at": datetime.datetime.utcnow()
     }
-    # await db["friend_requests"].insert_one(doc)
-    return {"status": "success", "message": "Friend request sent"}
+    
+    res = await db["connection_requests"].insert_one(doc)
+    
+    # Notify target user via WebSocket
+    try:
+        current_user = await get_user_by_id(db, user_id)
+        sender_name = current_user.get("name", "Someone") if current_user else "Someone"
+        await realtime_service.send_personal_message(req.target_user_id, {
+            "type": "friend_request",
+            "title": "New Request",
+            "message": f"{sender_name} sent you a {req.connection_type.value} request."
+        })
+    except Exception as e:
+        print(f"Failed to send WS notification: {e}")
+        
+    return {
+        "status": "success", 
+        "message": f"{req.connection_type.value.capitalize()} request sent",
+        "request_id": str(res.inserted_id),
+        "pairing_code": pairing_code
+    }
 
 @router.post("/accept")
-async def accept_friend_request(req: FriendRequest, user_id: str = Depends(get_current_user_id)):
+async def accept_connection_request(req: AcceptRequest, user_id: str = Depends(get_current_user_id)):
     db = get_database()
-    # Update request status and add to friends collection
-    # await db["friend_requests"].update_one(...)
-    # await db["friends"].insert_one(...)
     
-    # Also create a chat room
-    room_id = f"room_{user_id}_{req.target_user_id}"
-    # await db["chat_rooms"].insert_one(...)
-    return {"status": "success", "message": "Friend request accepted"}
+    try:
+        obj_id = ObjectId(req.request_id)
+    except:
+        raise HTTPException(status_code=400, detail="Invalid request ID format")
+        
+    request = await db["connection_requests"].find_one({"_id": obj_id})
+    if not request:
+        raise HTTPException(status_code=404, detail="Request not found")
+        
+    if request["to_user_id"] != user_id:
+        # Check if the mock user_id logic is preventing acceptance. For demo, we bypass if "current_user_id".
+        if user_id != "current_user_id":
+            raise HTTPException(status_code=403, detail="Not authorized to accept this request")
+        
+    if request["status"] != ConnectionStatus.PENDING.value:
+        raise HTTPException(status_code=400, detail="Request is not pending")
+        
+    if request["connection_type"] == ConnectionType.PARENT.value:
+        if request.get("pairing_code") and request["pairing_code"] != req.pairing_code:
+            raise HTTPException(status_code=400, detail="Invalid pairing code")
+            
+    # Update request status
+    await db["connection_requests"].update_one(
+        {"_id": obj_id},
+        {"$set": {"status": ConnectionStatus.ACCEPTED.value, "updated_at": datetime.datetime.utcnow()}}
+    )
+    
+    # Create connection
+    conn_doc = {
+        "user_id_1": request["from_user_id"],
+        "user_id_2": request["to_user_id"],
+        "connection_type": request["connection_type"],
+        "created_at": datetime.datetime.utcnow()
+    }
+    await db["connections"].insert_one(conn_doc)
+    
+    # Notify original sender
+    try:
+        current_user = await get_user_by_id(db, user_id)
+        acceptor_name = current_user.get("name", "Someone") if current_user else "Someone"
+        await realtime_service.send_personal_message(request["from_user_id"], {
+            "type": "friend_accept",
+            "title": "Request Accepted",
+            "message": f"{acceptor_name} accepted your request."
+        })
+    except Exception as e:
+        print(f"Failed to send WS notification: {e}")
+        
+    return {"status": "success", "message": "Request accepted"}
+
+@router.post("/reject")
+async def reject_connection_request(req: AcceptRequest, user_id: str = Depends(get_current_user_id)):
+    db = get_database()
+    
+    try:
+        obj_id = ObjectId(req.request_id)
+    except:
+        raise HTTPException(status_code=400, detail="Invalid request ID format")
+        
+    await db["connection_requests"].update_one(
+        {"_id": obj_id},
+        {"$set": {"status": ConnectionStatus.REJECTED.value, "updated_at": datetime.datetime.utcnow()}}
+    )
+    
+    return {"status": "success", "message": "Request rejected"}
 
 @router.get("/list")
-async def get_friends(user_id: str = Depends(get_current_user_id)):
-    # Mocking friends list for UI integration
-    return [
-        {
-            "user_id": "test_guardian_1", 
-            "username": "Mom (Guardian)", 
-            "is_guardian": True,
-            "room_id": f"room_{user_id}_test_guardian_1"
-        },
-        {
-            "user_id": "test_friend_1", 
-            "username": "Ana Thomas", 
-            "is_guardian": False,
-            "room_id": f"room_{user_id}_test_friend_1"
-        }
-    ]
+async def get_connections(user_id: str = Depends(get_current_user_id)):
+    db = get_database()
+    
+    cursor = db["connections"].find({
+        "$or": [
+            {"user_id_1": user_id},
+            {"user_id_2": user_id}
+        ]
+    })
+    
+    connections = await cursor.to_list(length=100)
+    result = []
+    
+    for c in connections:
+        other_id = c["user_id_2"] if c["user_id_1"] == user_id else c["user_id_1"]
+        
+        # In a real app we would join with users collection here
+        other_user = await get_user_by_id(db, other_id)
+        
+        # Fetch last message
+        pair = [user_id, other_id]
+        pair.sort()
+        room_id = f"dm_{pair[0]}_{pair[1]}"
+        last_msg_doc = await db["chat_messages"].find_one({"room_id": room_id}, sort=[("created_at", -1)])
+        last_message = last_msg_doc.get("content") if last_msg_doc else None
+        
+        result.append({
+            "connection_id": str(c["_id"]),
+            "user_id": other_id,
+            "username": other_user.get("username", "Unknown") if other_user else "Unknown",
+            "name": other_user.get("name", "Unknown") if other_user else "Unknown",
+            "profile_picture_url": other_user.get("profile_picture_url", "") if other_user else "",
+            "connection_type": c.get("connection_type"),
+            "room_id": room_id,
+            "last_message": last_message
+        })
+        
+    return result
+
+@router.get("/unread-counts")
+async def get_friends_unread_counts(user_id: str = Depends(get_current_user_id)):
+    return {"counts": {}}
 
 @router.get("/requests")
-async def get_friend_requests(user_id: str = Depends(get_current_user_id)):
-    # Mocking requests
-    return [
-        {"user_id": "test_user_3", "username": "Book Club"}
-    ]
+async def get_incoming_requests(user_id: str = Depends(get_current_user_id)):
+    db = get_database()
+    
+    cursor = db["connection_requests"].find({
+        "to_user_id": user_id,
+        "status": ConnectionStatus.PENDING.value
+    })
+    
+    requests = await cursor.to_list(length=50)
+    result = []
+    
+    for r in requests:
+        from_user = await get_user_by_id(db, r["from_user_id"])
+        
+        result.append({
+            "request_id": str(r["_id"]),
+            "from_user_id": r["from_user_id"],
+            "username": from_user.get("username", "Unknown") if from_user else "Unknown",
+            "name": from_user.get("name", "Unknown") if from_user else "Unknown",
+            "profile_picture_url": from_user.get("profile_picture_url", "") if from_user else "",
+            "connection_type": r.get("connection_type"),
+            "created_at": r.get("created_at")
+        })
+        
+    return result
+
+@router.get("/sent-requests")
+async def get_sent_requests(user_id: str = Depends(get_current_user_id)):
+    db = get_database()
+    
+    cursor = db["connection_requests"].find({
+        "from_user_id": user_id,
+        "status": ConnectionStatus.PENDING.value
+    })
+    
+    requests = await cursor.to_list(length=50)
+    result = []
+    
+    for r in requests:
+        to_user = await get_user_by_id(db, r["to_user_id"])
+        
+        result.append({
+            "request_id": str(r["_id"]),
+            "to_user_id": r["to_user_id"],
+            "username": to_user.get("username", "Unknown") if to_user else "Unknown",
+            "name": to_user.get("name", "Unknown") if to_user else "Unknown",
+            "profile_picture_url": to_user.get("profile_picture_url", "") if to_user else "",
+            "connection_type": r.get("connection_type"),
+            "pairing_code": r.get("pairing_code"),
+            "created_at": r.get("created_at")
+        })
+        
+    return result

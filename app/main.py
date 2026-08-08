@@ -5,7 +5,22 @@ from fastapi import File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.database import connect_to_mongo, close_mongo_connection
-from app.routes import chatbot, voice, agent_call, evidence, alerts, community, voice_stream, social, ws, location, social_chat, friends, chat_api
+from app.routes import (
+    chatbot,
+    voice,
+    agent_call,
+    evidence,
+    alerts,
+    community,
+    voice_stream,
+    social,
+    ws,
+    location,
+    social_chat,
+    friends,
+    chat_api,
+    users,
+)
 from app.services.gemini_service import gemini_service
 import socketio
 from app.services.chat_socket import sio
@@ -15,16 +30,14 @@ from app.services.chat_socket import sio
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler()
-    ]
+    handlers=[logging.StreamHandler()],
 )
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Shakti Safety App Backend",
     description="FastAPI Backend for Shakti: AI-Powered Women Safety Application",
-    version="1.0.0"
+    version="1.0.0",
 )
 
 # Configure CORS for Flutter client connectivity (Web and Emulator)
@@ -36,6 +49,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 # Register Database Connection Events
 @app.on_event("startup")
 async def startup_db_client():
@@ -44,9 +58,11 @@ async def startup_db_client():
     except Exception as e:
         logger.error(f"Startup MongoDB connection error: {e}")
 
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
     await close_mongo_connection()
+
 
 import os
 from fastapi.staticfiles import StaticFiles
@@ -65,10 +81,13 @@ app.include_router(location.router)
 app.include_router(social_chat.router)
 app.include_router(friends.router)
 app.include_router(chat_api.router)
+app.include_router(users.router)
 
 
 # Create local uploads folder if it doesn't exist
-UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
+UPLOAD_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads"
+)
 if not os.path.exists(UPLOAD_DIR):
     os.makedirs(UPLOAD_DIR)
 
@@ -94,8 +113,9 @@ async def root_health_check():
         "groq_tts_active": bool(settings.GROQ_API_KEY),
         "elevenlabs_active": bool(settings.ELEVENLABS_API_KEY),
         "cloudflare_r2_active": bool(settings.R2_ACCESS_KEY_ID),
-        "local_uploads_active": True
+        "local_uploads_active": True,
     }
+
 
 @app.post("/chat", tags=["Chatbot"])
 async def legacy_chat_compat(
