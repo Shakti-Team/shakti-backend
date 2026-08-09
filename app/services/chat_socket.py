@@ -130,5 +130,39 @@ async def typing_end(sid, data):
 async def share_location(sid, data):
     """Handle live location updates"""
     room_id = data.get("room_id")  # Can share in a specific chat room
+    session = await sio.get_session(sid)
+    sender_id = session.get("user_id") if session else None
+    
     if room_id:
         await sio.emit("update_location", data, room=room_id, skip_sid=sid)
+    elif sender_id:
+        # Global map broadcast
+        lat = data.get("latitude")
+        lng = data.get("longitude")
+        battery = data.get("battery", 100)
+        
+        if lat is not None and lng is not None:
+            from app.services.location_service import location_service
+            import asyncio
+            # Upsert to DB
+            asyncio.create_task(location_service.update_live_location(sender_id, lat, lng, battery))
+            
+            db = get_database()
+            # Find guardians
+            guardians = await db.guardians.find({"$or": [{"guardian_id": sender_id}, {"child_id": sender_id}]}).to_list(None)
+            guardian_ids = [g["child_id"] if g["guardian_id"] == sender_id else g["guardian_id"] for g in guardians]
+            
+            # Find connections (friends)
+            connections = await db.connections.find({"$or": [{"user_id_1": sender_id}, {"user_id_2": sender_id}]}).to_list(None)
+            friend_ids = [c["user_id_2"] if c["user_id_1"] == sender_id else c["user_id_1"] for c in connections]
+            
+            all_receivers = list(set(guardian_ids + friend_ids))
+            
+            data["sender_id"] = sender_id
+            
+            # Broadcast to each active receiver
+            from app.services.chat_socket import connected_users
+            for r_id in all_receivers:
+                r_sid = connected_users.get(r_id)
+                if r_sid:
+                    await sio.emit("update_location", data, to=r_sid)

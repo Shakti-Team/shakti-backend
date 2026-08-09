@@ -148,19 +148,23 @@ class SocialService:
             "relationship": relationship
         }
 
-    async def get_guardians(self, child_id: str):
+    async def get_guardians(self, user_id: str):
         db = get_database()
-        cursor = db.guardians.find({"child_id": child_id})
-        guardians = []
+        cursor = db.guardians.find({
+            "$or": [{"guardian_id": user_id}, {"child_id": user_id}]
+        })
+        results = []
         async for g in cursor:
-            g_user = await self.get_user_by_id(g["guardian_id"])
-            if g_user:
-                guardians.append({
-                    "guardian_id": g["guardian_id"],
-                    "name": g_user.get("name"),
+            other_id = g["guardian_id"] if g["child_id"] == user_id else g["child_id"]
+            other_user = await self.get_user_by_id(other_id)
+            if other_user:
+                results.append({
+                    "user_id": other_id,
+                    "name": other_user.get("name"),
                     "relationship": g["relationship_type"],
-                    "permissions": g["permissions"]
+                    "permissions": g["permissions"],
+                    "is_guardian": g["guardian_id"] == other_id
                 })
-        return guardians
+        return results
 
 social_service = SocialService()

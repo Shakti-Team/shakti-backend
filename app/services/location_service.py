@@ -73,15 +73,30 @@ class LocationService:
             other_id = c["user_id_2"] if c["user_id_1"] == user_id else c["user_id_1"]
             allowed_ids.append(other_id)
             
-        # Fetch live locations that haven't expired
+        # Get guardians
+        guardians_cursor = db.guardians.find({
+            "$or": [{"guardian_id": user_id}, {"child_id": user_id}]
+        })
+        async for g in guardians_cursor:
+            other_id = g["child_id"] if g["guardian_id"] == user_id else g["guardian_id"]
+            if other_id not in allowed_ids:
+                allowed_ids.append(other_id)
+            
+        # Fetch all known locations (even if expired) to act as "Last Known Location"
         locations = []
         if allowed_ids:
             cursor = db.live_locations.find({
-                "user_id": {"$in": allowed_ids},
-                "expires_at": {"$gt": datetime.utcnow()}
+                "user_id": {"$in": allowed_ids}
             })
             async for loc in cursor:
                 loc["_id"] = str(loc["_id"])
+                
+                # Determine if it's currently live or if it's an offline last known location
+                is_expired = False
+                if "expires_at" in loc and isinstance(loc["expires_at"], datetime):
+                    is_expired = loc["expires_at"] < datetime.utcnow()
+                    
+                loc["is_live"] = not is_expired
                 # We identify if they are guardian or friend on the client side
                 locations.append(loc)
                 

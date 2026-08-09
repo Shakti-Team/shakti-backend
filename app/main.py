@@ -20,6 +20,7 @@ from app.routes import (
     friends,
     chat_api,
     users,
+    documents,
 )
 from app.services.gemini_service import gemini_service
 import socketio
@@ -82,6 +83,7 @@ app.include_router(social_chat.router)
 app.include_router(friends.router)
 app.include_router(chat_api.router)
 app.include_router(users.router)
+app.include_router(documents.router)
 
 
 # Create local uploads folder if it doesn't exist

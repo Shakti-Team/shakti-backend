@@ -3,17 +3,12 @@ from typing import Optional, List
 from app.database import get_database
 from app.models.social_chat import SocialChatMessage
 from datetime import datetime
+from app.routes.users import get_current_user_id
 
 router = APIRouter(prefix="/api/chat", tags=["SocialChat"])
 
-def get_current_user(authorization: Optional[str] = Header(None)):
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization Header")
-    token = authorization.replace("Bearer ", "").strip()
-    return token
-
 @router.get("/history/{room_id}")
-async def get_chat_history(room_id: str, limit: int = 50, offset: int = 0, uid: str = Depends(get_current_user)):
+async def get_chat_history(room_id: str, limit: int = 50, offset: int = 0, uid: str = Depends(get_current_user_id)):
     db = get_database()
     
     # Mark messages from the other user as read
@@ -32,7 +27,7 @@ async def get_chat_history(room_id: str, limit: int = 50, offset: int = 0, uid: 
     return {"messages": messages}
 
 @router.get("/unread")
-async def get_unread_counts(uid: str = Depends(get_current_user)):
+async def get_unread_counts(uid: str = Depends(get_current_user_id)):
     db = get_database()
     pipeline = [
         {"$match": {"sender_id": {"$ne": uid}, "is_read": False}},

@@ -134,6 +134,7 @@ async def get_my_profile(user_id: str = Depends(get_current_user_id), authorizat
     return {
         "is_profile_complete": user.get("is_profile_complete", False),
         "has_emergency_contacts": len(contacts) >= 2,
+        "emergency_contacts": contacts,
         "username": user.get("username", ""),
         "name": user.get("name", ""),
         "profile_picture_url": user.get("profile_picture_url", picture if 'picture' in locals() else "")

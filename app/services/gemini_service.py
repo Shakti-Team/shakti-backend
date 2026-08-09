@@ -16,24 +16,25 @@ def load_resources():
             "national_emergency": "112",
             "women_helpline": "181",
             "child_helpline": "1098",
-            "cybercrime_helpline": "1930"
+            "cybercrime_helpline": "1930",
         },
         "legal_info": {
             "domestic_violence": "The Protection of Women from Domestic Violence Act, 2005 protects you from physical, emotional, and economic abuse. You have the right to a protection order.",
-            "workplace_harassment": "The Sexual Harassment of Women at Workplace (Prevention, Prohibition and Redressal) Act, 2013 requires employers to form an Internal Complaints Committee (ICC)."
+            "workplace_harassment": "The Sexual Harassment of Women at Workplace (Prevention, Prohibition and Redressal) Act, 2013 requires employers to form an Internal Complaints Committee (ICC).",
         },
         "ngos": {
             "mumbai": {"name": "Akshara Centre", "contact": "022-24316082"},
             "delhi": {"name": "Jagori", "contact": "011-26692700"},
-            "bangalore": {"name": "Vimochana", "contact": "080-25492781"}
+            "bangalore": {"name": "Vimochana", "contact": "080-25492781"},
         },
         "self_care_tips": [
             "Take a few deep breaths. Inhale for 4 seconds, hold for 4, and exhale for 6.",
             "Find a quiet space if you can. Your safety and peace are important.",
-            "Remember that your feelings are valid. It's okay to feel scared or upset."
-        ]
+            "Remember that your feelings are valid. It's okay to feel scared or upset.",
+        ],
     }
     return resources
+
 
 RESOURCES = load_resources()
 
@@ -60,14 +61,18 @@ emergency_numbers = {
         "Air Ambulance": "9540161344",
         "AIDS Helpline": "1097",
         "ORBO Centre, AIIMS (Organ Donation, Delhi)": "1060",
-        "Call Centre": "1551"
+        "Call Centre": "1551",
     },
     "Women’s Safety Helplines": {
         "National Women Helpline": "181",
         "National Commission for Women Helpline": "7827170170",
         "Women Helpline (General)": "1091",
         "Women Power Line (Uttar Pradesh)": "1090",
-        "Central Social Welfare Board - Police Helpline": ["1091", "1291", "(011) 23317004"],
+        "Central Social Welfare Board - Police Helpline": [
+            "1091",
+            "1291",
+            "(011) 23317004",
+        ],
         "Shakti Shalini": "10920",
         "Shakti Shalini - Women’s Shelter": ["(011) 24373736", "(011) 24373737"],
         "SAARTHAK": ["(011) 26853846", "(011) 26524061"],
@@ -77,9 +82,13 @@ emergency_numbers = {
         "Saheli - Women’s Organization": "(011) 24616485 (Available on Saturdays)",
         "Nirmal Niketan": "(011) 27859158",
         "Nari Raksha Samiti": "(011) 23973949",
-        "RAHI (Recovering and Healing from Incest)": ["(011) 26238466", "(011) 26224042", "(011) 26227647"],
-        "JAGORI": ["918800996640", "(011) 26692700"]
-    }
+        "RAHI (Recovering and Healing from Incest)": [
+            "(011) 26238466",
+            "(011) 26224042",
+            "(011) 26227647",
+        ],
+        "JAGORI": ["918800996640", "(011) 26692700"],
+    },
 }
 
 # =============================================================================
@@ -115,13 +124,14 @@ LANGUAGE MATCHING:
 - If user speaks Marathi → Respond in Marathi
 """
 
+
 class GeminiService:
     def __init__(self):
         self.api_key = settings.GEMINI_API_KEY
         self.groq_api_key = settings.GROQ_API_KEY
         self.groq_chat_model = settings.GROQ_CHAT_MODEL
         self.initialized = False
-        
+
         if self.api_key:
             try:
                 genai.configure(api_key=self.api_key)
@@ -136,7 +146,7 @@ class GeminiService:
             logger.info("Groq LLaMA integration enabled.")
         else:
             logger.warning("GROQ_API_KEY not found. Operating in Gemini/fallback mode.")
-    
+
     async def generate_streaming_response(self, prompt: str, chat_history: list = None):
         """
         Generate streaming response for voice conversations (yields text chunks)
@@ -151,7 +161,9 @@ class GeminiService:
         # Try Groq LLaMA streaming
         if self.groq_api_key and self.groq_api_key.strip():
             try:
-                async for chunk in self._stream_groq_api(prompt, chat_history, system_instruction):
+                async for chunk in self._stream_groq_api(
+                    prompt, chat_history, system_instruction
+                ):
                     yield chunk
                 return
             except Exception as e:
@@ -161,8 +173,7 @@ class GeminiService:
         if self.initialized:
             try:
                 model = genai.GenerativeModel(
-                    model_name="gemini-1.5-flash",
-                    system_instruction=system_instruction
+                    model_name="gemini-1.5-flash", system_instruction=system_instruction
                 )
 
                 contents = []
@@ -170,9 +181,9 @@ class GeminiService:
                     for msg in chat_history[-8:]:
                         role = "user" if msg["role"] == "user" else "model"
                         contents.append({"role": role, "parts": [msg["content"]]})
-                
+
                 contents.append({"role": "user", "parts": [prompt]})
-                
+
                 response = model.generate_content(contents, stream=True)
                 for chunk in response:
                     if chunk.text:
@@ -183,34 +194,38 @@ class GeminiService:
 
         # Fallback
         yield self._fallback_safety_reply(prompt)
-    
-    async def _stream_groq_api(self, prompt: str, chat_history: list, system_instruction: str):
+
+    async def _stream_groq_api(
+        self, prompt: str, chat_history: list, system_instruction: str
+    ):
         """Stream response from Groq API"""
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
-        
+
         messages = [{"role": "system", "content": system_instruction}]
-        
+
         if chat_history:
             for msg in chat_history[-8:]:
                 role = "user" if msg["role"] == "user" else "assistant"
                 messages.append({"role": role, "content": msg["content"]})
-                
+
         messages.append({"role": "user", "content": prompt})
-        
+
         payload = {
             "model": self.groq_chat_model,
             "messages": messages,
             "temperature": 0.4,
             "max_tokens": 500,  # Shorter for voice
-            "stream": True
+            "stream": True,
         }
-        
+
         async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as response:
+            async with client.stream(
+                "POST", url, headers=headers, json=payload
+            ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if line.startswith("data: "):
@@ -219,12 +234,14 @@ class GeminiService:
                             break
                         try:
                             import json
+
                             chunk = json.loads(data)
                             if chunk["choices"][0]["delta"].get("content"):
                                 yield chunk["choices"][0]["delta"]["content"]
                         except:
                             continue
 
+    # pyrefly: ignore [invalid-annotation]
     def _handle_special_commands(self, prompt: str) -> str or None:
         clean_prompt = prompt.strip().lower()
         if clean_prompt.startswith("/location"):
@@ -237,7 +254,7 @@ class GeminiService:
                     return "📍 Please provide a location after the command, e.g.: `/location Mumbai`"
             except Exception:
                 return "📍 Please provide a location after the command, e.g.: `/location Mumbai`"
-        
+
         if clean_prompt == "/alert":
             return (
                 "🚨 **Safe Circle Alert Triggered!**\n\n"
@@ -248,32 +265,36 @@ class GeminiService:
             )
         return None
 
-    async def _call_groq_api(self, prompt: str, chat_history: list, system_instruction: str) -> str:
+    async def _call_groq_api(
+        self, prompt: str, chat_history: list, system_instruction: str
+    ) -> str:
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
         }
-        
+
         # Format messages for Groq OpenAI compatible format
         messages = [{"role": "system", "content": system_instruction}]
-        
+
         if chat_history:
             for msg in chat_history[-8:]:
                 role = "user" if msg["role"] == "user" else "assistant"
                 messages.append({"role": role, "content": msg["content"]})
-                
+
         messages.append({"role": "user", "content": prompt})
-        
+
         payload = {
             "model": self.groq_chat_model,
             "messages": messages,
             "temperature": 0.4,
-            "max_tokens": 800
+            "max_tokens": 800,
         }
-        
+
         async with httpx.AsyncClient() as client:
-            response = await client.post(url, headers=headers, json=payload, timeout=20.0)
+            response = await client.post(
+                url, headers=headers, json=payload, timeout=20.0
+            )
             response.raise_for_status()
             data = response.json()
             return data["choices"][0]["message"]["content"]
@@ -294,7 +315,9 @@ class GeminiService:
         if self.groq_api_key and self.groq_api_key.strip():
             try:
                 logger.info("Using Groq LLaMA (fastest for voice)")
-                reply = await self._call_groq_api(prompt, chat_history, system_instruction)
+                reply = await self._call_groq_api(
+                    prompt, chat_history, system_instruction
+                )
                 if reply and reply.strip():
                     logger.info(f"Groq LLaMA response: {len(reply)} chars")
                     return reply
@@ -307,18 +330,17 @@ class GeminiService:
             try:
                 logger.info("Using Gemini AI (fallback)")
                 model = genai.GenerativeModel(
-                    model_name="gemini-1.5-flash",
-                    system_instruction=system_instruction
+                    model_name="gemini-1.5-flash", system_instruction=system_instruction
                 )
 
                 contents = []
                 if chat_history:
-                    for msg in chat_history[-8:]:  
+                    for msg in chat_history[-8:]:
                         role = "user" if msg["role"] == "user" else "model"
                         contents.append({"role": role, "parts": [msg["content"]]})
-                
+
                 contents.append({"role": "user", "parts": [prompt]})
-                
+
                 response = model.generate_content(contents)
                 logger.info(f"Gemini response: {len(response.text)} chars")
                 return response.text
@@ -329,9 +351,41 @@ class GeminiService:
         logger.error("❌ Both Groq and Gemini failed")
         return self._fallback_safety_reply(prompt)
 
+    async def generate_image_response(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str,
+    ) -> str:
+        """
+        Generates a real multimodal answer for a user-uploaded image.
+        This intentionally fails when Gemini is not configured instead of
+        returning a fake image analysis.
+        """
+        if not self.initialized:
+            raise RuntimeError("Gemini API key is required for image understanding")
+
+        model = genai.GenerativeModel(
+            model_name="gemini-2.5-flash",
+            system_instruction=SYSTEM_INSTRUCTION,
+        )
+        response = model.generate_content(
+            [
+                prompt,
+                {"mime_type": mime_type, "data": image_bytes},
+            ]
+        )
+        text = getattr(response, "text", "") or ""
+        if not text.strip():
+            raise RuntimeError("Image model returned an empty response")
+        return text.strip()
+
     def _fallback_safety_reply(self, prompt: str) -> str:
         lower = prompt.lower()
-        if any(w in lower for w in ["follow", "danger", "scared", "unsafe", "help", "emergency"]):
+        if any(
+            w in lower
+            for w in ["follow", "danger", "scared", "unsafe", "help", "emergency"]
+        ):
             return (
                 "Please call 112 immediately for emergency help, or 1091 for the women helpline. "
                 "Move to a public, crowded area. I am staying right here with you. 🚨"
@@ -341,10 +395,7 @@ class GeminiService:
                 "Under Indian law, you have a right to file an FIR at any police station, and you are entitled to free legal aid. "
                 "You are protected, and you are not alone. ⚖️✨"
             )
-        return (
-            "I am Shakti, your friend and companion. I am right here to listen and help you stay safe. What is on your mind? 🌸"
-        )
+        return "I am Shakti, your friend and companion. I am right here to listen and help you stay safe. What is on your mind? 🌸"
+
 
 gemini_service = GeminiService()
-
-
