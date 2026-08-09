@@ -24,6 +24,7 @@ from app.routes import (
     device,
 )
 from app.services.gemini_service import gemini_service
+# pyrefly: ignore [missing-import]
 import socketio
 from app.services.chat_socket import sio
 
