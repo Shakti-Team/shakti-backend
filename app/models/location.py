@@ -8,17 +8,31 @@ class LiveLocation(BaseModel):
     longitude: float
     heading: Optional[float] = None
     speed: Optional[float] = None
+    accuracy: Optional[float] = None
     battery: Optional[int] = None
     timestamp: datetime = Field(default_factory=datetime.utcnow)
     expires_at: datetime # Used for TTL index
 
 class LocationHistory(BaseModel):
     user_id: str
-    encrypted_data: str # AES encrypted JSON of route data
+    latitude: float
+    longitude: float
+    accuracy: Optional[float] = None
+    speed: Optional[float] = None
+    heading: Optional[float] = None
     timestamp: datetime = Field(default_factory=datetime.utcnow)
+    # The MongoDB TTL index will be created on the `timestamp` field (expireAfterSeconds=7*24*60*60)
 
 class LocationShareRequest(BaseModel):
     duration_minutes: int
+
+class LocationPermission(BaseModel):
+    owner_id: str
+    shared_with: List[str] = Field(default_factory=list)
+    enabled: bool = False
+    expires_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
 
 class Geofence(BaseModel):
     parent_user_id: str
