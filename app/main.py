@@ -21,8 +21,11 @@ from app.routes import (
     chat_api,
     users,
     documents,
+    safety,
+    device,
 )
 from app.services.gemini_service import gemini_service
+# pyrefly: ignore [missing-import]
 import socketio
 from app.services.chat_socket import sio
 
@@ -56,8 +59,20 @@ app.add_middleware(
 async def startup_db_client():
     try:
         await connect_to_mongo()
+        # Initialize indexes for scalability
+        from app.database import get_database
+        db = get_database()
+        if db is not None:
+            await db.safety_events.create_index([("child_id", 1), ("created_at", -1)])
+            await db.safety_events.create_index([("parent_id", 1), ("created_at", -1)])
+            await db.safety_events.create_index("event_id", unique=True)
+            await db.safety_events.create_index("event_type")
+            await db.device_statuses.create_index([("child_id", 1), ("device_id", 1)], unique=True)
+            await db.geofence_states.create_index([("child_id", 1), ("geofence_id", 1)], unique=True)
+            await db.vehicle_tracking_state.create_index("child_id", unique=True)
+            logger.info("Child safety monitoring database indexes initialized successfully.")
     except Exception as e:
-        logger.error(f"Startup MongoDB connection error: {e}")
+        logger.error(f"Startup MongoDB connection/index error: {e}")
 
 
 @app.on_event("shutdown")
@@ -83,7 +98,10 @@ app.include_router(social_chat.router)
 app.include_router(friends.router)
 app.include_router(chat_api.router)
 app.include_router(users.router)
+
 app.include_router(documents.router)
+app.include_router(safety.router)
+app.include_router(device.router)
 
 
 # Create local uploads folder if it doesn't exist

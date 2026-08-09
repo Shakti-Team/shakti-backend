@@ -19,10 +19,24 @@ class LiveLocationUpdate(BaseModel):
     battery: int
     expires_in_minutes: int = 60
 
+class LocationUpdatePayload(BaseModel):
+    latitude: float
+    longitude: float
+    battery: Optional[int] = None
+    device_id: Optional[str] = "default_device"
+    expires_in_minutes: int = 60
+
 @router.post("/live")
 async def update_live_location(req: LiveLocationUpdate, uid: str = Depends(get_current_user)):
     await location_service.update_live_location(uid, req.latitude, req.longitude, req.battery, req.expires_in_minutes)
     return {"status": "updated"}
+
+@router.post("/update")
+async def update_location(req: LocationUpdatePayload, uid: str = Depends(get_current_user)):
+    battery_val = req.battery if req.battery is not None else 100
+    await location_service.update_live_location(uid, req.latitude, req.longitude, battery_val, req.expires_in_minutes)
+    return {"status": "updated"}
+
 
 @router.get("/shared")
 async def get_shared_locations(uid: str = Depends(get_current_user)):

@@ -37,28 +37,19 @@ class LocationService:
             upsert=True
         )
         
-        # Geofence breach check
-        geofences = await db.geofences.find({"child_user_id": user_id}).to_list(length=10)
-        for g in geofences:
-            import math
-            def haversine(lat1, lon1, lat2, lon2):
-                R = 6371000 # radius of Earth in meters
-                phi1, phi2 = math.radians(lat1), math.radians(lat2)
-                dphi = math.radians(lat2 - lat1)
-                dlambda = math.radians(lon2 - lon1)
-                a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2)**2
-                return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-                
-            dist = haversine(lat, lng, g["latitude"], g["longitude"])
-            is_inside = dist <= g.get("radius_meters", 100.0)
-            
-            # Simple check if previously inside/outside (this could be optimized by storing state)
-            # We'll just log an event if we wanted to build it out fully.
-            # In real system, send push notification to parent.
-            if not is_inside:
-                # User is outside this geofence
-                # Could trigger an alert to g["parent_user_id"]
-                pass
+        # Invoke safety service monitoring pipeline (vehicle detection, geofence state buffer, battery reporting)
+        try:
+            from app.services.safety_service import safety_service
+            await safety_service.process_location_update_telemetry(
+                child_id=user_id,
+                lat=lat,
+                lng=lng,
+                battery=battery,
+                timestamp=datetime.utcnow()
+            )
+        except Exception as e:
+            logger.error(f"Error executing safety telemetry pipeline for {user_id}: {e}", exc_info=True)
+
 
     async def get_allowed_locations(self, user_id: str):
         db = get_database()

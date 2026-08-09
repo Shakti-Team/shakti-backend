@@ -44,6 +44,23 @@ class Settings(BaseSettings):
     HOST: str = Field(default="0.0.0.0")
     PORT: int = Field(default=8000)
 
+    # Child Safety Monitoring Config
+    VEHICLE_SPEED_THRESHOLD_KMPH: float = Field(default=15.0)
+    VEHICLE_ALERT_CONFIRMATION_SAMPLES: int = Field(default=2)
+    VEHICLE_ALERT_COOLDOWN_MINUTES: int = Field(default=10)
+    LOW_BATTERY_THRESHOLD: int = Field(default=10)
+    LOW_BATTERY_RESET_THRESHOLD: int = Field(default=15)
+    GEOFENCE_BUFFER_SECONDS: int = Field(default=120)
+    LOCATION_UPDATE_INTERVAL_SECONDS: int = Field(default=30)
+
+    # SMS Configuration
+    SMS_PROVIDER: str = Field(default="dummy")  # Options: dummy, console, twilio
+    SMS_API_KEY: str = Field(default="")
+    SMS_SENDER: str = Field(default="+10000000000")
+    TWILIO_ACCOUNT_SID: str = Field(default="")
+    TWILIO_AUTH_TOKEN: str = Field(default="")
+
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
