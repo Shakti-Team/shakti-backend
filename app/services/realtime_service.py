@@ -95,9 +95,26 @@ class RealtimeService:
                 await self.send_personal_message(user_id, {"type": "chat_status", "msg_id": message.get("id"), "status": "sent"})
         elif msg_type == "location":
             # Real-time location stream - broadcast to allowed receivers (e.g., guardians or selected friends)
+            lat = message.get("latitude")
+            lng = message.get("longitude")
+            
+            if lat is not None and lng is not None:
+                from app.services.location_service import location_service
+                import asyncio
+                # Upsert to DB so it can be fetched via API
+                asyncio.create_task(location_service.update_live_location(user_id, lat, lng, 100))
+                
             receivers = message.get("allowed_receivers", [])
+            
+            from app.database import get_database
+            db = get_database()
+            guardians = await db.guardians.find({"$or": [{"guardian_id": user_id}, {"child_id": user_id}]}).to_list(None)
+            guardian_ids = [g["child_id"] if g["guardian_id"] == user_id else g["guardian_id"] for g in guardians]
+            
+            all_receivers = list(set(receivers + guardian_ids))
+            
             message["sender_id"] = user_id
-            for r_id in receivers:
+            for r_id in all_receivers:
                 await self.send_personal_message(r_id, message)
         elif msg_type == "ping":
             await self.send_personal_message(user_id, {"type": "pong"})

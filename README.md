@@ -1,16 +1,21 @@
 # 🌸 Shakti Safety App Backend 🌸
 
-## 🌟 AI-Powered Women Safety Platform
+## 📖 About
+Shakti is a cutting-edge, AI-powered personal safety application built specifically for women. It utilizes modern technologies including real-time WebSockets, automatic threat detection, offline location tracking, and intelligent LLM-based emergency chatbots to ensure immediate response and seamless safety monitoring. This robust FastAPI backend manages the entire safety infrastructure, coordinating secure emergency contacts, community support, and AI-driven analysis.
+
+## 🌟 Key Details & Features
 
 Complete production-ready FastAPI backend with advanced features:
-- ✅ **Real-time Voice Assistant** - WebSocket streaming with Hindi/Marathi/English support
-- ✅ **AI Chatbot** - Gemini & Groq LLaMA integration with safety-focused responses
-- ✅ **Emergency Detection** - Automatic threat detection in voice/text conversations
-- ✅ **Multi-language Voice** - Speech-to-Text & Text-to-Speech in Indian languages
-- ✅ **Evidence Management** - Secure file uploads to Cloudflare R2
-- ✅ **Community Forum** - Discussion boards for safety tips
-- ✅ **Emergency Alerts** - SMS/Push notifications to trusted contacts
-- ✅ **Background Monitoring** - Continuous safety monitoring capabilities
+- ✅ **Real-time Live Location Tracking** - Global map tracking with offline "Last Known Location" persistence via WebSockets.
+- ✅ **Real-time Voice Assistant** - WebSocket streaming with Hindi/Marathi/English support.
+- ✅ **AI Chatbot** - Gemini & Groq LLaMA integration with safety-focused responses.
+- ✅ **Emergency Contacts Sync** - Cloud-synced guardians and emergency contacts with offline availability.
+- ✅ **Emergency Detection** - Automatic threat detection in voice/text conversations.
+- ✅ **Multi-language Voice** - Speech-to-Text & Text-to-Speech in Indian languages.
+- ✅ **Evidence Management** - Secure file uploads to Cloudflare R2.
+- ✅ **Community Forum** - Discussion boards for safety tips.
+- ✅ **Emergency Alerts** - SMS/Push notifications to trusted contacts.
+- ✅ **Background Monitoring** - Continuous safety monitoring capabilities.
 
 ---
 
@@ -593,13 +598,11 @@ For issues or questions:
 
 ---
 
+## ℹ️ About
+Shakti is an AI-powered safety platform designed to provide immediate assistance and evidence gathering for women in distress, leveraging real-time voice analysis and cloud-native infrastructure.
+
 **🌸 Built with love for women's safety 🌸**
 
 **Version:** 2.0.0 (with Voice Assistant)  
 **Last Updated:** August 2, 2026  
 **Maintained by:** Shakti Safety Team
-#   s h a k t i - b a c k e n d 
- 
- #   s h a k t i - b a c k e n d 
- 
- 
