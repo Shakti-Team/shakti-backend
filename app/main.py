@@ -56,6 +56,10 @@ app.add_middleware(
 async def startup_db_client():
     try:
         await connect_to_mongo()
+        from app.database import get_database
+        db = get_database()
+        import pymongo
+        await db.location_history.create_index([("timestamp", pymongo.ASCENDING)], expireAfterSeconds=604800)
     except Exception as e:
         logger.error(f"Startup MongoDB connection error: {e}")
 
