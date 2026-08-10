@@ -22,3 +22,6 @@ pydub>=0.25.1
 
 # Real-time Chat and Location
 python-socketio[asyncio_asgi]>=5.11.2
+
+# Production monitoring and performance
+psutil>=5.9.0
