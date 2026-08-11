@@ -170,7 +170,6 @@ async def health_check():
         "components": {
             "database": "unknown",
             "gemini_ai": "configured" if settings.GEMINI_API_KEY else "not_configured",
-            "groq_tts": "configured" if settings.GROQ_API_KEY else "not_configured",
             "elevenlabs": "configured" if settings.ELEVENLABS_API_KEY else "not_configured",
             "cloudflare_r2": "configured" if settings.R2_ACCESS_KEY_ID else "not_configured",
             "local_storage": "operational",
