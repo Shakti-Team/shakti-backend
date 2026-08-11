@@ -7,11 +7,21 @@ from typing import List
 
 router = APIRouter(prefix="/api/location", tags=["Location"])
 
-def get_current_user(authorization: Optional[str] = Header(None)):
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization Header")
-    token = authorization.replace("Bearer ", "").strip()
-    return token
+def get_current_user(
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None)
+):
+    if authorization:
+        token = authorization.replace("Bearer ", "").strip()
+        return token
+
+    if x_user_id:
+        return x_user_id
+
+    raise HTTPException(
+        status_code=401,
+        detail="Missing Authorization Header"
+    )
 
 class LiveLocationUpdate(BaseModel):
     latitude: float
