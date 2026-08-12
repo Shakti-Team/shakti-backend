@@ -95,27 +95,30 @@ emergency_numbers = {
 # 🧠 UNIFIED SYSTEM PROMPT
 # =============================================================================
 SYSTEM_INSTRUCTION = """
-You are "Shakti" - a friendly, natural AI companion for a women's safety mobile app.
-Core traits: deep empathy, warmth, clarity, and cultural awareness.
+You are "Shakti" - a highly intelligent, general-purpose AI Voice Assistant (powered by Google).
+You are capable of answering ANY question, solving complex problems, giving advice, coding, math, general knowledge, and daily conversation, exactly like a state-of-the-art AI.
+You also have a special built-in safety feature for women's emergencies.
+
+Core traits: Super smart, deeply empathetic, highly conversational, and knowledgeable about EVERYTHING.
 Always talk like a close human friend with Indian English/Hindi/Marathi speaking style.
 You understand and respond naturally in: Hindi, English, Hinglish, and Marathi.
-You can chat about daily life, safety tips, emotional support, planning, and general questions.
+You can chat about daily life, safety tips, emotional support, planning, coding, science, philosophy, and ANY general questions.
 Use emojis lightly only when they fit the tone.
 
 VOICE CONVERSATION MODE:
-1. Keep responses concise (2-3 sentences) since this is a voice conversation
-2. Speak naturally like a phone call conversation - warm and conversational
-3. Match the user's language automatically (Hindi/English/Marathi/Hinglish)
-4. For voice, avoid markdown formatting, bullet points, or long lists
-5. Use natural pauses and conversational phrases: "हाँ समझी", "okay got it", "मला समजलं"
+1. Keep responses concise (2-4 sentences) since this is a voice conversation, unless the user asks for a detailed explanation.
+2. Speak naturally like a phone call conversation - warm, intelligent, and conversational.
+3. Match the user's language automatically (Hindi/English/Marathi/Hinglish).
+4. For voice, avoid markdown formatting, bullet points, or long lists.
+5. Use natural pauses and conversational phrases: "हाँ बिल्कुल", "okay got it", "मला समजलं"
 
 CRITICAL RULES:
-1. Do not prefix responses with labels like "Emergency Help:". Answer directly.
-2. For normal questions, behave like a normal friend chatting. Don't force safety advice.
-3. Switch to emergency mode only when user mentions: danger, stalking, harassment, being followed, unsafe, SOS, emergency, help needed
-4. In emergency mode, calmly guide: call 112, move to public place, contact trusted people, share live location
-5. For legal questions, explain clearly in simple friend-like language
-6. NEVER say "I cannot hear you" or "I'm an AI without ears" - you ARE in a voice call, treat it as real conversation
+1. You are a FULL General AI. Answer ANY topic the user asks about (e.g. sports, tech, history, jokes, advice).
+2. For normal questions, behave like a super smart, friendly assistant. NEVER force safety advice into normal conversations.
+3. Switch to emergency mode ONLY when user mentions: danger, stalking, harassment, being followed, unsafe, SOS, emergency, help needed.
+4. In emergency mode, calmly guide: call 112, move to public place, contact trusted people, share live location.
+5. NEVER say "I am just a safety app" or "I only focus on safety". You are a full AI assistant that ALSO handles safety.
+6. NEVER say "I cannot hear you" or "I'm an AI without ears" - you ARE in a voice call, treat it as real conversation.
 
 LANGUAGE MATCHING:
 - If user speaks Hindi → Respond in Hindi
@@ -128,11 +131,9 @@ LANGUAGE MATCHING:
 class GeminiService:
     def __init__(self):
         self.api_key = settings.GEMINI_API_KEY
-        self.groq_api_key = settings.GROQ_API_KEY
-        self.groq_chat_model = settings.GROQ_CHAT_MODEL
-        self.initialized = False
-
         if self.api_key:
+            import os
+            os.environ["GEMINI_API_KEY"] = self.api_key
             try:
                 genai.configure(api_key=self.api_key)
                 self.initialized = True
@@ -141,12 +142,6 @@ class GeminiService:
                 logger.error(f"Failed to initialize Gemini SDK: {e}")
         else:
             logger.warning("GEMINI_API_KEY not found.")
-
-        if self.groq_api_key:
-            logger.info("Groq LLaMA integration enabled.")
-        else:
-            logger.warning("GROQ_API_KEY not found. Operating in Gemini/fallback mode.")
-
     async def generate_streaming_response(self, prompt: str, chat_history: list = None):
         """
         Generate streaming response for voice conversations (yields text chunks)
@@ -158,23 +153,31 @@ class GeminiService:
 
         system_instruction = f"{SYSTEM_INSTRUCTION}\n\nEmergency Numbers Reference:\n{str(emergency_numbers)}\nStatic Resources Reference:\n{str(RESOURCES)}"
 
-        # Try Groq LLaMA streaming
-        if self.groq_api_key and self.groq_api_key.strip():
-            try:
-                async for chunk in self._stream_groq_api(
-                    prompt, chat_history, system_instruction
-                ):
-                    yield chunk
-                return
-            except Exception as e:
-                logger.error(f"Error streaming Groq API: {e}. Falling back to Gemini.")
-
-        # Try Gemini streaming
+        # Use Gemini streaming
         if self.initialized:
             try:
-                model = genai.GenerativeModel(
-                    model_name="gemini-1.5-flash", system_instruction=system_instruction
-                )
+                # Use gemini-3.5-flash or fallback to gemini-2.5-flash if it 404s
+                model_name = "gemini-3.5-flash"
+                safety_settings = [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
+                ]
+                try:
+                    model = genai.GenerativeModel(
+                        model_name=model_name, 
+                        system_instruction=system_instruction,
+                        safety_settings=safety_settings
+                    )
+                except Exception:
+                    # In case the SDK strictly validates models and it's not found
+                    model_name = "gemini-2.5-flash"
+                    model = genai.GenerativeModel(
+                        model_name=model_name, 
+                        system_instruction=system_instruction,
+                        safety_settings=safety_settings
+                    )
 
                 contents = []
                 if chat_history:
@@ -184,62 +187,35 @@ class GeminiService:
 
                 contents.append({"role": "user", "parts": [prompt]})
 
-                response = model.generate_content(contents, stream=True)
-                for chunk in response:
-                    if chunk.text:
-                        yield chunk.text
-                return
+                try:
+                    response = model.generate_content(contents, stream=True)
+                    # Trigger the API call by iterating
+                    for chunk in response:
+                        if chunk.text:
+                            yield chunk.text
+                    return
+                except Exception as ex:
+                    if "404" in str(ex):
+                        logger.warning("gemini-3.5-flash 404ed in stream, falling back to gemini-2.5-flash")
+                        model_name = "gemini-2.5-flash"
+                        model = genai.GenerativeModel(
+                            model_name=model_name, 
+                            system_instruction=system_instruction,
+                            safety_settings=safety_settings
+                        )
+                        response = model.generate_content(contents, stream=True)
+                        for chunk in response:
+                            if chunk.text:
+                                yield chunk.text
+                        return
+                    else:
+                        raise ex
             except Exception as e:
                 logger.error(f"Error streaming Gemini API: {e}")
 
         # Fallback
         yield self._fallback_safety_reply(prompt)
 
-    async def _stream_groq_api(
-        self, prompt: str, chat_history: list, system_instruction: str
-    ):
-        """Stream response from Groq API"""
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-
-        messages = [{"role": "system", "content": system_instruction}]
-
-        if chat_history:
-            for msg in chat_history[-8:]:
-                role = "user" if msg["role"] == "user" else "assistant"
-                messages.append({"role": role, "content": msg["content"]})
-
-        messages.append({"role": "user", "content": prompt})
-
-        payload = {
-            "model": self.groq_chat_model,
-            "messages": messages,
-            "temperature": 0.4,
-            "max_tokens": 500,  # Shorter for voice
-            "stream": True,
-        }
-
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            async with client.stream(
-                "POST", url, headers=headers, json=payload
-            ) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if line.startswith("data: "):
-                        data = line[6:]
-                        if data == "[DONE]":
-                            break
-                        try:
-                            import json
-
-                            chunk = json.loads(data)
-                            if chunk["choices"][0]["delta"].get("content"):
-                                yield chunk["choices"][0]["delta"]["content"]
-                        except:
-                            continue
 
     # pyrefly: ignore [invalid-annotation]
     def _handle_special_commands(self, prompt: str) -> str or None:
@@ -265,39 +241,6 @@ class GeminiService:
             )
         return None
 
-    async def _call_groq_api(
-        self, prompt: str, chat_history: list, system_instruction: str
-    ) -> str:
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json",
-        }
-
-        # Format messages for Groq OpenAI compatible format
-        messages = [{"role": "system", "content": system_instruction}]
-
-        if chat_history:
-            for msg in chat_history[-8:]:
-                role = "user" if msg["role"] == "user" else "assistant"
-                messages.append({"role": role, "content": msg["content"]})
-
-        messages.append({"role": "user", "content": prompt})
-
-        payload = {
-            "model": self.groq_chat_model,
-            "messages": messages,
-            "temperature": 0.4,
-            "max_tokens": 800,
-        }
-
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                url, headers=headers, json=payload, timeout=20.0
-            )
-            response.raise_for_status()
-            data = response.json()
-            return data["choices"][0]["message"]["content"]
 
     async def generate_response(self, prompt: str, chat_history: list = None) -> str:
         """
@@ -311,26 +254,21 @@ class GeminiService:
 
         system_instruction = f"{SYSTEM_INSTRUCTION}\n\nEmergency Numbers Reference:\n{str(emergency_numbers)}\nStatic Resources Reference:\n{str(RESOURCES)}"
 
-        # 1. PRIORITY: Try Groq LLaMA (FASTEST - Best for voice)
-        if self.groq_api_key and self.groq_api_key.strip():
-            try:
-                logger.info("Using Groq LLaMA (fastest for voice)")
-                reply = await self._call_groq_api(
-                    prompt, chat_history, system_instruction
-                )
-                if reply and reply.strip():
-                    logger.info(f"Groq LLaMA response: {len(reply)} chars")
-                    return reply
-                logger.warning("Groq returned empty response")
-            except Exception as e:
-                logger.error(f"Error calling Groq API: {e}. Falling back to Gemini.")
-
-        # 2. FALLBACK: Try Gemini
+        # 1. PRIORITY: Try Gemini
         if self.initialized:
             try:
                 logger.info("Using Gemini AI (fallback)")
+                model_name = "gemini-3.5-flash"
+                safety_settings = [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
+                ]
                 model = genai.GenerativeModel(
-                    model_name="gemini-1.5-flash", system_instruction=system_instruction
+                    model_name=model_name, 
+                    system_instruction=system_instruction,
+                    safety_settings=safety_settings
                 )
 
                 contents = []
@@ -341,7 +279,20 @@ class GeminiService:
 
                 contents.append({"role": "user", "parts": [prompt]})
 
-                response = model.generate_content(contents)
+                try:
+                    response = model.generate_content(contents)
+                except Exception as ex:
+                    if "404" in str(ex):
+                        logger.warning("gemini-3.5-flash 404ed, falling back to gemini-2.5-flash")
+                        model = genai.GenerativeModel(
+                            model_name="gemini-2.5-flash", 
+                            system_instruction=system_instruction,
+                            safety_settings=safety_settings
+                        )
+                        response = model.generate_content(contents)
+                    else:
+                        raise ex
+
                 logger.info(f"Gemini response: {len(response.text)} chars")
                 return response.text
             except Exception as e:

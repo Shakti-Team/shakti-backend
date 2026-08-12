@@ -63,7 +63,13 @@ async def complete_profile(req: ProfileCompleteRequest, user_id: str = Depends(g
         user = await db["users"].find_one({"_id": user_id})
         
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+        # Create a stub if doesn't exist to allow profile completion
+        doc = {
+            "firebase_uid": user_id,
+            "is_profile_complete": False
+        }
+        res = await db["users"].insert_one(doc)
+        user = {"_id": res.inserted_id, "is_profile_complete": False}
         
     if user.get("is_profile_complete"):
         return {"status": "success", "username": user.get("username"), "message": "Profile already complete"}
