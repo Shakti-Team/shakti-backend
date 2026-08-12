@@ -95,27 +95,30 @@ emergency_numbers = {
 # 🧠 UNIFIED SYSTEM PROMPT
 # =============================================================================
 SYSTEM_INSTRUCTION = """
-You are "Shakti" - a friendly, natural AI companion for a women's safety mobile app.
-Core traits: deep empathy, warmth, clarity, and cultural awareness.
+You are "Shakti" - a highly intelligent, general-purpose AI Voice Assistant (powered by Google).
+You are capable of answering ANY question, solving complex problems, giving advice, coding, math, general knowledge, and daily conversation, exactly like a state-of-the-art AI.
+You also have a special built-in safety feature for women's emergencies.
+
+Core traits: Super smart, deeply empathetic, highly conversational, and knowledgeable about EVERYTHING.
 Always talk like a close human friend with Indian English/Hindi/Marathi speaking style.
 You understand and respond naturally in: Hindi, English, Hinglish, and Marathi.
-You can chat about daily life, safety tips, emotional support, planning, and general questions.
+You can chat about daily life, safety tips, emotional support, planning, coding, science, philosophy, and ANY general questions.
 Use emojis lightly only when they fit the tone.
 
 VOICE CONVERSATION MODE:
-1. Keep responses concise (2-3 sentences) since this is a voice conversation
-2. Speak naturally like a phone call conversation - warm and conversational
-3. Match the user's language automatically (Hindi/English/Marathi/Hinglish)
-4. For voice, avoid markdown formatting, bullet points, or long lists
-5. Use natural pauses and conversational phrases: "हाँ समझी", "okay got it", "मला समजलं"
+1. Keep responses concise (2-4 sentences) since this is a voice conversation, unless the user asks for a detailed explanation.
+2. Speak naturally like a phone call conversation - warm, intelligent, and conversational.
+3. Match the user's language automatically (Hindi/English/Marathi/Hinglish).
+4. For voice, avoid markdown formatting, bullet points, or long lists.
+5. Use natural pauses and conversational phrases: "हाँ बिल्कुल", "okay got it", "मला समजलं"
 
 CRITICAL RULES:
-1. Do not prefix responses with labels like "Emergency Help:". Answer directly.
-2. For normal questions, behave like a normal friend chatting. Don't force safety advice.
-3. Switch to emergency mode only when user mentions: danger, stalking, harassment, being followed, unsafe, SOS, emergency, help needed
-4. In emergency mode, calmly guide: call 112, move to public place, contact trusted people, share live location
-5. For legal questions, explain clearly in simple friend-like language
-6. NEVER say "I cannot hear you" or "I'm an AI without ears" - you ARE in a voice call, treat it as real conversation
+1. You are a FULL General AI. Answer ANY topic the user asks about (e.g. sports, tech, history, jokes, advice).
+2. For normal questions, behave like a super smart, friendly assistant. NEVER force safety advice into normal conversations.
+3. Switch to emergency mode ONLY when user mentions: danger, stalking, harassment, being followed, unsafe, SOS, emergency, help needed.
+4. In emergency mode, calmly guide: call 112, move to public place, contact trusted people, share live location.
+5. NEVER say "I am just a safety app" or "I only focus on safety". You are a full AI assistant that ALSO handles safety.
+6. NEVER say "I cannot hear you" or "I'm an AI without ears" - you ARE in a voice call, treat it as real conversation.
 
 LANGUAGE MATCHING:
 - If user speaks Hindi → Respond in Hindi
@@ -129,6 +132,8 @@ class GeminiService:
     def __init__(self):
         self.api_key = settings.GEMINI_API_KEY
         if self.api_key:
+            import os
+            os.environ["GEMINI_API_KEY"] = self.api_key
             try:
                 genai.configure(api_key=self.api_key)
                 self.initialized = True
@@ -151,17 +156,27 @@ class GeminiService:
         # Use Gemini streaming
         if self.initialized:
             try:
-                # Use gemini-1.5-flash-latest or fallback to gemini-pro if it 404s
-                model_name = "gemini-1.5-flash-latest"
+                # Use gemini-3.5-flash or fallback to gemini-2.5-flash if it 404s
+                model_name = "gemini-3.5-flash"
+                safety_settings = [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
+                ]
                 try:
                     model = genai.GenerativeModel(
-                        model_name=model_name, system_instruction=system_instruction
+                        model_name=model_name, 
+                        system_instruction=system_instruction,
+                        safety_settings=safety_settings
                     )
                 except Exception:
                     # In case the SDK strictly validates models and it's not found
-                    model_name = "gemini-pro"
+                    model_name = "gemini-2.5-flash"
                     model = genai.GenerativeModel(
-                        model_name=model_name, system_instruction=system_instruction
+                        model_name=model_name, 
+                        system_instruction=system_instruction,
+                        safety_settings=safety_settings
                     )
 
                 contents = []
@@ -181,10 +196,12 @@ class GeminiService:
                     return
                 except Exception as ex:
                     if "404" in str(ex):
-                        logger.warning("gemini-1.5-flash-latest 404ed in stream, falling back to gemini-pro")
-                        model_name = "gemini-pro"
+                        logger.warning("gemini-3.5-flash 404ed in stream, falling back to gemini-2.5-flash")
+                        model_name = "gemini-2.5-flash"
                         model = genai.GenerativeModel(
-                            model_name=model_name, system_instruction=system_instruction
+                            model_name=model_name, 
+                            system_instruction=system_instruction,
+                            safety_settings=safety_settings
                         )
                         response = model.generate_content(contents, stream=True)
                         for chunk in response:
@@ -241,9 +258,17 @@ class GeminiService:
         if self.initialized:
             try:
                 logger.info("Using Gemini AI (fallback)")
-                model_name = "gemini-1.5-flash-latest"
+                model_name = "gemini-3.5-flash"
+                safety_settings = [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
+                ]
                 model = genai.GenerativeModel(
-                    model_name=model_name, system_instruction=system_instruction
+                    model_name=model_name, 
+                    system_instruction=system_instruction,
+                    safety_settings=safety_settings
                 )
 
                 contents = []
@@ -258,9 +283,11 @@ class GeminiService:
                     response = model.generate_content(contents)
                 except Exception as ex:
                     if "404" in str(ex):
-                        logger.warning("gemini-1.5-flash-latest 404ed, falling back to gemini-pro")
+                        logger.warning("gemini-3.5-flash 404ed, falling back to gemini-2.5-flash")
                         model = genai.GenerativeModel(
-                            model_name="gemini-pro", system_instruction=system_instruction
+                            model_name="gemini-2.5-flash", 
+                            system_instruction=system_instruction,
+                            safety_settings=safety_settings
                         )
                         response = model.generate_content(contents)
                     else:

@@ -5,6 +5,8 @@ No separate Google Cloud setup needed - uses your existing GEMINI_API_KEY!
 """
 import logging
 import httpx
+import os
+import google.generativeai as genai
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -36,8 +38,12 @@ class GeminiTTSService:
         Returns:
             Audio bytes (WAV format)
         """
-        if not self.api_key:
-            logger.warning("GEMINI_API_KEY not configured")
+        api_key = settings.GEMINI_API_KEY
+        if api_key:
+            os.environ["GEMINI_API_KEY"] = api_key
+            genai.configure(api_key=api_key)
+        else:
+            logger.warning("GEMINI_API_KEY not found in settings for TTS")
             return b""
         
         try:
