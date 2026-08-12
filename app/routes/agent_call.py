@@ -155,11 +155,14 @@ async def call_websocket(websocket: WebSocket):
         
         logger.info("📞 Sending welcome message with TTS audio")
         welcome_msg = "Hello, I am on the line. I'm tracking your location and listening. How can I help you?"
-        welcome_audio = await voice_service.text_to_speech(
-            text=welcome_msg, 
-            voice_type=voice_type,
-            language="auto"
-        )
+        if voice_type == "local":
+            welcome_audio = b""
+        else:
+            welcome_audio = await voice_service.text_to_speech(
+                text=welcome_msg, 
+                voice_type=voice_type,
+                language="auto"
+            )
         
         if welcome_audio and len(welcome_audio) > 1000:
             welcome_audio_b64 = base64.b64encode(welcome_audio).decode("utf-8")
@@ -196,13 +199,16 @@ async def call_websocket(websocket: WebSocket):
                     reply = await gemini_service.generate_response(contextual_prompt)
                     logger.info(f"🤖 AI reply: {len(reply)} chars")
                     
-                    # Generate Voice with backend TTS
-                    logger.info(f"🎙️ Generating TTS audio (voice={voice_type})")
-                    audio_bytes = await voice_service.text_to_speech(
-                        text=reply, 
-                        voice_type=voice_type,
-                        language="auto"
-                    )
+                    # Generate Voice with backend TTS if not local
+                    if voice_type == "local":
+                        audio_bytes = b""
+                    else:
+                        logger.info(f"🎙️ Generating TTS audio (voice={voice_type})")
+                        audio_bytes = await voice_service.text_to_speech(
+                            text=reply, 
+                            voice_type=voice_type,
+                            language="auto"
+                        )
                     
                     if audio_bytes and len(audio_bytes) > 1000:
                         audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
