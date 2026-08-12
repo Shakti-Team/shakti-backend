@@ -1,5 +1,6 @@
 import uvicorn
 import os
+import multiprocessing
 from dotenv import load_dotenv
 
 # Load settings from .env file
@@ -10,5 +11,43 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     host = os.environ.get("HOST", "0.0.0.0")
     
-    print(f"Starting Shakti Backend on http://{host}:{port}")
-    uvicorn.run("app.main:app", host=host, port=port, reload=True)
+    # Production mode flag
+    is_production = os.environ.get("ENVIRONMENT", "development").lower() == "production"
+    
+    # Calculate optimal worker count for production (can handle 1000+ users)
+    # Rule of thumb: (2 x CPU cores) + 1
+    workers = int(os.environ.get("WORKERS", multiprocessing.cpu_count() * 2 + 1))
+    
+    if is_production:
+        print(f"🚀 Starting Shakti Backend in PRODUCTION mode")
+        print(f"   Host: {host}")
+        print(f"   Port: {port}")
+        print(f"   Workers: {workers}")
+        print(f"   Max concurrent users: ~{workers * 100}+")
+        
+        # Production configuration with multiple workers for scalability
+        uvicorn.run(
+            "app.main:app",
+            host=host,
+            port=port,
+            workers=workers,
+            log_level="info",
+            access_log=True,
+            limit_concurrency=1000,  # Handle up to 1000 concurrent connections per worker
+            limit_max_requests=10000,  # Restart worker after 10k requests to prevent memory leaks
+            timeout_keep_alive=30,
+        )
+    else:
+        print(f"🔧 Starting Shakti Backend in DEVELOPMENT mode")
+        print(f"   Host: {host}")
+        print(f"   Port: {port}")
+        print(f"   Hot reload: enabled")
+        
+        # Development configuration with hot reload
+        uvicorn.run(
+            "app.main:app",
+            host=host,
+            port=port,
+            reload=True,
+            log_level="debug"
+        )

@@ -142,22 +142,17 @@ async def share_location(sid, data):
         battery = data.get("battery", 100)
         
         if lat is not None and lng is not None:
+            logger.info(f"📍 Location update from {sender_id}: Lat {lat}, Lng {lng}")
             from app.services.location_service import location_service
             import asyncio
-            # Upsert to DB
-            asyncio.create_task(location_service.update_live_location(sender_id, lat, lng, battery))
             
-            db = get_database()
-            # Find guardians
-            guardians = await db.guardians.find({"$or": [{"guardian_id": sender_id}, {"child_id": sender_id}]}).to_list(None)
-            guardian_ids = [g["child_id"] if g["guardian_id"] == sender_id else g["guardian_id"] for g in guardians]
+            speed = data.get("speed")
+            accuracy = data.get("accuracy")
             
-            # Find connections (friends)
-            connections = await db.connections.find({"$or": [{"user_id_1": sender_id}, {"user_id_2": sender_id}]}).to_list(None)
-            friend_ids = [c["user_id_2"] if c["user_id_1"] == sender_id else c["user_id_1"] for c in connections]
+            # Upsert to DB and history
+            asyncio.create_task(location_service.update_live_location(sender_id, lat, lng, battery, 60, speed, accuracy))
             
-            all_receivers = list(set(guardian_ids + friend_ids))
-            
+            all_receivers = await location_service.get_authorized_receivers(sender_id)
             data["sender_id"] = sender_id
             
             # Broadcast to each active receiver
