@@ -19,13 +19,13 @@ class RealtimeService:
             self.active_connections[user_id] = []
         self.active_connections[user_id].append(websocket)
         self.presence[user_id] = "online"
-        
+
         # Send any queued offline messages
         if user_id in self.offline_queue and self.offline_queue[user_id]:
             for msg in self.offline_queue[user_id]:
                 await websocket.send_json(msg)
             self.offline_queue[user_id] = []
-            
+
         logger.info(f"User {user_id} connected. Active connections: {len(self.active_connections[user_id])}")
         await self.broadcast_presence(user_id, "online")
 
@@ -74,21 +74,18 @@ class RealtimeService:
             if receiver_id:
                 # Add sender context
                 message["sender_id"] = user_id
-                
+
                 # Save to database
-                from app.database import get_database
+                from app.database import execute, generate_id
                 from datetime import datetime
-                db = get_database()
-                db_msg = {
-                    "sender_id": user_id,
-                    "receiver_id": receiver_id,
-                    "content": message.get("content", ""),
-                    "type": message.get("msg_type", "text"),
-                    "status": "sent",
-                    "timestamp": datetime.utcnow()
-                }
-                res = await db.chat_messages.insert_one(db_msg)
-                message["id"] = str(res.inserted_id)
+                msg_id = generate_id()
+                room_id = f"dm_{min(user_id, receiver_id)}_{max(user_id, receiver_id)}"
+                await execute(
+                    """INSERT INTO chat_messages (id, message_id, room_id, sender_id, receiver_id, content, type, is_read, created_at)
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
+                    msg_id, msg_id, room_id, user_id, receiver_id, message.get("content", ""), message.get("msg_type", "text"), False, datetime.utcnow()
+                )
+                message["id"] = msg_id
 
                 await self.send_personal_message(receiver_id, message)
                 # Echo back a delivered status
@@ -97,26 +94,25 @@ class RealtimeService:
             # Real-time location stream - broadcast to allowed receivers (e.g., guardians or selected friends)
             lat = message.get("latitude")
             lng = message.get("longitude")
-            
+
             if lat is not None and lng is not None:
                 from app.services.location_service import location_service
                 import asyncio
                 # Upsert to DB so it can be fetched via API
                 asyncio.create_task(location_service.update_live_location(user_id, lat, lng, 100))
-                
+
             receivers = message.get("allowed_receivers", [])
-            
-            from app.database import get_database
-            db = get_database()
-            guardians = await db.guardians.find({"$or": [{"guardian_id": user_id}, {"child_id": user_id}]}).to_list(None)
+
+            from app.database import fetch_all
+            guardians = await fetch_all("SELECT child_id, guardian_id FROM guardians WHERE guardian_id = $1 OR child_id = $1", user_id)
             guardian_ids = [g["child_id"] if g["guardian_id"] == user_id else g["guardian_id"] for g in guardians]
-            
+
             all_receivers = list(set(receivers + guardian_ids))
-            
+
             message["sender_id"] = user_id
             for r_id in all_receivers:
                 await self.send_personal_message(r_id, message)
         elif msg_type == "ping":
             await self.send_personal_message(user_id, {"type": "pong"})
-            
+
 realtime_service = RealtimeService()

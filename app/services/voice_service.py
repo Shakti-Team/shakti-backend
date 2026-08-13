@@ -42,21 +42,21 @@ class VoiceService:
 
         try:
             client = texttospeech.TextToSpeechClient()
-            
+
             # Clean text from markdown
             clean_text = text.replace("**", "").replace("*", "").replace("`", "").replace("#", "")
             input_text = texttospeech.SynthesisInput(text=clean_text)
 
             # Auto-detect language from text
             has_devanagari = any(ord(c) >= 0x0900 and ord(c) <= 0x097F for c in text)
-            
+
             # Marathi detection
             marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "सोबत", "ळ"]
             is_marathi = has_devanagari and any(kw in text for kw in marathi_keywords)
-            
+
             # Select language and BEST QUALITY Neural2/Journey/Studio voices
             gender = "FEMALE" if voice_type.lower() == "female" else "MALE"
-            
+
             if is_marathi:
                 lang = "mr-IN"
                 # Ultra-realistic Marathi Chirp3-HD voices
@@ -83,7 +83,7 @@ class VoiceService:
                 language_code=lang,
                 name=voice_name,
             )
-            
+
             # Premium audio config for natural sound (Gemini-like quality)
             audio_config = texttospeech.AudioConfig(
                 audio_encoding=texttospeech.AudioEncoding.LINEAR16,
@@ -92,18 +92,18 @@ class VoiceService:
                 sample_rate_hertz=24000,  # High quality 24kHz
                 effects_profile_id=["telephony-class-application"],  # Clear phone quality
             )
-            
+
             response = client.synthesize_speech(
                 request={"input": input_text, "voice": voice, "audio_config": audio_config}
             )
-            
+
             if response.audio_content and len(response.audio_content) > 1000:
                 logger.info(f"✅ Google Neural2 TTS success: {len(response.audio_content)} bytes")
                 return response.audio_content
             else:
                 logger.warning("Google TTS returned empty/invalid audio")
                 return b""
-                
+
         except Exception as e:
             logger.error(f"Google TTS failed: {e}")
             return b""
@@ -122,14 +122,14 @@ class VoiceService:
                 logger.info(f"Google TTS success: {len(google_audio)} bytes")
                 return google_audio
             logger.warning("Google TTS failed or returned empty audio")
-        
+
         # PRIORITY 4: ElevenLabs - Premium (if key provided)
         has_elevenlabs_key = bool(
-            self.elevenlabs_api_key and 
+            self.elevenlabs_api_key and
             "your_elevenlabs_api_key" not in self.elevenlabs_api_key and
             len(self.elevenlabs_api_key) > 20
         )
-        
+
         if has_elevenlabs_key:
             logger.info("Trying ElevenLabs TTS as last resort")
             voice_id = ELEVENLABS_VOICES.get(voice_type.lower(), ELEVENLABS_VOICES["female"])

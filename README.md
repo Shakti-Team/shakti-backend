@@ -469,7 +469,7 @@ The backend now includes production-ready settings:
    # Set environment variable
    export ENVIRONMENT=production  # Linux/Mac
    set ENVIRONMENT=production     # Windows CMD
-   
+
    # Run with auto-calculated workers
    python run.py
    # Automatically uses (CPU cores × 2 + 1) workers
@@ -682,6 +682,6 @@ Shakti is an AI-powered safety platform designed to provide immediate assistance
 
 **🌸 Built with love for women's safety 🌸**
 
-**Version:** 2.0.0 (with Voice Assistant)  
-**Last Updated:** August 2, 2026  
+**Version:** 2.0.0 (with Voice Assistant)
+**Last Updated:** August 2, 2026
 **Maintained by:** Shakti Safety Team

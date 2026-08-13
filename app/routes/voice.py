@@ -17,10 +17,10 @@ async def text_to_speech(
         raise HTTPException(status_code=400, detail="Text parameter cannot be empty.")
 
     audio_bytes = await voice_service.text_to_speech(text, voice_type=voice_type)
-    
+
     if not audio_bytes:
         raise HTTPException(
-            status_code=500, 
+            status_code=500,
             detail="Failed to generate audio. Check GROQ_API_KEY or fallback TTS configuration."
         )
 

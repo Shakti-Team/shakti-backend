@@ -11,6 +11,13 @@ class Settings(BaseSettings):
     MONGODB_URI: str = Field(default="mongodb://localhost:27017")
     DB_NAME: str = Field(default="shakti_db")
 
+    # PostgreSQL Config
+    POSTGRES_HOST: str = Field(default="localhost")
+    POSTGRES_PORT: int = Field(default=5432)
+    POSTGRES_USER: str = Field(default="postgres")
+    POSTGRES_PASSWORD: str = Field(default="")
+    POSTGRES_DB: str = Field(default="shakti_db")
+
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
     GROQ_API_KEY: str = Field(default="")
@@ -35,7 +42,7 @@ class Settings(BaseSettings):
     VOICE_CHUNK_SIZE: int = Field(default=1024)
     WEBSOCKET_PING_INTERVAL: int = Field(default=20)
     WEBSOCKET_TIMEOUT: int = Field(default=300)
-    
+
     # Threat Detection
     THREAT_KEYWORDS: str = Field(default="kill,murder,danger,attack,assault,help,bachao,maaro,madat,vachva,emergency")
     EMERGENCY_CONFIDENCE_THRESHOLD: float = Field(default=0.7)

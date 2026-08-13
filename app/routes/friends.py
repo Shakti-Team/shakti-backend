@@ -1,26 +1,27 @@
-from fastapi import APIRouter, HTTPException, Depends, Header
-from pydantic import BaseModel
-from typing import List, Optional
-import datetime
+import base64
+import json
 import random
 import string
-from bson import ObjectId
-from app.database import get_database
+import datetime
+from typing import List, Optional
+from fastapi import APIRouter, HTTPException, Depends, Header
+from pydantic import BaseModel
+from app.database import get_database, fetch_one, fetch_all, execute, generate_id
 from app.models.connection import ConnectionType, ConnectionStatus
 from app.services.realtime_service import realtime_service
 
 router = APIRouter(prefix="/api/friends", tags=["Friends"])
 
+
 class FriendRequest(BaseModel):
     target_user_id: str
     connection_type: ConnectionType = ConnectionType.FRIEND
+
 
 class AcceptRequest(BaseModel):
     request_id: str
     pairing_code: Optional[str] = None
 
-import base64
-import json
 
 async def get_current_user_id(authorization: str = Header(None), x_user_id: str = Header(None)):
     if authorization and authorization.startswith("Bearer "):
@@ -35,57 +36,43 @@ async def get_current_user_id(authorization: str = Header(None), x_user_id: str 
                 return payload["uid"]
         except Exception:
             pass
-            
+
     if x_user_id:
         return x_user_id
-        
+
     return "current_user_id"
+
+
 def generate_pairing_code():
     return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
 
+
 async def get_user_by_id(db, id_str):
-    try:
-        obj_id = ObjectId(id_str)
-    except:
-        obj_id = None
-        
-    q = {"$or": [{"firebase_uid": id_str}, {"_id": id_str}]}
-    if obj_id:
-        q["$or"].append({"_id": obj_id})
-        
-    return await db["users"].find_one(q)
+    return await fetch_one("SELECT * FROM users WHERE firebase_uid = $1 OR id = $1 OR username = $1", id_str)
+
 
 @router.post("/request")
 async def send_connection_request(req: FriendRequest, user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    # Check if a pending request already exists
-    existing = await db["connection_requests"].find_one({
-        "from_user_id": user_id,
-        "to_user_id": req.target_user_id,
-        "status": ConnectionStatus.PENDING.value
-    })
-    
+    existing = await fetch_one(
+        "SELECT * FROM connection_requests WHERE from_user_id = $1 AND to_user_id = $2 AND status = $3",
+        user_id, req.target_user_id, ConnectionStatus.PENDING.value
+    )
+
     if existing:
         raise HTTPException(status_code=400, detail="Request already sent")
-        
+
     pairing_code = generate_pairing_code() if req.connection_type == ConnectionType.PARENT else None
-    
-    doc = {
-        "from_user_id": user_id,
-        "to_user_id": req.target_user_id,
-        "connection_type": req.connection_type.value,
-        "status": ConnectionStatus.PENDING.value,
-        "pairing_code": pairing_code,
-        "created_at": datetime.datetime.utcnow(),
-        "updated_at": datetime.datetime.utcnow()
-    }
-    
-    res = await db["connection_requests"].insert_one(doc)
-    
-    # Notify target user via WebSocket
+    req_id = generate_id()
+    now = datetime.datetime.utcnow()
+
+    await execute(
+        """INSERT INTO connection_requests (id, from_user_id, to_user_id, connection_type, status, pairing_code, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+        req_id, user_id, req.target_user_id, req.connection_type.value, ConnectionStatus.PENDING.value, pairing_code, now, now
+    )
+
     try:
-        current_user = await get_user_by_id(db, user_id)
+        current_user = await get_user_by_id(None, user_id)
         sender_name = current_user.get("name", "Someone") if current_user else "Someone"
         await realtime_service.send_personal_message(req.target_user_id, {
             "type": "friend_request",
@@ -94,57 +81,45 @@ async def send_connection_request(req: FriendRequest, user_id: str = Depends(get
         })
     except Exception as e:
         print(f"Failed to send WS notification: {e}")
-        
+
     return {
-        "status": "success", 
+        "status": "success",
         "message": f"{req.connection_type.value.capitalize()} request sent",
-        "request_id": str(res.inserted_id),
+        "request_id": req_id,
         "pairing_code": pairing_code
     }
 
+
 @router.post("/accept")
 async def accept_connection_request(req: AcceptRequest, user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    try:
-        obj_id = ObjectId(req.request_id)
-    except:
-        raise HTTPException(status_code=400, detail="Invalid request ID format")
-        
-    request = await db["connection_requests"].find_one({"_id": obj_id})
+    request = await fetch_one("SELECT * FROM connection_requests WHERE id = $1", req.request_id)
     if not request:
         raise HTTPException(status_code=404, detail="Request not found")
-        
+
     if request["to_user_id"] != user_id:
-        # Check if the mock user_id logic is preventing acceptance. For demo, we bypass if "current_user_id".
         if user_id != "current_user_id":
             raise HTTPException(status_code=403, detail="Not authorized to accept this request")
-        
+
     if request["status"] != ConnectionStatus.PENDING.value:
         raise HTTPException(status_code=400, detail="Request is not pending")
-        
+
     if request["connection_type"] == ConnectionType.PARENT.value:
         if request.get("pairing_code") and request["pairing_code"] != req.pairing_code:
             raise HTTPException(status_code=400, detail="Invalid pairing code")
-            
-    # Update request status
-    await db["connection_requests"].update_one(
-        {"_id": obj_id},
-        {"$set": {"status": ConnectionStatus.ACCEPTED.value, "updated_at": datetime.datetime.utcnow()}}
+
+    await execute(
+        "UPDATE connection_requests SET status = $1, updated_at = $2 WHERE id = $3",
+        ConnectionStatus.ACCEPTED.value, datetime.datetime.utcnow(), req.request_id
     )
-    
-    # Create connection
-    conn_doc = {
-        "user_id_1": request["from_user_id"],
-        "user_id_2": request["to_user_id"],
-        "connection_type": request["connection_type"],
-        "created_at": datetime.datetime.utcnow()
-    }
-    await db["connections"].insert_one(conn_doc)
-    
-    # Notify original sender
+
+    conn_id = generate_id()
+    await execute(
+        "INSERT INTO connections (id, user_id_1, user_id_2, connection_type, created_at) VALUES ($1, $2, $3, $4, $5)",
+        conn_id, request["from_user_id"], request["to_user_id"], request["connection_type"], datetime.datetime.utcnow()
+    )
+
     try:
-        current_user = await get_user_by_id(db, user_id)
+        current_user = await get_user_by_id(None, user_id)
         acceptor_name = current_user.get("name", "Someone") if current_user else "Someone"
         await realtime_service.send_personal_message(request["from_user_id"], {
             "type": "friend_accept",
@@ -153,54 +128,42 @@ async def accept_connection_request(req: AcceptRequest, user_id: str = Depends(g
         })
     except Exception as e:
         print(f"Failed to send WS notification: {e}")
-        
+
     return {"status": "success", "message": "Request accepted"}
+
 
 @router.post("/reject")
 async def reject_connection_request(req: AcceptRequest, user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    try:
-        obj_id = ObjectId(req.request_id)
-    except:
-        raise HTTPException(status_code=400, detail="Invalid request ID format")
-        
-    await db["connection_requests"].update_one(
-        {"_id": obj_id},
-        {"$set": {"status": ConnectionStatus.REJECTED.value, "updated_at": datetime.datetime.utcnow()}}
+    await execute(
+        "UPDATE connection_requests SET status = $1, updated_at = $2 WHERE id = $3",
+        ConnectionStatus.REJECTED.value, datetime.datetime.utcnow(), req.request_id
     )
-    
+
     return {"status": "success", "message": "Request rejected"}
+
 
 @router.get("/list")
 async def get_connections(user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    cursor = db["connections"].find({
-        "$or": [
-            {"user_id_1": user_id},
-            {"user_id_2": user_id}
-        ]
-    })
-    
-    connections = await cursor.to_list(length=100)
+    connections = await fetch_all(
+        "SELECT * FROM connections WHERE user_id_1 = $1 OR user_id_2 = $1 LIMIT 100",
+        user_id
+    )
+
     result = []
-    
+
     for c in connections:
         other_id = c["user_id_2"] if c["user_id_1"] == user_id else c["user_id_1"]
-        
-        # In a real app we would join with users collection here
-        other_user = await get_user_by_id(db, other_id)
-        
-        # Fetch last message
+
+        other_user = await get_user_by_id(None, other_id)
+
         pair = [user_id, other_id]
         pair.sort()
         room_id = f"dm_{pair[0]}_{pair[1]}"
-        last_msg_doc = await db["chat_messages"].find_one({"room_id": room_id}, sort=[("created_at", -1)])
+        last_msg_doc = await fetch_one("SELECT content FROM chat_messages WHERE room_id = $1 ORDER BY created_at DESC LIMIT 1", room_id)
         last_message = last_msg_doc.get("content") if last_msg_doc else None
-        
+
         result.append({
-            "connection_id": str(c["_id"]),
+            "connection_id": str(c["id"]),
             "user_id": other_id,
             "username": other_user.get("username", "Unknown") if other_user else "Unknown",
             "name": other_user.get("name", "Unknown") if other_user else "Unknown",
@@ -209,30 +172,29 @@ async def get_connections(user_id: str = Depends(get_current_user_id)):
             "room_id": room_id,
             "last_message": last_message
         })
-        
+
     return result
+
 
 @router.get("/unread-counts")
 async def get_friends_unread_counts(user_id: str = Depends(get_current_user_id)):
     return {"counts": {}}
 
+
 @router.get("/requests")
 async def get_incoming_requests(user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    cursor = db["connection_requests"].find({
-        "to_user_id": user_id,
-        "status": ConnectionStatus.PENDING.value
-    })
-    
-    requests = await cursor.to_list(length=50)
+    requests = await fetch_all(
+        "SELECT * FROM connection_requests WHERE to_user_id = $1 AND status = $2 LIMIT 50",
+        user_id, ConnectionStatus.PENDING.value
+    )
+
     result = []
-    
+
     for r in requests:
-        from_user = await get_user_by_id(db, r["from_user_id"])
-        
+        from_user = await get_user_by_id(None, r["from_user_id"])
+
         result.append({
-            "request_id": str(r["_id"]),
+            "request_id": str(r["id"]),
             "from_user_id": r["from_user_id"],
             "username": from_user.get("username", "Unknown") if from_user else "Unknown",
             "name": from_user.get("name", "Unknown") if from_user else "Unknown",
@@ -240,26 +202,24 @@ async def get_incoming_requests(user_id: str = Depends(get_current_user_id)):
             "connection_type": r.get("connection_type"),
             "created_at": r.get("created_at")
         })
-        
+
     return result
+
 
 @router.get("/sent-requests")
 async def get_sent_requests(user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    cursor = db["connection_requests"].find({
-        "from_user_id": user_id,
-        "status": ConnectionStatus.PENDING.value
-    })
-    
-    requests = await cursor.to_list(length=50)
+    requests = await fetch_all(
+        "SELECT * FROM connection_requests WHERE from_user_id = $1 AND status = $2 LIMIT 50",
+        user_id, ConnectionStatus.PENDING.value
+    )
+
     result = []
-    
+
     for r in requests:
-        to_user = await get_user_by_id(db, r["to_user_id"])
-        
+        to_user = await get_user_by_id(None, r["to_user_id"])
+
         result.append({
-            "request_id": str(r["_id"]),
+            "request_id": str(r["id"]),
             "to_user_id": r["to_user_id"],
             "username": to_user.get("username", "Unknown") if to_user else "Unknown",
             "name": to_user.get("name", "Unknown") if to_user else "Unknown",
@@ -268,5 +228,5 @@ async def get_sent_requests(user_id: str = Depends(get_current_user_id)):
             "pairing_code": r.get("pairing_code"),
             "created_at": r.get("created_at")
         })
-        
+
     return result

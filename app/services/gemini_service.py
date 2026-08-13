@@ -122,7 +122,7 @@ CRITICAL RULES:
 
 LANGUAGE MATCHING:
 - If user speaks Hindi → Respond in Hindi
-- If user speaks English → Respond in English  
+- If user speaks English → Respond in English
 - If user mixes both (Hinglish) → Mirror their style
 - If user speaks Marathi → Respond in Marathi
 """
@@ -166,7 +166,7 @@ class GeminiService:
                 ]
                 try:
                     model = genai.GenerativeModel(
-                        model_name=model_name, 
+                        model_name=model_name,
                         system_instruction=system_instruction,
                         safety_settings=safety_settings
                     )
@@ -174,7 +174,7 @@ class GeminiService:
                     # In case the SDK strictly validates models and it's not found
                     model_name = "gemini-2.5-flash"
                     model = genai.GenerativeModel(
-                        model_name=model_name, 
+                        model_name=model_name,
                         system_instruction=system_instruction,
                         safety_settings=safety_settings
                     )
@@ -199,7 +199,7 @@ class GeminiService:
                         logger.warning("gemini-3.5-flash 404ed in stream, falling back to gemini-2.5-flash")
                         model_name = "gemini-2.5-flash"
                         model = genai.GenerativeModel(
-                            model_name=model_name, 
+                            model_name=model_name,
                             system_instruction=system_instruction,
                             safety_settings=safety_settings
                         )
@@ -266,7 +266,7 @@ class GeminiService:
                     {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
                 ]
                 model = genai.GenerativeModel(
-                    model_name=model_name, 
+                    model_name=model_name,
                     system_instruction=system_instruction,
                     safety_settings=safety_settings
                 )
@@ -285,7 +285,7 @@ class GeminiService:
                     if "404" in str(ex):
                         logger.warning("gemini-3.5-flash 404ed, falling back to gemini-2.5-flash")
                         model = genai.GenerativeModel(
-                            model_name="gemini-2.5-flash", 
+                            model_name="gemini-2.5-flash",
                             system_instruction=system_instruction,
                             safety_settings=safety_settings
                         )

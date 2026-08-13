@@ -67,34 +67,28 @@ async def send_message(sid, data):
     """Handle incoming chat message"""
     room_id = data.get("room_id")
     message = data.get("content") or data.get("message")
-    
+
     session = await sio.get_session(sid)
     sender_id = data.get("sender_id") or (session.get("user_id") if session else None)
-    
+
     if room_id and message and sender_id:
         import uuid
         msg_id = str(uuid.uuid4())
-        
+
         data["sender_id"] = sender_id
         data["message_id"] = msg_id
         data["created_at"] = data.get("timestamp") or datetime.datetime.utcnow().isoformat()
         data["status"] = "sent"
 
-        db = get_database()
-        if db is not None:
-            doc = {
-                "message_id": msg_id,
-                "client_message_id": data.get("client_message_id"),
-                "room_id": room_id,
-                "sender_id": sender_id,
-                "content": message,
-                "is_read": False,
-                "created_at": datetime.datetime.utcnow()
-            }
-            await db["chat_messages"].insert_one(doc)
-            
+        from app.database import execute, generate_id
+        await execute(
+            """INSERT INTO chat_messages (id, message_id, client_message_id, room_id, sender_id, content, is_read, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+            generate_id(), msg_id, data.get("client_message_id"), room_id, sender_id, message, False, datetime.datetime.utcnow()
+        )
+
         await sio.emit("receive_message", data, room=room_id, skip_sid=sid)
-        
+
         if room_id.startswith("dm_"):
             parts = room_id.split('_')
             if len(parts) >= 3:
@@ -107,7 +101,7 @@ async def send_message(sid, data):
                     "message_id": msg_id
                 }
                 await realtime_service.send_personal_message(recipient_id, payload)
-                
+
         return {"status": "success", "message": data}
     return {"status": "error", "detail": "Missing fields"}
 
@@ -132,7 +126,7 @@ async def share_location(sid, data):
     room_id = data.get("room_id")  # Can share in a specific chat room
     session = await sio.get_session(sid)
     sender_id = session.get("user_id") if session else None
-    
+
     if room_id:
         await sio.emit("update_location", data, room=room_id, skip_sid=sid)
     elif sender_id:
@@ -140,21 +134,21 @@ async def share_location(sid, data):
         lat = data.get("latitude")
         lng = data.get("longitude")
         battery = data.get("battery", 100)
-        
+
         if lat is not None and lng is not None:
             logger.info(f"📍 Location update from {sender_id}: Lat {lat}, Lng {lng}")
             from app.services.location_service import location_service
             import asyncio
-            
+
             speed = data.get("speed")
             accuracy = data.get("accuracy")
-            
+
             # Upsert to DB and history
             asyncio.create_task(location_service.update_live_location(sender_id, lat, lng, battery, 60, speed, accuracy))
-            
+
             all_receivers = await location_service.get_authorized_receivers(sender_id)
             data["sender_id"] = sender_id
-            
+
             # Broadcast to each active receiver
             from app.services.chat_socket import connected_users
             for r_id in all_receivers:

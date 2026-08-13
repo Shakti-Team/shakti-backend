@@ -67,50 +67,56 @@ class ShareLocationRequest(BaseModel):
 
 @router.post("/share")
 async def share_location(req: ShareLocationRequest, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    await db.location_permissions.update_one(
-        {"owner_id": uid},
-        {
-            "$set": {
-                "shared_with": req.friend_ids,
-                "enabled": True,
-                "updated_at": datetime.utcnow()
-            },
-            "$setOnInsert": {
-                "created_at": datetime.utcnow()
-            }
-        },
-        upsert=True
+    from app.database import execute, generate_id
+    perm_id = generate_id()
+    now = datetime.utcnow()
+    shared_json = json.dumps(req.friend_ids)
+
+    await execute(
+        """INSERT INTO location_permissions (id, owner_id, shared_with, enabled, created_at, updated_at)
+           VALUES ($1, $2, $3::jsonb, TRUE, $4, $4)
+           ON CONFLICT (owner_id) DO UPDATE
+           SET shared_with = EXCLUDED.shared_with, enabled = TRUE, updated_at = EXCLUDED.updated_at""",
+        perm_id, uid, shared_json, now
     )
     return {"status": "success", "shared_with": req.friend_ids, "enabled": True}
 
+
 @router.post("/share/stop")
 async def stop_location_sharing(uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    await db.location_permissions.update_one(
-        {"owner_id": uid},
-        {"$set": {"enabled": False, "updated_at": datetime.utcnow()}},
-        upsert=True
+    from app.database import execute, generate_id
+    perm_id = generate_id()
+    now = datetime.utcnow()
+
+    await execute(
+        """INSERT INTO location_permissions (id, owner_id, enabled, created_at, updated_at)
+           VALUES ($1, $2, FALSE, $3, $3)
+           ON CONFLICT (owner_id) DO UPDATE
+           SET enabled = FALSE, updated_at = EXCLUDED.updated_at""",
+        perm_id, uid, now
     )
     return {"status": "success", "enabled": False}
 
+
 @router.get("/sharing")
 async def get_sharing_status(uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    perm = await db.location_permissions.find_one({"owner_id": uid})
+    from app.database import fetch_one
+    perm = await fetch_one("SELECT * FROM location_permissions WHERE owner_id = $1", uid)
     if not perm:
         return {"enabled": False, "shared_with": []}
-        
+
+    shared = perm.get("shared_with", [])
+    if isinstance(shared, str):
+        try:
+            shared = json.loads(shared)
+        except Exception:
+            shared = []
+
     return {
         "enabled": perm.get("enabled", False),
-        "shared_with": perm.get("shared_with", [])
+        "shared_with": shared
     }
+
 
 class GeofenceCreate(BaseModel):
     child_user_id: str
@@ -119,34 +125,30 @@ class GeofenceCreate(BaseModel):
     longitude: float
     radius_meters: float = 100.0
 
+
 @router.post("/geofences")
 async def create_geofence(req: GeofenceCreate, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    doc = {
-        "parent_user_id": uid,
-        "child_user_id": req.child_user_id,
-        "name": req.name,
-        "latitude": req.latitude,
-        "longitude": req.longitude,
-        "radius_meters": req.radius_meters,
-        "created_at": datetime.utcnow()
-    }
-    
-    res = await db["geofences"].insert_one(doc)
-    return {"status": "success", "geofence_id": str(res.inserted_id)}
+    from app.database import execute, generate_id
+    geo_id = generate_id()
+    now = datetime.utcnow()
+
+    await execute(
+        """INSERT INTO geofences (id, parent_user_id, child_user_id, name, latitude, longitude, radius_meters, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+        geo_id, uid, req.child_user_id, req.name, req.latitude, req.longitude, req.radius_meters, now
+    )
+    return {"status": "success", "geofence_id": geo_id}
+
 
 @router.get("/geofences/{child_id}")
 async def get_geofences(child_id: str, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    cursor = db["geofences"].find({"parent_user_id": uid, "child_user_id": child_id})
-    geofences = await cursor.to_list(length=20)
-    
-    for g in geofences:
-        g["_id"] = str(g["_id"])
-        
-    return geofences
+    from app.database import fetch_all
+    geofences = await fetch_all(
+        "SELECT * FROM geofences WHERE parent_user_id = $1 AND child_user_id = $2 LIMIT 20",
+        uid, child_id
+    )
 
+    for g in geofences:
+        g["_id"] = str(g["id"])
+
+    return geofences

@@ -106,7 +106,7 @@ async def test_voice():
         "नमस्ते, मैं शक्ति हूँ। आपकी सुरक्षा मेरी ज़िम्मेदारी है।",
         voice_type="female"
     )
-    
+
     if audio and len(audio) > 1000:
         print("✅ Google Neural2 TTS working!")
         with open("test_output.wav", "wb") as f:
@@ -130,7 +130,7 @@ asyncio.run(test_voice())
 - **Neural2/WaveNet**: $16 per 1 million characters (~₹1,300)
 - **Standard**: $4 per 1 million characters (~₹330)
 
-**Example**: 
+**Example**:
 - 1 voice message = ~100 characters
 - 1 million characters = 10,000 voice messages
 - Cost = **0 rupees** (free tier में)
