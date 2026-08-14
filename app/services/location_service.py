@@ -36,23 +36,13 @@ class LocationService:
             "timestamp": now
         })
         
-        # Geofence breach check
-        geofences = await db.geofences.find({"child_user_id": user_id}).to_list(length=10)
-        for g in geofences:
-            import math
-            def haversine(lat1, lon1, lat2, lon2):
-                R = 6371000 # radius of Earth in meters
-                phi1, phi2 = math.radians(lat1), math.radians(lat2)
-                dphi = math.radians(lat2 - lat1)
-                dlambda = math.radians(lon2 - lon1)
-                a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2)**2
-                return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-                
-            dist = haversine(lat, lng, g["latitude"], g["longitude"])
-            is_inside = dist <= g.get("radius_meters", 100.0)
-            
-            if not is_inside:
-                pass
+        # Geofence + active trip monitoring (async, non-blocking)
+        import asyncio
+        from app.services.parental_service import check_geofences, check_active_trip, check_battery
+        asyncio.create_task(check_geofences(user_id, lat, lng))
+        asyncio.create_task(check_active_trip(user_id, lat, lng, speed))
+        if battery is not None and battery >= 0:
+            asyncio.create_task(check_battery(user_id, battery))
 
     async def get_authorized_receivers(self, owner_id: str):
         """Returns a list of user_ids that are authorized to receive owner_id's location."""
