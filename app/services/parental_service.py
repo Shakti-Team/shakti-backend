@@ -268,6 +268,38 @@ async def notify_parent(parent_id: str, child_id: str, event_type: str, title: s
     # FCM (remote push, works when parent app is closed)
     await send_fcm_notification(parent_id, title, body, data)
 
+    # Automated safety alert message in the 1-on-1 chat room
+    try:
+        uids = sorted([parent_id, child_id])
+        room_id = f"room_{uids[0]}_{uids[1]}"
+        
+        db = get_database()
+        alert_content = f"📍 [Safety Alert] {title}\n{body}"
+        
+        chat_msg = {
+            "room_id": room_id,
+            "sender_id": child_id,
+            "receiver_id": parent_id,
+            "content": alert_content,
+            "msg_type": "system_alert",
+            "status": "sent",
+            "timestamp": datetime.utcnow()
+        }
+        res = await db.chat_messages.insert_one(chat_msg)
+        
+        from app.services.realtime_service import realtime_service
+        await realtime_service.send_personal_message(parent_id, {
+            "type": "chat",
+            "room_id": room_id,
+            "sender_id": child_id,
+            "content": alert_content,
+            "msg_type": "system_alert",
+            "id": str(res.inserted_id),
+            "timestamp": chat_msg["timestamp"].isoformat()
+        })
+    except Exception as chat_err:
+        logger.warning(f"Auto chat alert failed: {chat_err}")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Geofence state machine
@@ -351,20 +383,37 @@ async def check_geofences(child_id: str, lat: float, lng: float):
         child_user = await db["users"].find_one({"firebase_uid": child_id})
         child_name = child_user.get("name", "Your child") if child_user else "Your child"
 
-        if event_type == "enter" and geo.get("notify_on_enter", True):
-            await notify_parent(
-                parent_id, child_id, "geofence_enter",
-                f"Arrived at {geo_name}",
-                f"{child_name} has arrived at {geo_name}.",
-                {"geofence_id": geo_id, "geofence_name": geo_name},
-            )
-        elif event_type == "exit" and geo.get("notify_on_exit", True):
-            await notify_parent(
-                parent_id, child_id, "geofence_exit",
-                f"Left {geo_name}",
-                f"{child_name} has left {geo_name}.",
-                {"geofence_id": geo_id, "geofence_name": geo_name},
-            )
+        zone_type = geo.get("zone_type", "safe")
+        if zone_type == "restricted":
+            if event_type == "enter" and geo.get("notify_on_enter", True):
+                await notify_parent(
+                    parent_id, child_id, "danger_zone",
+                    f"⚠️ DANGER: Entered Restricted Area",
+                    f"⚠️ ALERT: {child_name} has entered restricted/danger zone '{geo_name}'. Please check on them immediately!",
+                    {"geofence_id": geo_id, "geofence_name": geo_name, "zone_type": "restricted"},
+                )
+            elif event_type == "exit" and geo.get("notify_on_exit", True):
+                await notify_parent(
+                    parent_id, child_id, "safe_exit",
+                    f"Left Restricted Area",
+                    f"{child_name} has left restricted zone '{geo_name}'.",
+                    {"geofence_id": geo_id, "geofence_name": geo_name, "zone_type": "restricted"},
+                )
+        else:
+            if event_type == "enter" and geo.get("notify_on_enter", True):
+                await notify_parent(
+                    parent_id, child_id, "geofence_enter",
+                    f"Arrived at {geo_name}",
+                    f"{child_name} has arrived at {geo_name}.",
+                    {"geofence_id": geo_id, "geofence_name": geo_name},
+                )
+            elif event_type == "exit" and geo.get("notify_on_exit", True):
+                await notify_parent(
+                    parent_id, child_id, "geofence_exit",
+                    f"Left {geo_name}",
+                    f"{child_name} has left {geo_name}.",
+                    {"geofence_id": geo_id, "geofence_name": geo_name},
+                )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

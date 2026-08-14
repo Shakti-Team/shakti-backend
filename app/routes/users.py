@@ -137,13 +137,20 @@ async def get_my_profile(user_id: str = Depends(get_current_user_id), authorizat
             
     contacts = user.get("emergency_contacts", [])
     
+    # Auto-generate parent_code if missing
+    if not user.get("parent_code"):
+        from app.services.parental_service import ensure_parent_code
+        await ensure_parent_code(user_id)
+        user = await db["users"].find_one({"firebase_uid": user_id}) or user
+
     return {
         "is_profile_complete": user.get("is_profile_complete", False),
         "has_emergency_contacts": len(contacts) >= 2,
         "emergency_contacts": contacts,
         "username": user.get("username", ""),
         "name": user.get("name", ""),
-        "profile_picture_url": user.get("profile_picture_url", picture if 'picture' in locals() else "")
+        "profile_picture_url": user.get("profile_picture_url", picture if 'picture' in locals() else ""),
+        "parent_code": user.get("parent_code", ""),
     }
 
 @router.get("/search")

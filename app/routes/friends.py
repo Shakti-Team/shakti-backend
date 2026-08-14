@@ -124,7 +124,7 @@ async def accept_connection_request(req: AcceptRequest, user_id: str = Depends(g
         raise HTTPException(status_code=400, detail="Request is not pending")
         
     if request["connection_type"] == ConnectionType.PARENT.value:
-        if request.get("pairing_code") and request["pairing_code"] != req.pairing_code:
+        if req.pairing_code and request.get("pairing_code") and request["pairing_code"] != req.pairing_code:
             raise HTTPException(status_code=400, detail="Invalid pairing code")
             
     # Update request status
@@ -141,6 +141,28 @@ async def accept_connection_request(req: AcceptRequest, user_id: str = Depends(g
         "created_at": datetime.datetime.utcnow()
     }
     await db["connections"].insert_one(conn_doc)
+
+    # If this is a parent connection, also create a guardian link
+    if request["connection_type"] == ConnectionType.PARENT.value:
+        from app.services.parental_service import create_guardian_link
+        from_user = await get_user_by_id(db, request["from_user_id"])
+        to_user = await get_user_by_id(db, request["to_user_id"])
+        
+        # When child connects via parent code, to_user is the guardian (parent)
+        if to_user and to_user.get("parent_code"):
+            guardian_id = request["to_user_id"]
+            child_id = request["from_user_id"]
+        elif from_user and from_user.get("parent_code"):
+            guardian_id = request["from_user_id"]
+            child_id = request["to_user_id"]
+        else:
+            guardian_id = request["to_user_id"]
+            child_id = request["from_user_id"]
+
+        await create_guardian_link(
+            guardian_id=guardian_id,
+            child_id=child_id,
+        )
     
     # Notify original sender
     try:
