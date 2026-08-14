@@ -150,33 +150,6 @@ async def call_websocket(websocket: WebSocket):
     logger.info("Call WebSocket connection opened.")
     
     try:
-        voice_type = "female"
-        mode = "assistant"
-        
-        logger.info("📞 Sending welcome message with TTS audio")
-        welcome_msg = "Hello, I am on the line. I'm tracking your location and listening. How can I help you?"
-        if voice_type == "local":
-            welcome_audio = b""
-        else:
-            welcome_audio = await voice_service.text_to_speech(
-                text=welcome_msg, 
-                voice_type=voice_type,
-                language="auto"
-            )
-        
-        if welcome_audio and len(welcome_audio) > 1000:
-            welcome_audio_b64 = base64.b64encode(welcome_audio).decode("utf-8")
-            logger.info(f"✅ Welcome audio generated: {len(welcome_audio)} bytes")
-        else:
-            welcome_audio_b64 = ""
-            logger.error("❌ Welcome audio generation failed")
-        
-        await websocket.send_text(json.dumps({
-            "type": "agent_speech",
-            "content": welcome_msg,
-            "audio_base64": welcome_audio_b64
-        }))
-
         while True:
             data = await websocket.receive_text()
             try:

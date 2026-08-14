@@ -15,8 +15,8 @@ jinja2>=3.1.4
 SpeechRecognition>=3.10.0
 google-cloud-texttospeech>=2.5.0
 
-# For live voice chat (optional)
-pyaudio>=0.2.13
+# For live voice chat (optional client mic recording)
+# pyaudio>=0.2.13  # Note: Optional desktop client library; excluded to prevent MSVC build requirement on Python 3.14
 pydub>=0.25.1
 
 # Real-time Chat and Location
@@ -24,3 +24,8 @@ python-socketio[asyncio_asgi]>=5.11.2
 
 # Production monitoring and performance
 psutil>=5.9.0
+
+# Parental monitoring additions
+firebase-admin>=6.5.0
+polyline>=2.0.0
+requests>=2.31.0

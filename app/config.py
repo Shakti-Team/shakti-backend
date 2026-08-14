@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     THREAT_KEYWORDS: str = Field(default="kill,murder,danger,attack,assault,help,bachao,maaro,madat,vachva,emergency")
     EMERGENCY_CONFIDENCE_THRESHOLD: float = Field(default=0.7)
 
+    # Google Maps / Directions API
+    GOOGLE_DIRECTIONS_API_KEY: str = Field(default="")
+
+    # Firebase Admin SDK (for FCM push notifications)
+    FIREBASE_ADMIN_CREDENTIALS: str = Field(default="")
+
     # App Config
     HOST: str = Field(default="0.0.0.0")
     PORT: int = Field(default=8000)
