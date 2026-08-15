@@ -12,7 +12,7 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
             data = await websocket.receive_text()
             try:
                 message = json.loads(data)
-                await realtime_service.process_message(user_id, message)
+                await realtime_service.handle_message(user_id, message)
             except json.JSONDecodeError:
                 pass # Ignore malformed json
     except WebSocketDisconnect:

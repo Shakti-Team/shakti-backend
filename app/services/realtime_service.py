@@ -95,4 +95,7 @@ class RealtimeService:
         elif msg_type == "ping":
             await self.send_personal_message(user_id, {"type": "pong"})
 
+    # Alias for compatibility
+    process_message = handle_message
+
 realtime_service = RealtimeService()

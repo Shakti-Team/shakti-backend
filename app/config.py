@@ -56,21 +56,23 @@ class Settings(BaseSettings):
     )
 
     def get_database_url(self) -> str:
-        """Returns an asyncpg PostgreSQL connection URL."""
-        if self.DATABASE_URL:
-            url = self.DATABASE_URL
+        """Returns a clean asyncpg PostgreSQL connection URL."""
+        import urllib.parse
+        if self.DATABASE_URL and self.DATABASE_URL.strip():
+            url = self.DATABASE_URL.strip().strip("'\"")
             if url.startswith("postgres://"):
                 url = url.replace("postgres://", "postgresql+asyncpg://", 1)
             elif url.startswith("postgresql://") and not url.startswith("postgresql+asyncpg://"):
                 url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
             return url
         
-        user = self.POSTGRES_USER
-        password = self.POSTGRES_PASSWORD
-        host = self.POSTGRES_HOST
-        port = self.POSTGRES_PORT
-        db = self.POSTGRES_DB
+        user = urllib.parse.quote_plus((self.POSTGRES_USER or "postgres").strip().strip("'\""))
+        password = urllib.parse.quote_plus((self.POSTGRES_PASSWORD or "").strip().strip("'\""))
+        host = (self.POSTGRES_HOST or "localhost").strip().strip("'\"")
+        port = self.POSTGRES_PORT or 5432
+        db = (self.POSTGRES_DB or "postgres").strip().strip("'\"")
         auth = f"{user}:{password}@" if password else f"{user}@"
-        return f"postgresql+asyncpg://{auth}{host}:{port}/{db}"
+        ssl_suffix = "?ssl=require" if self.POSTGRES_SSL else ""
+        return f"postgresql+asyncpg://{auth}{host}:{port}/{db}{ssl_suffix}"
 
 settings = Settings()
