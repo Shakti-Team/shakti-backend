@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import select, or_
 
 from app.database import get_db_context
-from app.models.sql_models import ChatMessage, Guardian
+from app.models.sql_models import ChatMessage, Guardian, Notification
 
 logger = logging.getLogger(__name__)
 
@@ -54,17 +54,32 @@ class RealtimeService:
                 message["sender_id"] = user_id
                 pair = sorted([user_id, receiver_id])
                 room_id = f"dm_{pair[0]}_{pair[1]}"
+                content = message.get("content", "")
+                sender_name = message.get("sender_name") or "Friend"
                 
                 chat_msg = ChatMessage(
                     room_id=room_id,
                     sender_id=user_id,
                     recipient_id=receiver_id,
-                    content=message.get("content", ""),
+                    content=content,
                     message_type=message.get("msg_type", "text"),
+                )
+                
+                notif = Notification(
+                    user_id=receiver_id,
+                    sender_id=user_id,
+                    sender_name=sender_name,
+                    title=f"💬 Message from {sender_name}",
+                    message=content[:120],
+                    type="chat",
+                    priority="normal",
+                    data_json={"room_id": room_id, "sender_id": user_id},
+                    is_read=False,
                 )
                 
                 async with get_db_context() as session:
                     session.add(chat_msg)
+                    session.add(notif)
                     await session.commit()
                     message["id"] = chat_msg.id
 

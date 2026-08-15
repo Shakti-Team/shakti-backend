@@ -386,6 +386,38 @@ class NotificationPreference(Base):
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
 
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), index=True, nullable=False)
+    sender_id = Column(String(128), nullable=True)
+    sender_name = Column(String(255), default="")
+    title = Column(String(255), nullable=False)
+    message = Column(Text, nullable=False)
+    type = Column(String(64), default="general")  # 'sos', 'low_battery', 'chat', 'request', 'geofence', 'system'
+    priority = Column(String(32), default="normal")  # 'high', 'normal', 'low'
+    data_json = Column(JSON, default=dict)
+    is_read = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "_id": self.id,
+            "id": self.id,
+            "user_id": self.user_id,
+            "sender_id": self.sender_id,
+            "sender_name": self.sender_name,
+            "title": self.title,
+            "message": self.message,
+            "type": self.type,
+            "priority": self.priority,
+            "data": self.data_json or {},
+            "is_read": self.is_read,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class Evidence(Base):
     __tablename__ = "evidence"
 

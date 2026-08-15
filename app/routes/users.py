@@ -21,6 +21,7 @@ class ProfileCompleteRequest(BaseModel):
     last_name: str
     gender: str
     username_suffix: str
+    preferred_language: Optional[str] = "en"
 
 def get_current_user_id(authorization: Optional[str] = Header(None), x_user_id: Optional[str] = Header(None)) -> str:
     if authorization and authorization.startswith("Bearer "):

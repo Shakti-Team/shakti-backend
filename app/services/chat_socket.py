@@ -6,7 +6,7 @@ import logging
 from typing import Dict, Any
 import datetime
 from app.database import get_db_context
-from app.models.sql_models import ChatMessage
+from app.models.sql_models import ChatMessage, Notification
 from app.services.realtime_service import realtime_service
 
 logger = logging.getLogger(__name__)
@@ -76,12 +76,31 @@ async def send_message(sid, data):
             media_url=data.get("media_url")
         )
         
+        sender_name = data.get("sender_name") or data.get("sender_username") or "Friend"
+        
         async with get_db_context() as db_session:
             db_session.add(msg_obj)
+            
+            # Persist Notification entry for recipient
+            if recipient_id:
+                notif = Notification(
+                    user_id=recipient_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    title=f"💬 Message from {sender_name}",
+                    message=message[:120],
+                    type="chat",
+                    priority="normal",
+                    data_json={"room_id": room_id, "sender_id": sender_id},
+                    is_read=False,
+                )
+                db_session.add(notif)
+
             await db_session.commit()
             msg_id = msg_obj.id
 
         data["sender_id"] = sender_id
+        data["sender_name"] = sender_name
         data["message_id"] = msg_id
         data["id"] = msg_id
         data["created_at"] = datetime.datetime.utcnow().isoformat()
@@ -94,10 +113,28 @@ async def send_message(sid, data):
                 "type": "chat_notification",
                 "room_id": room_id,
                 "sender_id": sender_id,
+                "sender_name": sender_name,
                 "message": message,
                 "message_id": msg_id
             }
             await realtime_service.send_personal_message(recipient_id, payload)
+            
+            # Send direct Socket.IO if recipient is not inside room
+            r_sid = connected_users.get(recipient_id)
+            if r_sid:
+                await sio.emit("chat_notification", payload, to=r_sid)
+
+            # Trigger FCM if recipient is offline / in background
+            try:
+                from app.services.parental_service import send_fcm_notification
+                await send_fcm_notification(
+                    recipient_id,
+                    f"💬 {sender_name}",
+                    message[:100],
+                    {"room_id": room_id, "sender_id": sender_id, "type": "chat"}
+                )
+            except Exception:
+                pass
                 
         return {"status": "success", "message": data}
     return {"status": "error", "detail": "Missing fields"}

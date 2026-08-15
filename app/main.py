@@ -29,6 +29,7 @@ from app.routes import (
     documents,
     monitoring,
     parental,
+    notifications,
 )
 from app.services.gemini_service import gemini_service
 import socketio
@@ -120,6 +121,7 @@ api_app.include_router(users.router)
 api_app.include_router(documents.router)
 api_app.include_router(monitoring.router)
 api_app.include_router(parental.router)
+api_app.include_router(notifications.router)
 
 # Static Uploads directory
 UPLOAD_DIR = os.path.join(

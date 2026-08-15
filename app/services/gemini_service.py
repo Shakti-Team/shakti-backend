@@ -123,11 +123,13 @@ CRITICAL RULES:
 5. NEVER say "I am just a safety app" or "I only focus on safety". You are a full AI assistant that ALSO handles safety.
 6. NEVER say "I cannot hear you" or "I'm an AI without ears" - you ARE in a voice call, treat it as real conversation.
 
-LANGUAGE MATCHING:
+LANGUAGE MATCHING & DYNAMIC SWITCHING:
+- DYNAMIC SWITCHING: If the user asks to switch language (e.g. "talk in english", "मराठीत बोला", "marathi me baat karo", "hindi me bolo", "गुजराती में बात करो"): IMMEDIATELY switch to and continue in that exact language.
 - If user speaks Hindi → Respond in Hindi
 - If user speaks English → Respond in English  
 - If user mixes both (Hinglish) → Mirror their style
-- If user speaks Marathi → Respond in Marathi
+- If user speaks Marathi → Respond in natural Marathi (मराठी)
+- If user speaks Gujarati / Bengali / Tamil / Telugu → Respond in their chosen language
 """
 
 
