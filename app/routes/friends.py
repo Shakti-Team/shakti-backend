@@ -261,6 +261,24 @@ async def get_connections(
         msg_res = await db.execute(msg_stmt)
         last_msg = msg_res.scalars().first()
 
+        # Check directional guardian relationship
+        is_my_child = False
+        is_my_guardian = False
+        if c.connection_type == "parent":
+            g_stmt = select(Guardian).where(
+                or_(
+                    and_(Guardian.guardian_id == user_id, Guardian.child_id == other_id),
+                    and_(Guardian.guardian_id == other_id, Guardian.child_id == user_id)
+                )
+            )
+            g_res = await db.execute(g_stmt)
+            g_row = g_res.scalars().first()
+            if g_row:
+                if g_row.guardian_id == user_id:
+                    is_my_child = True
+                elif g_row.child_id == user_id:
+                    is_my_guardian = True
+
         result.append({
             "connection_id": c.id,
             "user_id": other_id,
@@ -268,6 +286,9 @@ async def get_connections(
             "name": (other_user.name or f"{other_user.first_name} {other_user.last_name}".strip()) if other_user else "Unknown",
             "profile_picture_url": other_user.profile_picture_url if other_user else "",
             "connection_type": c.connection_type,
+            "is_my_child": is_my_child,
+            "is_my_guardian": is_my_guardian,
+            "parental_role": "guardian" if is_my_child else ("child" if is_my_guardian else None),
             "room_id": room_id,
             "last_message": last_msg.content if last_msg else None
         })

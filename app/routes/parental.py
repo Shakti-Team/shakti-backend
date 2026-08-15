@@ -98,7 +98,11 @@ async def list_guardians(uid: str = Depends(get_current_user), db: AsyncSession 
         enriched.append({
             "guardian_id": row["guardian_id"],
             "child_id": row["child_id"],
+            "user_id": other_id,
+            "other_user_id": other_id,
             "role": "guardian" if row["guardian_id"] == uid else "child",
+            "is_my_child": (row["guardian_id"] == uid),
+            "is_my_guardian": (row["child_id"] == uid),
             "other_name": (other_user.name or f"{other_user.first_name} {other_user.last_name}".strip()) if other_user else "",
             "other_profile_pic": other_user.profile_picture_url if other_user else "",
             "created_at": row.get("created_at"),
