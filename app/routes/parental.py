@@ -8,11 +8,10 @@ from datetime import datetime, timedelta
 from typing import Optional, List
 from fastapi import APIRouter, HTTPException, Depends, Header
 from pydantic import BaseModel
-from bson import ObjectId
 import base64
 import json
 
-from app.database import get_database
+from app.database import fetch_one, fetch_all, execute, generate_id
 from app.services.parental_service import (
     ensure_parent_code,
     create_guardian_link,
@@ -20,7 +19,6 @@ from app.services.parental_service import (
     get_guardian_relationships,
     calculate_eta,
 )
-from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +26,7 @@ router = APIRouter(prefix="/api/parental", tags=["Parental Mode"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Auth helper (reuse same pattern as rest of app)
+# Auth helper
 # ─────────────────────────────────────────────────────────────────────────────
 
 def get_current_user(authorization: Optional[str] = Header(None), x_user_id: Optional[str] = Header(None)) -> str:
@@ -69,12 +67,11 @@ async def lookup_by_parent_code(code: str):
     code = code.strip().upper()
     if not code.startswith("SHK-") or len(code) != 9:
         raise HTTPException(status_code=400, detail="Invalid parent code format.")
-    db = get_database()
-    user = await db["users"].find_one({"parent_code": code})
+    user = await fetch_one("SELECT * FROM users WHERE parent_code = $1", code)
     if not user:
         raise HTTPException(status_code=404, detail="No account found with this parent code.")
     return {
-        "user_id": user.get("firebase_uid", str(user["_id"])),
+        "user_id": user.get("firebase_uid") or user["id"],
         "name": user.get("name", ""),
         "profile_picture_url": user.get("profile_picture_url", ""),
     }
@@ -87,19 +84,18 @@ async def lookup_by_parent_code(code: str):
 @router.get("/guardians")
 async def list_guardians(uid: str = Depends(get_current_user)):
     """Return all guardian relationships for the current user (as guardian and as child)."""
-    db = get_database()
     rows = await get_guardian_relationships(uid)
     enriched = []
     for row in rows:
         other_id = row["child_id"] if row["guardian_id"] == uid else row["guardian_id"]
-        other_user = await db["users"].find_one({"firebase_uid": other_id})
+        other_user = await fetch_one("SELECT name, profile_picture_url FROM users WHERE firebase_uid = $1 OR id = $1", other_id)
         enriched.append({
             "guardian_id": row["guardian_id"],
             "child_id": row["child_id"],
             "role": "guardian" if row["guardian_id"] == uid else "child",
             "other_name": other_user.get("name", "") if other_user else "",
             "other_profile_pic": other_user.get("profile_picture_url", "") if other_user else "",
-            "created_at": row.get("created_at"),
+            "created_at": row.get("created_at").isoformat() if isinstance(row.get("created_at"), datetime) else row.get("created_at"),
         })
     return enriched
 
@@ -114,10 +110,8 @@ async def revoke_guardian(req: RevokeRequest, uid: str = Depends(get_current_use
     Child revokes a parent relationship, or parent removes a child.
     Accepts either direction.
     """
-    db = get_database()
-    # Determine direction
-    as_child = await db["guardians"].find_one({"guardian_id": req.other_user_id, "child_id": uid})
-    as_guardian = await db["guardians"].find_one({"guardian_id": uid, "child_id": req.other_user_id})
+    as_child = await fetch_one("SELECT * FROM guardians WHERE guardian_id = $1 AND child_id = $2", req.other_user_id, uid)
+    as_guardian = await fetch_one("SELECT * FROM guardians WHERE guardian_id = $1 AND child_id = $2", uid, req.other_user_id)
 
     if as_child:
         await remove_guardian_link(req.other_user_id, uid)
@@ -126,13 +120,13 @@ async def revoke_guardian(req: RevokeRequest, uid: str = Depends(get_current_use
     else:
         raise HTTPException(status_code=404, detail="No guardian relationship found.")
 
-    # Remove from connections collection too
-    await db["connections"].delete_one({
-        "$or": [
-            {"user_id_1": uid, "user_id_2": req.other_user_id, "connection_type": "parent"},
-            {"user_id_1": req.other_user_id, "user_id_2": uid, "connection_type": "parent"},
-        ]
-    })
+    # Remove from connections table too
+    await execute(
+        """DELETE FROM connections WHERE
+           ((user_id_1 = $1 AND user_id_2 = $2) OR (user_id_1 = $2 AND user_id_2 = $1))
+           AND connection_type = 'parent'""",
+        uid, req.other_user_id
+    )
     return {"status": "success", "message": "Guardian relationship removed."}
 
 
@@ -147,10 +141,20 @@ class FcmTokenRequest(BaseModel):
 @router.post("/fcm-token")
 async def register_fcm_token(req: FcmTokenRequest, uid: str = Depends(get_current_user)):
     """Store or update FCM token for push notifications."""
-    db = get_database()
-    await db["users"].update_one(
-        {"firebase_uid": uid},
-        {"$addToSet": {"fcm_tokens": req.token}},
+    user = await fetch_one("SELECT fcm_tokens FROM users WHERE firebase_uid = $1 OR id = $1", uid)
+    tokens = []
+    if user and user.get("fcm_tokens"):
+        tokens = user["fcm_tokens"]
+        if isinstance(tokens, str):
+            try:
+                tokens = json.loads(tokens)
+            except Exception:
+                tokens = []
+    if req.token not in tokens:
+        tokens.append(req.token)
+    await execute(
+        "UPDATE users SET fcm_tokens = $1::jsonb WHERE firebase_uid = $2 OR id = $2",
+        json.dumps(tokens), uid
     )
     return {"status": "success"}
 
@@ -174,57 +178,45 @@ class TripCreateRequest(BaseModel):
 @router.post("/trips")
 async def create_trip(req: TripCreateRequest, uid: str = Depends(get_current_user)):
     """Create an active trip. Marks any previous active trip completed."""
-    db = get_database()
-
     # Verify guardian relationship
-    guardian = await db["guardians"].find_one({"guardian_id": uid, "child_id": req.child_user_id})
+    guardian = await fetch_one("SELECT * FROM guardians WHERE guardian_id = $1 AND child_id = $2", uid, req.child_user_id)
     if not guardian:
         raise HTTPException(status_code=403, detail="No approved guardian relationship.")
 
-    # Complete existing active trip
     now = datetime.utcnow()
-    await db["active_trips"].update_many(
-        {"parent_user_id": uid, "child_user_id": req.child_user_id, "status": "active"},
-        {"$set": {"status": "completed", "completed_at": now}},
+    await execute(
+        "UPDATE active_trips SET status = 'completed', completed_at = $1 WHERE parent_user_id = $2 AND child_user_id = $3 AND status = 'active'",
+        now, uid, req.child_user_id
     )
 
     expected_arrival = None
     if req.expected_duration_minutes:
         expected_arrival = now + timedelta(minutes=req.expected_duration_minutes)
 
-    doc = {
-        "parent_user_id": uid,
-        "child_user_id": req.child_user_id,
-        "origin_lat": req.origin_lat,
-        "origin_lng": req.origin_lng,
-        "origin_name": req.origin_name,
-        "destination_lat": req.destination_lat,
-        "destination_lng": req.destination_lng,
-        "destination_name": req.destination_name,
-        "expected_route_polyline": req.expected_route_polyline or "",
-        "expected_arrival_time": expected_arrival,
-        "status": "active",
-        "started_at": now,
-        "deviation_state": {"consecutive_over_threshold": 0, "notified": False},
-    }
-    res = await db["active_trips"].insert_one(doc)
-    return {"status": "success", "trip_id": str(res.inserted_id)}
+    trip_id = generate_id()
+    await execute(
+        """INSERT INTO active_trips (id, parent_user_id, child_user_id, origin_lat, origin_lng, origin_name, destination_lat, destination_lng, destination_name, expected_route_polyline, expected_arrival_time, status, started_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12)""",
+        trip_id, uid, req.child_user_id, req.origin_lat, req.origin_lng, req.origin_name,
+        req.destination_lat, req.destination_lng, req.destination_name,
+        req.expected_route_polyline or "", expected_arrival, now
+    )
+    return {"status": "success", "trip_id": trip_id}
 
 
 @router.get("/trips/{child_id}/active")
 async def get_active_trip(child_id: str, uid: str = Depends(get_current_user)):
     """Get active trip for a child the caller is monitoring."""
-    db = get_database()
-    guardian = await db["guardians"].find_one({"guardian_id": uid, "child_id": child_id})
+    guardian = await fetch_one("SELECT * FROM guardians WHERE guardian_id = $1 AND child_id = $2", uid, child_id)
     if not guardian:
         raise HTTPException(status_code=403, detail="No approved guardian relationship.")
-    trip = await db["active_trips"].find_one({"child_user_id": child_id, "status": "active"})
+    trip = await fetch_one("SELECT * FROM active_trips WHERE child_user_id = $1 AND status = 'active' LIMIT 1", child_id)
     if not trip:
         return {"trip": None}
-    trip["_id"] = str(trip["_id"])
-    if trip.get("expected_arrival_time"):
+    trip["_id"] = str(trip["id"])
+    if trip.get("expected_arrival_time") and isinstance(trip["expected_arrival_time"], datetime):
         trip["expected_arrival_time"] = trip["expected_arrival_time"].isoformat()
-    if trip.get("started_at"):
+    if trip.get("started_at") and isinstance(trip["started_at"], datetime):
         trip["started_at"] = trip["started_at"].isoformat()
     return {"trip": trip}
 
@@ -232,17 +224,12 @@ async def get_active_trip(child_id: str, uid: str = Depends(get_current_user)):
 @router.post("/trips/{trip_id}/complete")
 async def complete_trip(trip_id: str, uid: str = Depends(get_current_user)):
     """Parent manually ends a trip."""
-    db = get_database()
-    try:
-        obj_id = ObjectId(trip_id)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid trip ID.")
-    trip = await db["active_trips"].find_one({"_id": obj_id, "parent_user_id": uid})
+    trip = await fetch_one("SELECT * FROM active_trips WHERE id = $1 AND parent_user_id = $2", trip_id, uid)
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
-    await db["active_trips"].update_one(
-        {"_id": obj_id},
-        {"$set": {"status": "completed", "completed_at": datetime.utcnow()}},
+    await execute(
+        "UPDATE active_trips SET status = 'completed', completed_at = $1 WHERE id = $2",
+        datetime.utcnow(), trip_id
     )
     return {"status": "success"}
 
@@ -250,16 +237,15 @@ async def complete_trip(trip_id: str, uid: str = Depends(get_current_user)):
 @router.get("/trips/{child_id}/eta")
 async def get_eta(child_id: str, uid: str = Depends(get_current_user)):
     """Real-time ETA for child's active trip."""
-    db = get_database()
-    guardian = await db["guardians"].find_one({"guardian_id": uid, "child_id": child_id})
+    guardian = await fetch_one("SELECT * FROM guardians WHERE guardian_id = $1 AND child_id = $2", uid, child_id)
     if not guardian:
         raise HTTPException(status_code=403, detail="No approved guardian relationship.")
 
-    trip = await db["active_trips"].find_one({"child_user_id": child_id, "status": "active"})
+    trip = await fetch_one("SELECT * FROM active_trips WHERE child_user_id = $1 AND status = 'active' LIMIT 1", child_id)
     if not trip:
         raise HTTPException(status_code=404, detail="No active trip.")
 
-    loc = await db["live_locations"].find_one({"user_id": child_id})
+    loc = await fetch_one("SELECT * FROM live_locations WHERE user_id = $1", child_id)
     if not loc:
         raise HTTPException(status_code=404, detail="No live location available.")
 
@@ -283,20 +269,20 @@ async def get_eta(child_id: str, uid: str = Depends(get_current_user)):
 @router.get("/monitoring-events/{child_id}")
 async def get_monitoring_events(child_id: str, uid: str = Depends(get_current_user)):
     """Return last 50 monitoring events for a child the caller is monitoring."""
-    db = get_database()
-    guardian = await db["guardians"].find_one({"guardian_id": uid, "child_id": child_id})
+    guardian = await fetch_one("SELECT * FROM guardians WHERE guardian_id = $1 AND child_id = $2", uid, child_id)
     if not guardian:
         raise HTTPException(status_code=403, detail="No approved guardian relationship.")
-    cursor = db["monitoring_events"].find(
-        {"parent_user_id": uid, "child_user_id": child_id}
-    ).sort("created_at", -1).limit(50)
-    events = []
-    async for ev in cursor:
-        ev["_id"] = str(ev["_id"])
-        if ev.get("created_at"):
+    events = await fetch_all(
+        "SELECT * FROM monitoring_events WHERE parent_user_id = $1 AND child_user_id = $2 ORDER BY created_at DESC LIMIT 50",
+        uid, child_id
+    )
+    result = []
+    for ev in events:
+        ev["_id"] = str(ev["id"])
+        if ev.get("created_at") and isinstance(ev["created_at"], datetime):
             ev["created_at"] = ev["created_at"].isoformat()
-        events.append(ev)
-    return {"events": events}
+        result.append(ev)
+    return {"events": result}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -310,25 +296,34 @@ class NotificationPrefsRequest(BaseModel):
 
 @router.post("/notification-preferences")
 async def set_notification_prefs(req: NotificationPrefsRequest, uid: str = Depends(get_current_user)):
-    db = get_database()
-    await db["notification_preferences"].update_one(
-        {"parent_user_id": uid, "child_user_id": req.child_user_id},
-        {"$set": {"disabled_types": req.disabled_types, "updated_at": datetime.utcnow()},
-         "$setOnInsert": {"created_at": datetime.utcnow()}},
-        upsert=True,
+    pref_id = generate_id()
+    now = datetime.utcnow()
+    await execute(
+        """INSERT INTO notification_preferences (id, parent_user_id, child_user_id, disabled_types, created_at, updated_at)
+           VALUES ($1, $2, $3, $4::jsonb, $5, $5)
+           ON CONFLICT (parent_user_id, child_user_id) DO UPDATE SET
+           disabled_types = EXCLUDED.disabled_types,
+           updated_at = EXCLUDED.updated_at""",
+        pref_id, uid, req.child_user_id, json.dumps(req.disabled_types), now
     )
     return {"status": "success"}
 
 
 @router.get("/notification-preferences/{child_id}")
 async def get_notification_prefs(child_id: str, uid: str = Depends(get_current_user)):
-    db = get_database()
-    prefs = await db["notification_preferences"].find_one(
-        {"parent_user_id": uid, "child_user_id": child_id}
+    prefs = await fetch_one(
+        "SELECT disabled_types FROM notification_preferences WHERE parent_user_id = $1 AND child_user_id = $2",
+        uid, child_id
     )
     if not prefs:
         return {"disabled_types": []}
-    return {"disabled_types": prefs.get("disabled_types", [])}
+    disabled = prefs.get("disabled_types", [])
+    if isinstance(disabled, str):
+        try:
+            disabled = json.loads(disabled)
+        except Exception:
+            disabled = []
+    return {"disabled_types": disabled}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -343,18 +338,35 @@ class PauseRequest(BaseModel):
 @router.post("/location-sharing/pause")
 async def pause_location_for_parent(req: PauseRequest, uid: str = Depends(get_current_user)):
     """Child pauses or resumes location sharing with a specific parent."""
-    db = get_database()
+    perm = await fetch_one("SELECT * FROM location_permissions WHERE owner_id = $1", uid)
+    shared = []
+    if perm and perm.get("shared_with"):
+        shared = perm["shared_with"]
+        if isinstance(shared, str):
+            try:
+                shared = json.loads(shared)
+            except Exception:
+                shared = []
+
+    now = datetime.utcnow()
     if req.paused:
-        await db["location_permissions"].update_one(
-            {"owner_id": uid},
-            {"$pull": {"shared_with": req.parent_user_id}, "$set": {"updated_at": datetime.utcnow()}},
-        )
+        shared = [x for x in shared if x != req.parent_user_id]
+        if perm:
+            await execute(
+                "UPDATE location_permissions SET shared_with = $1::jsonb, updated_at = $2 WHERE owner_id = $3",
+                json.dumps(shared), now, uid
+            )
     else:
-        await db["location_permissions"].update_one(
-            {"owner_id": uid},
-            {"$addToSet": {"shared_with": req.parent_user_id},
-             "$set": {"enabled": True, "updated_at": datetime.utcnow()},
-             "$setOnInsert": {"created_at": datetime.utcnow()}},
-            upsert=True,
-        )
+        if req.parent_user_id not in shared:
+            shared.append(req.parent_user_id)
+        if perm:
+            await execute(
+                "UPDATE location_permissions SET shared_with = $1::jsonb, enabled = true, updated_at = $2 WHERE owner_id = $3",
+                json.dumps(shared), now, uid
+            )
+        else:
+            await execute(
+                "INSERT INTO location_permissions (id, owner_id, shared_with, enabled, created_at, updated_at) VALUES ($1, $2, $3::jsonb, true, $4, $4)",
+                generate_id(), uid, json.dumps(shared), now
+            )
     return {"status": "success", "paused": req.paused}

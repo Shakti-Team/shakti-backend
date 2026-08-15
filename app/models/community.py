@@ -82,4 +82,3 @@ class MarketplaceListingCreate(BaseModel):
     price: Optional[str] = None
     approximate_area: str
     listing_type: Literal["sell", "rent", "exchange", "wishlist"] = "sell"
-

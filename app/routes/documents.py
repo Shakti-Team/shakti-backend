@@ -94,15 +94,12 @@ async def understand_image(
         raise HTTPException(status_code=503, detail=f"Image understanding unavailable: {exc}")
 
     if db is not None:
-        await db.chat_attachments.insert_one({
-            "user_id": user_id,
-            "conversation_id": conversation_id,
-            "kind": "image",
-            "file_name": filename,
-            "content_type": mime,
-            "size": len(data),
-            "created_at": datetime.utcnow(),
-        })
+        from app.database import execute, generate_id
+        await execute(
+            """INSERT INTO chat_attachments (id, user_id, conversation_id, kind, file_name, content_type, size, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+            generate_id(), user_id, conversation_id, "image", filename, mime, len(data), datetime.utcnow()
+        )
     return {"reply": reply}
 
 
@@ -139,16 +136,13 @@ async def upload_pdf(
 
     document_id = str(uuid.uuid4())
     chunks = [{"index": i, "text": chunk} for i, chunk in enumerate(_chunk_text(text))]
-    await db.documents.insert_one({
-        "user_id": user_id,
-        "conversation_id": conversation_id,
-        "document_id": document_id,
-        "file_name": filename,
-        "content_type": "application/pdf",
-        "page_count": len(pages),
-        "chunks": chunks,
-        "created_at": datetime.utcnow(),
-    })
+    import json
+    from app.database import execute, generate_id
+    await execute(
+        """INSERT INTO documents (id, user_id, conversation_id, document_id, file_name, content_type, page_count, chunks, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)""",
+        generate_id(), user_id, conversation_id, document_id, filename, "application/pdf", len(pages), json.dumps(chunks), datetime.utcnow()
+    )
     return {
         "document_id": document_id,
         "file_name": filename,
@@ -167,11 +161,19 @@ async def query_pdf(
 ):
     if db is None:
         raise HTTPException(status_code=503, detail="Database is required for private PDF Q&A.")
-    doc = await db.documents.find_one({"document_id": document_id, "user_id": user_id})
+
+    from app.database import fetch_one
+    doc = await fetch_one("SELECT * FROM documents WHERE document_id = $1 AND user_id = $2", document_id, user_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found for this user.")
 
     chunks = doc.get("chunks", [])
+    if isinstance(chunks, str):
+        try:
+            chunks = json.loads(chunks)
+        except Exception:
+            chunks = []
+
     ranked = sorted(chunks, key=lambda c: _score_chunk(question, c.get("text", "")), reverse=True)[:5]
     context = "\n\n".join(
         f"[chunk {chunk.get('index')}] {chunk.get('text', '')}" for chunk in ranked if chunk.get("text")

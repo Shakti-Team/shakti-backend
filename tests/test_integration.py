@@ -10,11 +10,14 @@ from app.services.gemini_service import gemini_service
 from app.services.voice_service import voice_service
 from app.services.storage_service import storage_service
 
+import pytest
+
+@pytest.mark.asyncio
 async def test_all_services():
     print("==================================================")
     print("     SHAKTI BACKEND INTEGRATION SERVICE TEST      ")
     print("==================================================")
-    
+
     print("\n[1] Checking Settings Configuration...")
     print(f" - MongoDB URI: {settings.MONGODB_URI}")
     print(f" - DB Name: {settings.DB_NAME}")

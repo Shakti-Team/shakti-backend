@@ -24,12 +24,12 @@ async def get_metrics() -> Dict[str, Any]:
         # Calculate uptime
         uptime_seconds = time.time() - startup_time
         uptime_hours = uptime_seconds / 3600
-        
+
         # Get system metrics
         cpu_percent = psutil.cpu_percent(interval=1)
         memory = psutil.virtual_memory()
         disk = psutil.disk_usage('/')
-        
+
         return {
             "timestamp": datetime.utcnow().isoformat(),
             "uptime": {
@@ -80,12 +80,12 @@ async def readiness_check() -> Dict[str, Any]:
     Checks if service is ready to accept traffic
     """
     try:
-        from app.database import get_database
+        from app.database import get_database, fetch_val
         db = get_database()
-        
+
         # Quick database ping
         if db is not None:
-            await db.command("ping")
+            await fetch_val("SELECT 1")
             return {
                 "ready": True,
                 "database": "connected",

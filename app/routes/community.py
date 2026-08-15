@@ -169,11 +169,37 @@ def _seed_payload():
     }
 
 
+import json
 def _serialize_doc(doc):
-    doc["id"] = str(doc.pop("_id", doc.get("id", uuid.uuid4())))
+    doc["id"] = str(doc.get("id") or uuid.uuid4())
     if isinstance(doc.get("created_at"), datetime):
         doc["created_at"] = _iso(doc["created_at"])
-    return doc
+    author_name = doc.get("author_name", "Priya")
+    author_verified = doc.get("author_verified", True)
+    approximate_area = doc.get("approximate_area", "")
+    image_urls = doc.get("image_urls", [])
+    if isinstance(image_urls, str):
+        try:
+            image_urls = json.loads(image_urls)
+        except Exception:
+            image_urls = []
+    return {
+        "id": doc["id"],
+        "author": {
+            "name": author_name,
+            "verified": author_verified,
+            "approximate_area": approximate_area,
+        },
+        "category": doc.get("category", "General"),
+        "content": doc.get("content", ""),
+        "image_urls": image_urls,
+        "likes": doc.get("likes", 0),
+        "comments": doc.get("comments", 0),
+        "saved": doc.get("saved", False),
+        "visibility": doc.get("visibility", "public"),
+        "anonymous": doc.get("anonymous", False),
+        "created_at": doc["created_at"],
+    }
 
 
 @router.get("/home")
@@ -186,9 +212,13 @@ async def get_community_home(
     if db is None:
         return _seed_payload()
 
+    from app.database import fetch_all
     skip = (page - 1) * limit
-    cursor = db.community_posts.find({}).sort("created_at", -1).skip(skip).limit(limit)
-    posts = [_serialize_doc(doc) async for doc in cursor]
+    rows = await fetch_all(
+        "SELECT * FROM community_posts ORDER BY created_at DESC OFFSET $1 LIMIT $2",
+        skip, limit
+    )
+    posts = [_serialize_doc(doc) for doc in rows]
     payload = _seed_payload()
     payload["posts"] = posts or payload["posts"]
     payload["user"]["id"] = user_id
@@ -197,9 +227,23 @@ async def get_community_home(
 
 @router.post("/posts")
 async def create_post(payload: CommunityPostCreate, db=Depends(get_database)):
-    post = {
+    post_id = str(uuid.uuid4())
+    author_name = "Anonymous" if payload.anonymous else payload.author_name
+    now = datetime.utcnow()
+    image_urls_json = json.dumps(payload.image_urls)
+
+    if db is not None:
+        from app.database import execute
+        await execute(
+            """INSERT INTO community_posts (id, author_name, author_verified, approximate_area, category, content, image_urls, likes, comments, saved, visibility, anonymous, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 0, 0, FALSE, $8, $9, $10)""",
+            post_id, author_name, True, payload.approximate_area, payload.category, payload.content, image_urls_json, payload.visibility, payload.anonymous, now
+        )
+
+    return {
+        "id": post_id,
         "author": {
-            "name": "Anonymous" if payload.anonymous else payload.author_name,
+            "name": author_name,
             "verified": True,
             "approximate_area": payload.approximate_area,
         },
@@ -211,25 +255,28 @@ async def create_post(payload: CommunityPostCreate, db=Depends(get_database)):
         "saved": False,
         "visibility": payload.visibility,
         "anonymous": payload.anonymous,
-        "created_at": datetime.utcnow(),
+        "created_at": _iso(now),
     }
-    if db is None:
-        return {"id": str(uuid.uuid4()), **post, "created_at": _iso(post["created_at"])}
-    result = await db.community_posts.insert_one(post)
-    post["id"] = str(result.inserted_id)
-    post["created_at"] = _iso(post["created_at"])
-    return post
 
 
 @router.post("/travel-together")
 async def create_travel_request(payload: TravelTogetherCreate, db=Depends(get_database)):
     doc = payload.dict()
-    doc.update({"status": "open", "created_at": datetime.utcnow()})
+    now = datetime.utcnow()
+    doc_id = str(uuid.uuid4())
+    doc.update({"id": doc_id, "status": "open", "created_at": now})
+
     if db is not None:
-        result = await db.travel_together.insert_one(doc)
-        doc["id"] = str(result.inserted_id)
-    else:
-        doc["id"] = str(uuid.uuid4())
+        from app.database import execute
+        await execute(
+            """INSERT INTO travel_together (id, user_id, starting_location, destination, departure_time, expected_arrival, transport_type, seats_available, visibility, status, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)""",
+            doc_id, payload.user_id, payload.starting_location, payload.destination, payload.departure_time, payload.expected_arrival, payload.transport_type, payload.seats_available, payload.visibility, "open", now
+        )
+
+    doc["created_at"] = _iso(now)
+    doc["departure_time"] = _iso(payload.departure_time)
+    doc["expected_arrival"] = _iso(payload.expected_arrival)
     doc["message"] = "Nearby verified women on a similar route will be notified."
     return doc
 
@@ -237,12 +284,21 @@ async def create_travel_request(payload: TravelTogetherCreate, db=Depends(get_da
 @router.post("/safe-journeys")
 async def start_safe_journey(payload: SafeJourneyCreate, db=Depends(get_database)):
     doc = payload.dict()
-    doc.update({"status": "active", "created_at": datetime.utcnow()})
+    now = datetime.utcnow()
+    doc_id = str(uuid.uuid4())
+    doc.update({"id": doc_id, "status": "active", "created_at": now})
+
     if db is not None:
-        result = await db.safe_journeys.insert_one(doc)
-        doc["id"] = str(result.inserted_id)
-    else:
-        doc["id"] = str(uuid.uuid4())
+        from app.database import execute
+        await execute(
+            """INSERT INTO safe_journeys (id, user_id, starting_location, destination, start_time, expected_arrival, trusted_contacts, status, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)""",
+            doc_id, payload.user_id, payload.starting_location, payload.destination, payload.start_time, payload.expected_arrival, json.dumps(payload.trusted_contacts), "active", now
+        )
+
+    doc["created_at"] = _iso(now)
+    doc["start_time"] = _iso(payload.start_time)
+    doc["expected_arrival"] = _iso(payload.expected_arrival)
     doc["safety_actions"] = ["live_tracking", "eta_monitoring", "emergency_contacts_ready"]
     return doc
 
@@ -250,12 +306,19 @@ async def start_safe_journey(payload: SafeJourneyCreate, db=Depends(get_database
 @router.post("/trusted-places")
 async def add_trusted_place(payload: TrustedPlaceCreate, db=Depends(get_database)):
     doc = payload.dict()
-    doc.update({"privacy": "approximate_location_only", "created_at": datetime.utcnow()})
+    now = datetime.utcnow()
+    doc_id = str(uuid.uuid4())
+    doc.update({"id": doc_id, "privacy": "approximate_location_only", "created_at": now})
+
     if db is not None:
-        result = await db.trusted_places.insert_one(doc)
-        doc["id"] = str(result.inserted_id)
-    else:
-        doc["id"] = str(uuid.uuid4())
+        from app.database import execute
+        await execute(
+            """INSERT INTO trusted_places (id, user_id, name, place_type, approximate_area, usual_days, arrival_window, departure_window, notify_circle_ids, privacy, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::jsonb, $10, $11)""",
+            doc_id, payload.user_id, payload.name, payload.place_type, payload.approximate_area, json.dumps(payload.usual_days), payload.arrival_window, payload.departure_window, json.dumps(payload.notify_circle_ids), "approximate_location_only", now
+        )
+
+    doc["created_at"] = _iso(now)
     doc["message"] = "Trusted place saved. Shakti can use it for routine-aware safety check-ins."
     return doc
 
@@ -263,22 +326,36 @@ async def add_trusted_place(payload: TrustedPlaceCreate, db=Depends(get_database
 @router.post("/help-requests")
 async def create_help_request(payload: HelpRequestCreate, db=Depends(get_database)):
     doc = payload.dict()
-    doc.update({"status": "open", "created_at": datetime.utcnow()})
+    now = datetime.utcnow()
+    doc_id = str(uuid.uuid4())
+    doc.update({"id": doc_id, "status": "open", "created_at": now})
+
     if db is not None:
-        result = await db.help_requests.insert_one(doc)
-        doc["id"] = str(result.inserted_id)
-    else:
-        doc["id"] = str(uuid.uuid4())
+        from app.database import execute
+        await execute(
+            """INSERT INTO help_requests (id, user_id, need_type, approximate_area, description, urgency, status, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+            doc_id, payload.user_id, payload.need_type, payload.approximate_area, payload.description, payload.urgency, "open", now
+        )
+
+    doc["created_at"] = _iso(now)
     return doc
 
 
 @router.post("/marketplace")
 async def create_marketplace_listing(payload: MarketplaceListingCreate, db=Depends(get_database)):
     doc = payload.dict()
-    doc.update({"verified_women_only": True, "created_at": datetime.utcnow()})
+    now = datetime.utcnow()
+    doc_id = str(uuid.uuid4())
+    doc.update({"id": doc_id, "verified_women_only": True, "created_at": now})
+
     if db is not None:
-        result = await db.marketplace_listings.insert_one(doc)
-        doc["id"] = str(result.inserted_id)
-    else:
-        doc["id"] = str(uuid.uuid4())
+        from app.database import execute
+        await execute(
+            """INSERT INTO marketplace_listings (id, user_id, title, category, price, approximate_area, listing_type, verified_women_only, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
+            doc_id, payload.user_id, payload.title, payload.category, payload.price, payload.approximate_area, payload.listing_type, True, now
+        )
+
+    doc["created_at"] = _iso(now)
     return doc

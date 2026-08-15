@@ -12,7 +12,7 @@ from app.services.voice_assistant_manager import VoiceAssistantManager
     ("mode", "expected_keywords"),
     [
         ("emergency", ["safety", "short", "one question at a time"]),
-        ("assistant", ["natural conversation", "Gemini", "remember previous"]),
+        ("assistant", ["conversational", "Gemini", "remember previous"]),
     ],
 )
 def test_manager_selects_mode_specific_prompt(mode, expected_keywords):

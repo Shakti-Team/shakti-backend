@@ -104,50 +104,56 @@ class ShareLocationRequest(BaseModel):
 
 @router.post("/share")
 async def share_location(req: ShareLocationRequest, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    await db.location_permissions.update_one(
-        {"owner_id": uid},
-        {
-            "$set": {
-                "shared_with": req.friend_ids,
-                "enabled": True,
-                "updated_at": datetime.utcnow()
-            },
-            "$setOnInsert": {
-                "created_at": datetime.utcnow()
-            }
-        },
-        upsert=True
+    from app.database import execute, generate_id
+    perm_id = generate_id()
+    now = datetime.utcnow()
+    shared_json = json.dumps(req.friend_ids)
+
+    await execute(
+        """INSERT INTO location_permissions (id, owner_id, shared_with, enabled, created_at, updated_at)
+           VALUES ($1, $2, $3::jsonb, TRUE, $4, $4)
+           ON CONFLICT (owner_id) DO UPDATE
+           SET shared_with = EXCLUDED.shared_with, enabled = TRUE, updated_at = EXCLUDED.updated_at""",
+        perm_id, uid, shared_json, now
     )
     return {"status": "success", "shared_with": req.friend_ids, "enabled": True}
 
+
 @router.post("/share/stop")
 async def stop_location_sharing(uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    await db.location_permissions.update_one(
-        {"owner_id": uid},
-        {"$set": {"enabled": False, "updated_at": datetime.utcnow()}},
-        upsert=True
+    from app.database import execute, generate_id
+    perm_id = generate_id()
+    now = datetime.utcnow()
+
+    await execute(
+        """INSERT INTO location_permissions (id, owner_id, enabled, created_at, updated_at)
+           VALUES ($1, $2, FALSE, $3, $3)
+           ON CONFLICT (owner_id) DO UPDATE
+           SET enabled = FALSE, updated_at = EXCLUDED.updated_at""",
+        perm_id, uid, now
     )
     return {"status": "success", "enabled": False}
 
+
 @router.get("/sharing")
 async def get_sharing_status(uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    perm = await db.location_permissions.find_one({"owner_id": uid})
+    from app.database import fetch_one
+    perm = await fetch_one("SELECT * FROM location_permissions WHERE owner_id = $1", uid)
     if not perm:
         return {"enabled": False, "shared_with": []}
-        
+
+    shared = perm.get("shared_with", [])
+    if isinstance(shared, str):
+        try:
+            shared = json.loads(shared)
+        except Exception:
+            shared = []
+
     return {
         "enabled": perm.get("enabled", False),
-        "shared_with": perm.get("shared_with", [])
+        "shared_with": shared
     }
+
 
 class GeofenceCreate(BaseModel):
     child_user_id: str
@@ -160,82 +166,57 @@ class GeofenceCreate(BaseModel):
     notify_on_enter: bool = True
     notify_on_exit: bool = True
 
+
 @router.post("/geofences")
 async def create_geofence(req: GeofenceCreate, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    doc = {
-        "parent_user_id": uid,
-        "child_user_id": req.child_user_id,
-        "name": req.name,
-        "latitude": req.latitude,
-        "longitude": req.longitude,
-        "radius_meters": req.radius_meters,
-        "zone_type": req.zone_type,
-        "shape": req.shape,
-        "notify_on_enter": req.notify_on_enter,
-        "notify_on_exit": req.notify_on_exit,
-        "created_at": datetime.utcnow()
-    }
-    
-    res = await db["geofences"].insert_one(doc)
-    return {"status": "success", "geofence_id": str(res.inserted_id)}
+    from app.database import execute, generate_id
+    geo_id = generate_id()
+    now = datetime.utcnow()
+
+    await execute(
+        """INSERT INTO geofences (id, parent_user_id, child_user_id, name, latitude, longitude, radius_meters, zone_type, shape, notify_on_enter, notify_on_exit, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)""",
+        geo_id, uid, req.child_user_id, req.name, req.latitude, req.longitude, req.radius_meters, req.zone_type, req.shape, req.notify_on_enter, req.notify_on_exit, now
+    )
+    return {"status": "success", "geofence_id": geo_id}
+
 
 @router.get("/geofences")
 async def get_geofences_query(child_id: Optional[str] = None, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    query = {"$or": [{"parent_user_id": uid}, {"child_user_id": uid}]}
+    from app.database import fetch_all
     if child_id:
-        query = {"$or": [
-            {"parent_user_id": uid, "child_user_id": child_id},
-            {"child_user_id": child_id},
-            {"parent_user_id": uid}
-        ]}
-    
-    cursor = db["geofences"].find(query)
-    geofences = await cursor.to_list(length=50)
-    
+        geofences = await fetch_all(
+            "SELECT * FROM geofences WHERE (parent_user_id = $1 AND child_user_id = $2) OR (child_user_id = $2) OR (parent_user_id = $1) ORDER BY created_at DESC LIMIT 50",
+            uid, child_id
+        )
+    else:
+        geofences = await fetch_all(
+            "SELECT * FROM geofences WHERE parent_user_id = $1 OR child_user_id = $1 ORDER BY created_at DESC LIMIT 50",
+            uid
+        )
     for g in geofences:
-        g["_id"] = str(g["_id"])
-        g["id"] = str(g["_id"])
-        
+        g["_id"] = str(g["id"])
     return geofences
+
 
 @router.get("/geofences/{child_id}")
 async def get_geofences(child_id: str, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    db = get_database()
-    
-    cursor = db["geofences"].find({"$or": [
-        {"parent_user_id": uid, "child_user_id": child_id},
-        {"child_user_id": child_id},
-        {"parent_user_id": uid}
-    ]})
-    geofences = await cursor.to_list(length=50)
-    
+    from app.database import fetch_all
+    geofences = await fetch_all(
+        "SELECT * FROM geofences WHERE (parent_user_id = $1 AND child_user_id = $2) OR (child_user_id = $2) OR (parent_user_id = $1) ORDER BY created_at DESC LIMIT 50",
+        uid, child_id
+    )
     for g in geofences:
-        g["_id"] = str(g["_id"])
-        g["id"] = str(g["_id"])
-        
+        g["_id"] = str(g["id"])
     return geofences
 
 
 @router.delete("/geofences/{geofence_id}")
 async def delete_geofence(geofence_id: str, uid: str = Depends(get_current_user)):
-    from app.database import get_database
-    from bson import ObjectId
-    db = get_database()
-    try:
-        obj_id = ObjectId(geofence_id)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid geofence ID.")
-    result = await db["geofences"].delete_one({"_id": obj_id, "$or": [{"parent_user_id": uid}, {"child_user_id": uid}]})
-    if result.deleted_count == 0:
+    from app.database import execute, fetch_one
+    geo = await fetch_one("SELECT * FROM geofences WHERE id = $1 AND (parent_user_id = $2 OR child_user_id = $2)", geofence_id, uid)
+    if not geo:
         raise HTTPException(status_code=404, detail="Geofence not found or not owned by you.")
-    # Clean up state doc
-    await db["geofence_states"].delete_many({"geofence_id": geofence_id})
+    await execute("DELETE FROM geofences WHERE id = $1", geofence_id)
+    await execute("DELETE FROM geofence_states WHERE geofence_id = $1", geofence_id)
     return {"status": "success"}
-

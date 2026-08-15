@@ -1,42 +1,44 @@
 from fastapi import APIRouter, HTTPException, Depends, Header
 from typing import Optional, List
-from app.database import get_database
+from app.database import get_database, fetch_all, execute
 from app.models.social_chat import SocialChatMessage
 from datetime import datetime
 from app.routes.users import get_current_user_id
 
 router = APIRouter(prefix="/api/chat", tags=["SocialChat"])
 
+
 @router.get("/history/{room_id}")
 async def get_chat_history(room_id: str, limit: int = 50, offset: int = 0, uid: str = Depends(get_current_user_id)):
-    db = get_database()
-    
-    # Mark messages from the other user as read
-    await db.chat_messages.update_many(
-        {"room_id": room_id, "sender_id": {"$ne": uid}, "is_read": False},
-        {"$set": {"is_read": True}}
+    await execute(
+        "UPDATE chat_messages SET is_read = TRUE WHERE room_id = $1 AND sender_id != $2 AND is_read = FALSE",
+        room_id, uid
     )
 
-    cursor = db.chat_messages.find({"room_id": room_id}).sort("timestamp", 1).skip(offset).limit(limit)
-    
+    rows = await fetch_all(
+        "SELECT * FROM chat_messages WHERE room_id = $1 ORDER BY created_at ASC OFFSET $2 LIMIT $3",
+        room_id, offset, limit
+    )
+
     messages = []
-    async for msg in cursor:
-        msg["_id"] = str(msg["_id"])
+    for msg in rows:
+        msg["_id"] = str(msg["id"])
         messages.append(msg)
-        
+
     return {"messages": messages}
+
 
 @router.get("/unread")
 async def get_unread_counts(uid: str = Depends(get_current_user_id)):
-    db = get_database()
-    pipeline = [
-        {"$match": {"sender_id": {"$ne": uid}, "is_read": False}},
-        {"$group": {"_id": "$room_id", "count": {"$sum": 1}}}
-    ]
-    cursor = db.chat_messages.aggregate(pipeline)
-    
+    rows = await fetch_all(
+        """SELECT room_id, COUNT(*)::int as count FROM chat_messages
+           WHERE sender_id != $1 AND is_read = FALSE
+           GROUP BY room_id""",
+        uid
+    )
+
     counts = {}
-    async for row in cursor:
-        counts[row["_id"]] = row["count"]
-        
+    for row in rows:
+        counts[row["room_id"]] = row["count"]
+
     return counts

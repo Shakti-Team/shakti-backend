@@ -16,25 +16,25 @@ class GeminiTTSService:
     Direct Gemini TTS using Gemini API
     Same voice quality as Google Assistant/Gemini Voice Mode
     """
-    
+
     def __init__(self):
         self.api_key = settings.GEMINI_API_KEY
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
-        
+
     async def text_to_speech(
-        self, 
-        text: str, 
+        self,
+        text: str,
         voice_type: str = "female",
         language: str = "auto"
     ) -> bytes:
         """
         Generate natural speech using Gemini API
-        
+
         Args:
             text: Text to convert to speech
             voice_type: "female" or "male"
             language: "auto", "hi", "en", "mr"
-            
+
         Returns:
             Audio bytes (WAV format)
         """
@@ -45,27 +45,27 @@ class GeminiTTSService:
         else:
             logger.warning("GEMINI_API_KEY not found in settings for TTS")
             return b""
-        
+
         try:
             # Clean text from markdown
             clean_text = text.replace("**", "").replace("*", "").replace("`", "").replace("#", "")
-            
+
             # Detect language for better voice selection
             lang_code = self._detect_language(clean_text, language)
-            
+
             # Select voice config based on language and gender
             voice_config = self._get_voice_config(voice_type, lang_code)
-            
+
             logger.info(f"Generating Gemini TTS: lang={lang_code}, voice={voice_type}")
-            
+
             # Use Gemini's text-to-speech endpoint
             url = f"{self.base_url}/models/gemini-pro:generateContent"
-            
+
             headers = {
                 "Content-Type": "application/json",
                 "x-goog-api-key": self.api_key
             }
-            
+
             payload = {
                 "contents": [{
                     "parts": [{
@@ -85,13 +85,13 @@ class GeminiTTSService:
                     {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
                 ]
             }
-            
+
             async with httpx.AsyncClient(timeout=30.0) as client:
                 response = await client.post(url, json=payload, headers=headers)
-                
+
                 if response.status_code == 200:
                     data = response.json()
-                    
+
                     # Note: Gemini API doesn't directly return audio yet
                     # We need to use Google Cloud TTS with Gemini-quality voices
                     logger.warning("⚠️  Gemini API doesn't support direct TTS yet")
@@ -100,39 +100,39 @@ class GeminiTTSService:
                 else:
                     logger.error(f"Gemini API error: {response.status_code}")
                     return b""
-                    
+
         except Exception as e:
             logger.error(f"Gemini TTS error: {e}")
             return b""
-    
+
     def _detect_language(self, text: str, language: str) -> str:
         """Detect language from text"""
         if language != "auto":
             return language
-        
+
         # Check for Devanagari script
         has_devanagari = any(0x0900 <= ord(c) <= 0x097F for c in text)
-        
+
         if not has_devanagari:
             return "en"
-        
+
         # Marathi detection
         marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "ळ"]
         is_marathi = any(kw in text for kw in marathi_keywords)
-        
+
         return "mr" if is_marathi else "hi"
-    
+
     def _get_voice_config(self, voice_type: str, language: str) -> dict:
         """Get voice configuration for language and gender"""
         gender = "female" if voice_type.lower() == "female" else "male"
-        
+
         voice_map = {
             "hi": {
                 "female": "hi-IN-Neural2-A",
                 "male": "hi-IN-Neural2-B"
             },
             "mr": {
-                "female": "mr-IN-Wavenet-A", 
+                "female": "mr-IN-Wavenet-A",
                 "male": "mr-IN-Wavenet-B"
             },
             "en": {
@@ -140,7 +140,7 @@ class GeminiTTSService:
                 "male": "en-IN-Neural2-C"
             }
         }
-        
+
         return {
             "language": language,
             "voice": voice_map.get(language, voice_map["en"])[gender]

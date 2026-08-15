@@ -7,6 +7,16 @@ services:
     envVars:
       - key: PORT
         value: 10000
+      - key: POSTGRES_HOST
+        sync: false
+      - key: POSTGRES_PORT
+        value: 5432
+      - key: POSTGRES_USER
+        sync: false
+      - key: POSTGRES_PASSWORD
+        sync: false
+      - key: POSTGRES_DB
+        value: shakti_db
       - key: MONGODB_URI
         sync: false
         # Enter your MongoDB connection URI (e.g. MongoDB Atlas) on Render dashboard

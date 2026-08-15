@@ -11,13 +11,13 @@ class StorageService:
         self.secret_key = settings.R2_SECRET_ACCESS_KEY
         self.endpoint_url = settings.R2_ENDPOINT_URL
         self.bucket_name = settings.R2_BUCKET_NAME
-        
+
         self.initialized = False
-        
+
         # Check if R2 configuration is present and is not a placeholder
         has_keys = bool(self.access_key and self.secret_key and self.endpoint_url)
         is_placeholder = "your_cloudflare_account_id" in (self.endpoint_url or "")
-        
+
         if has_keys and not is_placeholder:
             try:
                 # Cloudflare R2 requires standard signature version s3v4
