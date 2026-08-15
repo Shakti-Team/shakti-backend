@@ -19,6 +19,11 @@ async def test_postgres_connection_and_schema():
     assert "community_posts" in table_names
     assert "live_locations" in table_names
     assert "evidence_logs" in table_names
+    assert "geofences" in table_names
+    assert "geofence_states" in table_names
+    assert "active_trips" in table_names
+    assert "monitoring_events" in table_names
+    assert "notification_preferences" in table_names
 
 @pytest.mark.asyncio
 async def test_postgres_user_operations():
