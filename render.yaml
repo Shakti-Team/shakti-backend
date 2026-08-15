@@ -7,6 +7,26 @@ services:
     envVars:
       - key: PORT
         value: 10000
+<<<<<<< Updated upstream
+=======
+      - key: DATABASE_URL
+        sync: false
+        # Optional: direct postgres connection string (e.g., postgresql://user:pass@host:5432/dbname)
+      - key: POSTGRES_HOST
+        sync: false
+      - key: POSTGRES_PORT
+        value: 5432
+      - key: POSTGRES_USER
+        sync: false
+      - key: POSTGRES_PASSWORD
+        sync: false
+      - key: POSTGRES_DB
+        value: shakti_db
+      - key: POSTGRES_SSL
+        value: false
+      - key: GROQ_API_KEY
+        sync: false
+>>>>>>> Stashed changes
       - key: MONGODB_URI
         sync: false
         # Enter your MongoDB connection URI (e.g. MongoDB Atlas) on Render dashboard

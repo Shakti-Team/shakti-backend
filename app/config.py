@@ -11,6 +11,18 @@ class Settings(BaseSettings):
     MONGODB_URI: str = Field(default="mongodb://localhost:27017")
     DB_NAME: str = Field(default="shakti_db")
 
+<<<<<<< Updated upstream
+=======
+    # PostgreSQL Config
+    DATABASE_URL: str = Field(default="")
+    POSTGRES_HOST: str = Field(default="localhost")
+    POSTGRES_PORT: int = Field(default=5432)
+    POSTGRES_USER: str = Field(default="postgres")
+    POSTGRES_PASSWORD: str = Field(default="")
+    POSTGRES_DB: str = Field(default="shakti_db")
+    POSTGRES_SSL: bool = Field(default=False)
+
+>>>>>>> Stashed changes
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
     GROQ_API_KEY: str = Field(default="")

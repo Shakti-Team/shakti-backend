@@ -244,7 +244,7 @@ class GeminiService:
 
     async def generate_response(self, prompt: str, chat_history: list = None) -> str:
         """
-        Generates response using Groq LLaMA (Primary) or Gemini (Fallback).
+        Generates response using Groq LLaMA (Primary - ~200ms) or Gemini (Fallback).
         Groq is MUCH FASTER for voice conversations.
         """
         # Handle special commands first
@@ -254,11 +254,26 @@ class GeminiService:
 
         system_instruction = f"{SYSTEM_INSTRUCTION}\n\nEmergency Numbers Reference:\n{str(emergency_numbers)}\nStatic Resources Reference:\n{str(RESOURCES)}"
 
-        # 1. PRIORITY: Try Gemini
+        # 1. PRIORITY 1: Ultra-Fast Groq (~200ms response)
+        try:
+            from app.services.groq_service import groq_service
+            groq_reply = await groq_service.generate_fast_reply(
+                prompt=prompt,
+                system_prompt=system_instruction,
+                chat_history=chat_history,
+                max_tokens=180
+            )
+            if groq_reply and len(groq_reply.strip()) > 0:
+                logger.info(f"⚡ Using Groq fast reply ({len(groq_reply)} chars)")
+                return groq_reply
+        except Exception as e:
+            logger.warning(f"Groq fast reply failed, falling back to Gemini: {e}")
+
+        # 2. PRIORITY 2: Gemini AI (Fallback)
         if self.initialized:
             try:
                 logger.info("Using Gemini AI (fallback)")
-                model_name = "gemini-3.5-flash"
+                model_name = "gemini-2.5-flash"
                 safety_settings = [
                     {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
                     {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
@@ -279,6 +294,7 @@ class GeminiService:
 
                 contents.append({"role": "user", "parts": [prompt]})
 
+<<<<<<< Updated upstream
                 try:
                     response = model.generate_content(contents)
                 except Exception as ex:
@@ -293,6 +309,9 @@ class GeminiService:
                     else:
                         raise ex
 
+=======
+                response = model.generate_content(contents)
+>>>>>>> Stashed changes
                 logger.info(f"Gemini response: {len(response.text)} chars")
                 return response.text
             except Exception as e:
