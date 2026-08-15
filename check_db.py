@@ -1,11 +1,20 @@
+"""
+Check DB Script (PostgreSQL)
+"""
 import asyncio
-from motor.motor_asyncio import AsyncIOMotorClient
+from sqlalchemy import select
+from app.database import AsyncSessionLocal, close_db
+from app.models.sql_models import User
 
 async def run():
-    client = AsyncIOMotorClient('mongodb://localhost:27017')
-    db = client['shakti_db']
-    users = await db['users'].find().to_list(100)
-    for u in users:
-        print(f"ID: {u.get('_id')} | FB_UID: {u.get('firebase_uid')} | Username: {u.get('username')}")
+    async with AsyncSessionLocal() as session:
+        stmt = select(User).limit(100)
+        res = await session.execute(stmt)
+        users = res.scalars().all()
+        print(f"Total Users in PostgreSQL: {len(users)}")
+        for u in users:
+            print(f"ID: {u.id} | FB_UID: {u.firebase_uid} | Username: {u.username} | ParentCode: {u.parent_code}")
+    await close_db()
 
-asyncio.run(run())
+if __name__ == "__main__":
+    asyncio.run(run())

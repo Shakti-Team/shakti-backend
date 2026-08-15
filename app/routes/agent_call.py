@@ -66,13 +66,7 @@ async def call_turn(request: CallTurnRequest):
         voice_type=request.voice_type,
         language="auto"  # Auto-detect Hindi/English/Marathi
     )
-<<<<<<< Updated upstream
-    
-    if not audio_bytes or len(audio_bytes) < 1000:
-=======
-
     if not audio_bytes or len(audio_bytes) < 100:
->>>>>>> Stashed changes
         logger.error(f"❌ TTS FAILED! Audio bytes: {len(audio_bytes) if audio_bytes else 0}")
         logger.warning("⚠️  Flutter will use device TTS as fallback")
         audio_base64 = ""
@@ -214,12 +208,7 @@ async def call_websocket(websocket: WebSocket):
                             voice_type=voice_type,
                             language="auto"
                         )
-<<<<<<< Updated upstream
-                    
-                    if audio_bytes and len(audio_bytes) > 1000:
-=======
                     if audio_bytes and len(audio_bytes) > 100:
->>>>>>> Stashed changes
                         audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
                         logger.info(f"✅ TTS success: {len(audio_bytes)} bytes")
                     else:

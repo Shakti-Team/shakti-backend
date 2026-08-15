@@ -1,5 +1,8 @@
 import logging
+import warnings
 import httpx
+
+warnings.filterwarnings("ignore", category=FutureWarning)
 import google.generativeai as genai
 from app.config import settings
 
@@ -294,24 +297,7 @@ class GeminiService:
 
                 contents.append({"role": "user", "parts": [prompt]})
 
-<<<<<<< Updated upstream
-                try:
-                    response = model.generate_content(contents)
-                except Exception as ex:
-                    if "404" in str(ex):
-                        logger.warning("gemini-3.5-flash 404ed, falling back to gemini-2.5-flash")
-                        model = genai.GenerativeModel(
-                            model_name="gemini-2.5-flash", 
-                            system_instruction=system_instruction,
-                            safety_settings=safety_settings
-                        )
-                        response = model.generate_content(contents)
-                    else:
-                        raise ex
-
-=======
                 response = model.generate_content(contents)
->>>>>>> Stashed changes
                 logger.info(f"Gemini response: {len(response.text)} chars")
                 return response.text
             except Exception as e:

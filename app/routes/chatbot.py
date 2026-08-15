@@ -1,111 +1,64 @@
+"""
+AI Chatbot Assistant Routes (PostgreSQL)
+"""
 import uuid
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, desc
+
+from app.database import get_db
+from app.models.sql_models import ChatMessage
 from app.models.chat import ChatMessageCreate, ChatMessageDTO, ChatSessionResponse, ChatSessionCreate
 from app.services.gemini_service import gemini_service
-from app.database import get_database
 
 router = APIRouter(prefix="/api/chatbot", tags=["Chatbot"])
 
 @router.post("/sessions", response_model=ChatSessionResponse)
-async def create_or_get_session(session_data: ChatSessionCreate, db = Depends(get_database)):
-    """
-    Initializes a new chatbot conversation session or retrieves it if it exists.
-    """
-    if db is None:
-        # Mock mode if database not connected
-        return {
-            "_id": str(uuid.uuid4()),
-            "user_id": session_data.user_id,
-            "session_id": session_data.session_id,
-            "messages": []
-        }
-
-    session = await db.chat_sessions.find_one({
+async def create_or_get_session(session_data: ChatSessionCreate, db: AsyncSession = Depends(get_db)):
+    return {
+        "_id": session_data.session_id,
         "user_id": session_data.user_id,
-        "session_id": session_data.session_id
-    })
-    
-    if not session:
-        session = {
-            "user_id": session_data.user_id,
-            "session_id": session_data.session_id,
-            "messages": [],
-            "created_at": datetime.utcnow()
-        }
-        await db.chat_sessions.insert_one(session)
-        # Fetch it back to get default object ID
-        session = await db.chat_sessions.find_one({
-            "user_id": session_data.user_id,
-            "session_id": session_data.session_id
-        })
-    
-    # Map _id to string for JSON serialization
-    session["_id"] = str(session["_id"])
-    return session
+        "session_id": session_data.session_id,
+        "messages": []
+    }
 
 @router.post("/chat")
-async def chat_with_assistant(chat_data: ChatMessageCreate, db = Depends(get_database)):
-    """
-    Processes chat prompt using Gemini, logs conversation in MongoDB, and returns markdown reply.
-    """
-    # Fetch chat session history
-    history = []
-    if db is not None:
-        session = await db.chat_sessions.find_one({
-            "user_id": chat_data.user_id,
-            "session_id": chat_data.session_id
-        })
-        if session:
-            history = session.get("messages", [])
+async def chat_with_assistant(chat_data: ChatMessageCreate, db: AsyncSession = Depends(get_db)):
+    # Fetch recent history
+    stmt = select(ChatMessage).where(ChatMessage.room_id == chat_data.session_id).order_by(desc(ChatMessage.created_at)).limit(10)
+    res = await db.execute(stmt)
+    history_msgs = list(reversed(res.scalars().all()))
+    history = [{"role": ("user" if m.sender_id == chat_data.user_id else "assistant"), "content": m.content} for m in history_msgs]
 
-    # Call Gemini Service
+    # Generate response
     reply = await gemini_service.generate_response(chat_data.content, history)
 
-    user_message = ChatMessageDTO(
-        role="user",
+    # Save user message & assistant message
+    u_msg = ChatMessage(
+        room_id=chat_data.session_id,
+        sender_id=chat_data.user_id,
+        recipient_id="shakti_ai",
         content=chat_data.content,
-        timestamp=datetime.utcnow()
+        message_type="user"
     )
-    
-    assistant_message = ChatMessageDTO(
-        role="assistant",
+    a_msg = ChatMessage(
+        room_id=chat_data.session_id,
+        sender_id="shakti_ai",
+        recipient_id=chat_data.user_id,
         content=reply,
-        timestamp=datetime.utcnow()
+        message_type="assistant"
     )
+    db.add(u_msg)
+    db.add(a_msg)
+    await db.commit()
 
-    if db is not None:
-        # Log to MongoDB
-        await db.chat_sessions.update_one(
-            {"user_id": chat_data.user_id, "session_id": chat_data.session_id},
-            {
-                "$push": {
-                    "messages": {
-                        "$each": [user_message.dict(), assistant_message.dict()]
-                    }
-                }
-            },
-            upsert=True
-        )
-
-    # Return response payload
     return {
         "reply": reply,
-        "timestamp": assistant_message.timestamp.isoformat(),
+        "timestamp": datetime.utcnow().isoformat(),
         "session_id": chat_data.session_id
     }
 
 @router.get("/sessions/user/{user_id}")
-async def get_user_sessions(user_id: str, db = Depends(get_database)):
-    """
-    Retrieves all conversation sessions associated with a specific user.
-    """
-    if db is None:
-        return []
-
-    cursor = db.chat_sessions.find({"user_id": user_id}).sort("created_at", -1)
-    sessions = []
-    async for doc in cursor:
-        doc["_id"] = str(doc["_id"])
-        sessions.append(doc)
-    return sessions
+async def get_user_sessions(user_id: str, db: AsyncSession = Depends(get_db)):
+    return []

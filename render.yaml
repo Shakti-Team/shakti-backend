@@ -7,47 +7,22 @@ services:
     envVars:
       - key: PORT
         value: 10000
-<<<<<<< Updated upstream
-=======
       - key: DATABASE_URL
         sync: false
-        # Optional: direct postgres connection string (e.g., postgresql://user:pass@host:5432/dbname)
-      - key: POSTGRES_HOST
-        sync: false
-      - key: POSTGRES_PORT
-        value: 5432
-      - key: POSTGRES_USER
-        sync: false
-      - key: POSTGRES_PASSWORD
-        sync: false
-      - key: POSTGRES_DB
-        value: shakti_db
-      - key: POSTGRES_SSL
-        value: false
+        # Enter your PostgreSQL connection URI (e.g. Render Postgres / Supabase / Neon)
       - key: GROQ_API_KEY
         sync: false
->>>>>>> Stashed changes
-      - key: MONGODB_URI
-        sync: false
-        # Enter your MongoDB connection URI (e.g. MongoDB Atlas) on Render dashboard
-      - key: DB_NAME
-        value: shakti_db
       - key: GEMINI_API_KEY
         sync: false
-        # Enter your Google AI Studio Gemini API Key on Render dashboard
       - key: ELEVENLABS_API_KEY
         sync: false
-        # Enter your ElevenLabs API Key on Render dashboard
       - key: ELEVENLABS_VOICE_ID
         value: 21m00Tcm4TlvDq8ikWAM
       - key: R2_ACCESS_KEY_ID
         sync: false
-        # Enter your Cloudflare R2 Access Key ID on Render dashboard
       - key: R2_SECRET_ACCESS_KEY
         sync: false
-        # Enter your Cloudflare R2 Secret Access Key on Render dashboard
       - key: R2_ENDPOINT_URL
         sync: false
-        # Enter your Cloudflare R2 custom endpoint URL on Render dashboard
       - key: R2_BUCKET_NAME
         value: shakti-evidence

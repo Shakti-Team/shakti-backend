@@ -1,5 +1,5 @@
 """
-WebSocket Voice Streaming Route
+WebSocket Voice Streaming Route (PostgreSQL)
 Real-time voice conversation with AI assistant
 Supports Hindi, Marathi, English, Hinglish
 """
@@ -9,37 +9,32 @@ import base64
 import asyncio
 import uuid
 from datetime import datetime
-from typing import Dict
+from typing import Dict, Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, desc
+
 from app.services.speech_service import speech_service
 from app.services.gemini_service import gemini_service
 from app.services.voice_service import voice_service
 from app.services.voice_assistant_manager import voice_assistant_manager
-from app.database import get_database
+from app.database import get_db_context
 from app.config import settings
-from app.models.voice_call import (
-    VoiceCallSession, 
-    ConversationMessage, 
-    EmergencyDetection
-)
+from app.models.sql_models import VoiceCall
 
 router = APIRouter(prefix="/api/voice", tags=["Voice Streaming"])
 logger = logging.getLogger(__name__)
 
 # Active WebSocket connections
 active_connections: Dict[str, WebSocket] = {}
-call_sessions: Dict[str, dict] = {}  # session_id -> session data
+call_sessions: Dict[str, dict] = {}
 
 class VoiceCallManager:
-    """Manages voice call sessions and WebSocket connections"""
-    
     def __init__(self):
         self.sessions = {}
     
     async def create_session(self, user_id: str, websocket: WebSocket) -> str:
-        """Create a new voice call session"""
         session_id = str(uuid.uuid4())
-        
         self.sessions[session_id] = {
             "user_id": user_id,
             "websocket": websocket,
@@ -48,400 +43,191 @@ class VoiceCallManager:
             "language": "auto",
             "is_emergency": False,
             "audio_buffer": b"",
-            "mode": "assistant"
+            "emergency_details": None
         }
-        
         active_connections[session_id] = websocket
-        logger.info(f"Voice call session created: {session_id} for user: {user_id}")
-        
         return session_id
     
-    async def close_session(self, session_id: str, reason: str = "normal"):
-        """Close and save voice call session to database"""
+    async def end_session(self, session_id: str, reason: str = "completed"):
         if session_id not in self.sessions:
             return
         
-        session_data = self.sessions[session_id]
+        session = self.sessions[session_id]
         end_time = datetime.utcnow()
-        duration = (end_time - session_data["start_time"]).total_seconds()
+        duration = (end_time - session["start_time"]).total_seconds()
         
-        # Save to MongoDB
         try:
-            db = get_database()
-            voice_call_doc = {
-                "user_id": session_data["user_id"],
-                "session_id": session_id,
-                "start_time": session_data["start_time"],
-                "end_time": end_time,
-                "duration_seconds": duration,
-                "messages": session_data["conversation_history"],
-                "language_preference": session_data["language"],
-                "emergency_triggered": session_data["is_emergency"],
-                "disconnect_reason": reason
-            }
-            
-            await db.voice_calls.insert_one(voice_call_doc)
-            logger.info(f"Voice call session saved: {session_id} (duration: {duration:.1f}s)")
-            
+            async with get_db_context() as db_session:
+                transcript_text = "\n".join([f"{m['role']}: {m['content']}" for m in session["conversation_history"]])
+                call_record = VoiceCall(
+                    call_id=session_id,
+                    user_id=session["user_id"],
+                    contact_name="AI Voice Assistant",
+                    persona=session.get("language", "auto"),
+                    status="ended",
+                    threat_level="critical" if session["is_emergency"] else "none",
+                    duration_seconds=int(duration),
+                    transcript=transcript_text,
+                    metadata_json={
+                        "disconnect_reason": reason,
+                        "emergency_details": session["emergency_details"]
+                    },
+                    started_at=session["start_time"],
+                    ended_at=end_time,
+                )
+                db_session.add(call_record)
+                await db_session.commit()
+                logger.info(f"Voice call session saved to PostgreSQL: {session_id}")
         except Exception as e:
             logger.error(f"Failed to save voice call session: {e}")
         
-        # Cleanup
         del self.sessions[session_id]
         if session_id in active_connections:
             del active_connections[session_id]
     
-    async def add_message(
-        self, 
-        session_id: str, 
-        role: str, 
-        content: str, 
-        language: str = None
-    ):
-        """Add a message to conversation history"""
+    async def add_message(self, session_id: str, role: str, content: str, language: str = None):
         if session_id not in self.sessions:
             return
-        
         message = {
             "role": role,
             "content": content,
             "timestamp": datetime.utcnow(),
             "language_detected": language
         }
-        
         self.sessions[session_id]["conversation_history"].append(message)
-        
-        # Update language preference if detected
         if language and language != "auto":
             self.sessions[session_id]["language"] = language
     
-    async def trigger_emergency(
-        self, 
-        session_id: str, 
-        threat_phrase: str, 
-        keywords: list, 
-        confidence: float
-    ):
-        """Mark session as emergency and trigger alerts"""
+    async def trigger_emergency(self, session_id: str, threat_phrase: str, keywords: list, confidence: float):
         if session_id not in self.sessions:
             return
-        
         self.sessions[session_id]["is_emergency"] = True
-        
-        logger.warning(
-            f"🚨 EMERGENCY DETECTED in session {session_id}: '{threat_phrase}' "
-            f"(confidence: {confidence:.2f})"
-        )
-        
-        # Send emergency notification to frontend
-        await self.send_to_client(session_id, {
-            "type": "emergency_alert",
+        self.sessions[session_id]["emergency_details"] = {
             "threat_phrase": threat_phrase,
             "keywords": keywords,
             "confidence": confidence,
-            "action": "Call 112 immediately. Moving to public place recommended."
-        })
-    
-    async def send_to_client(self, session_id: str, data: dict):
-        """Send data to WebSocket client"""
-        if session_id not in active_connections:
-            return
-        
-        websocket = active_connections[session_id]
-        try:
-            await websocket.send_json(data)
-        except Exception as e:
-            logger.error(f"Failed to send to client {session_id}: {e}")
+            "detected_at": datetime.utcnow().isoformat()
+        }
 
-# Global manager instance
 call_manager = VoiceCallManager()
 
 @router.websocket("/stream")
-async def voice_stream_websocket(
-    websocket: WebSocket,
-    user_id: str = Query(..., description="User ID for the voice call"),
-    mode: str = Query(default="assistant", description="Voice mode: emergency or assistant")
-):
-    """
-    WebSocket endpoint for real-time voice streaming
-    
-    Client sends: {"type": "audio", "data": "<base64_audio>"}
-    Server sends: {"type": "transcript", "text": "..."} or {"type": "audio", "data": "<base64_audio>"}
-    """
+async def voice_stream_websocket(websocket: WebSocket, user_id: str = Query(default="anonymous")):
     await websocket.accept()
-    session_id = None
+    session_id = await call_manager.create_session(user_id, websocket)
+    logger.info(f"Voice stream connected: session {session_id} for user {user_id}")
     
     try:
-        # Create call session
-        session_id = await call_manager.create_session(user_id, websocket)
-        if session_id in call_manager.sessions:
-            call_manager.sessions[session_id]["mode"] = mode if mode in {"emergency", "assistant"} else "assistant"
-        
-        # Send welcome message
         await websocket.send_json({
-            "type": "connected",
+            "type": "connection_established",
             "session_id": session_id,
-            "message": "Voice call connected. Start speaking!"
+            "message": "Voice streaming ready"
         })
         
-        # Main message loop
         while True:
-            # Check for max call duration
-            session = call_manager.sessions.get(session_id)
-            if session:
-                duration = (datetime.utcnow() - session["start_time"]).total_seconds()
-                if duration > settings.MAX_CALL_DURATION_SECONDS:
-                    await websocket.send_json({
-                        "type": "timeout",
-                        "message": "Call duration limit reached (30 minutes)"
-                    })
-                    break
+            message = await websocket.receive_text()
+            data = json.loads(message)
+            msg_type = data.get("type")
             
-            # Receive message from client
-            try:
-                data = await asyncio.wait_for(
-                    websocket.receive_json(), 
-                    timeout=settings.WEBSOCKET_TIMEOUT
-                )
-            except asyncio.TimeoutError:
-                logger.info(f"WebSocket timeout for session {session_id}")
+            if msg_type == "audio_chunk":
+                audio_base64 = data.get("data", "")
+                if audio_base64:
+                    audio_bytes = base64.b64decode(audio_base64)
+                    await process_audio_chunk(session_id, audio_bytes, websocket)
+            elif msg_type == "text_message":
+                text = data.get("text", "")
+                if text:
+                    await process_text_message(session_id, text, websocket)
+            elif msg_type == "end_call":
+                await call_manager.end_session(session_id, reason="user_ended")
+                await websocket.send_json({"type": "call_ended"})
                 break
-            
-            message_type = data.get("type")
-            
-            # Handle audio input
-            if message_type == "audio":
-                await handle_audio_input(session_id, data, websocket)
-            
-            # Handle text input (fallback)
-            elif message_type == "text":
-                await handle_text_input(session_id, data, websocket)
-            
-            # Handle ping/keepalive
-            elif message_type == "ping":
-                await websocket.send_json({"type": "pong"})
-            
-            # Handle client disconnect request
-            elif message_type == "disconnect":
-                logger.info(f"Client requested disconnect: {session_id}")
-                break
-            
     except WebSocketDisconnect:
-        logger.info(f"WebSocket disconnected: {session_id}")
+        logger.info(f"Voice stream disconnected: {session_id}")
+        await call_manager.end_session(session_id, reason="client_disconnected")
     except Exception as e:
-        logger.error(f"WebSocket error in session {session_id}: {e}")
-    finally:
-        if session_id:
-            await call_manager.close_session(session_id, "client_disconnect")
-        try:
-            await websocket.close()
-        except:
-            pass
+        logger.error(f"Error in voice stream: {e}")
+        await call_manager.end_session(session_id, reason="error")
 
-async def handle_audio_input(session_id: str, data: dict, websocket: WebSocket):
-    """Process audio input from client"""
+async def process_audio_chunk(session_id: str, audio_bytes: bytes, websocket: WebSocket):
     try:
-        # Decode base64 audio
-        audio_base64 = data.get("data", "")
-        audio_bytes = base64.b64decode(audio_base64)
-        
-        if len(audio_bytes) == 0:
+        transcription_result = await speech_service.transcribe_audio_chunk(audio_bytes)
+        if not transcription_result or not transcription_result.get("text"):
             return
         
-        # Step 1: Transcribe audio to text
-        logger.info(f"Transcribing audio ({len(audio_bytes)} bytes) for session {session_id}")
+        text = transcription_result["text"]
+        language = transcription_result.get("language", "auto")
         
-        transcript, detected_language = await speech_service.transcribe_audio(
-            audio_bytes, 
-            language="auto"
-        )
-        
-        if not transcript:
-            await websocket.send_json({
-                "type": "error",
-                "message": "Could not understand audio. Please speak clearly."
-            })
-            return
-        
-        # Send transcript back to client
+        await call_manager.add_message(session_id, "user", text, language)
         await websocket.send_json({
             "type": "transcript",
-            "text": transcript,
-            "language": detected_language,
-            "role": "user"
+            "text": text,
+            "role": "user",
+            "language": language
         })
         
-        # Add to conversation history
-        await call_manager.add_message(session_id, "user", transcript, detected_language)
-        
-        # Step 2: Check for threat keywords
-        is_threat, matched_keywords, confidence = speech_service.detect_threat_keywords(transcript)
-        
-        if is_threat and confidence >= settings.EMERGENCY_CONFIDENCE_THRESHOLD:
-            await call_manager.trigger_emergency(
-                session_id, 
-                transcript, 
-                matched_keywords, 
-                confidence
-            )
-        
-        # Step 3: Generate AI response
-        await generate_and_stream_response(session_id, transcript, websocket)
-        
+        await generate_and_send_response(session_id, text, websocket)
     except Exception as e:
-        logger.error(f"Error handling audio input: {e}")
-        await websocket.send_json({
-            "type": "error",
-            "message": "Failed to process audio"
-        })
+        logger.error(f"Error processing audio chunk: {e}")
 
-async def handle_text_input(session_id: str, data: dict, websocket: WebSocket):
-    """Process text input from client (fallback mode)"""
+async def process_text_message(session_id: str, text: str, websocket: WebSocket):
+    await call_manager.add_message(session_id, "user", text)
+    await generate_and_send_response(session_id, text, websocket)
+
+async def generate_and_send_response(session_id: str, user_text: str, websocket: WebSocket):
     try:
-        text = data.get("text", "").strip()
-        if not text:
-            return
+        session = call_manager.sessions.get(session_id, {})
+        full_response = await gemini_service.generate_response(user_text)
         
-        # Add to conversation history
-        await call_manager.add_message(session_id, "user", text)
-        
-        # Check for threats
-        is_threat, matched_keywords, confidence = speech_service.detect_threat_keywords(text)
-        
-        if is_threat and confidence >= settings.EMERGENCY_CONFIDENCE_THRESHOLD:
-            await call_manager.trigger_emergency(session_id, text, matched_keywords, confidence)
-        
-        # Generate AI response
-        await generate_and_stream_response(session_id, text, websocket)
-        
-    except Exception as e:
-        logger.error(f"Error handling text input: {e}")
-
-async def generate_and_stream_response(session_id: str, user_message: str, websocket: WebSocket):
-    """Generate AI response and stream it back as text and audio"""
-    try:
-        # Get conversation history
-        session = call_manager.sessions.get(session_id)
-        if not session:
-            return
-        
-        conversation_history = session["conversation_history"]
-        
-        mode = session.get("mode", "assistant")
-        prompt = voice_assistant_manager.build_prompt(
-            user_message,
-            mode=mode,
-            session_context=session.get("session_context"),
-            persona=session.get("persona"),
-        )
-
-        full_response = ""
-        
-        await websocket.send_json({"type": "ai_thinking"})
-        
-        async for text_chunk in gemini_service.generate_streaming_response(
-            prompt,
-            conversation_history
-        ):
-            full_response += text_chunk
-            
-            # Send text chunks to client
-            await websocket.send_json({
-                "type": "ai_text_chunk",
-                "text": text_chunk
-            })
-        
-        # Add AI response to conversation history
         await call_manager.add_message(session_id, "assistant", full_response)
-        
-        # Send full transcript
         await websocket.send_json({
             "type": "transcript",
             "text": full_response,
             "role": "assistant"
         })
         
-        # Generate and send audio
-        await websocket.send_json({"type": "ai_speaking_start"})
-        
-        # Detect voice type from language
-        voice_type = "female"  # Default
-        
-        audio_bytes = await voice_service.text_to_speech(full_response, voice_type)
-        
+        audio_bytes = await voice_service.text_to_speech(full_response, "female")
         if audio_bytes:
-            # Encode audio as base64
             audio_base64 = base64.b64encode(audio_bytes).decode('utf-8')
-            
             await websocket.send_json({
                 "type": "audio",
                 "data": audio_base64,
                 "format": "wav"
             })
-        
-        await websocket.send_json({"type": "ai_speaking_end"})
-        
     except Exception as e:
-        logger.error(f"Error generating response: {e}")
-        await websocket.send_json({
-            "type": "error",
-            "message": "Failed to generate response"
-        })
+        logger.error(f"Error generating voice response: {e}")
 
 @router.get("/stats")
 async def get_voice_call_stats(user_id: str = Query(...)):
-    """Get voice call statistics for a user"""
     try:
-        db = get_database()
-        
-        # Get all calls for user
-        calls = await db.voice_calls.find({"user_id": user_id}).to_list(length=100)
-        
-        total_calls = len(calls)
-        total_duration = sum(call.get("duration_seconds", 0) for call in calls)
-        emergency_triggers = sum(1 for call in calls if call.get("emergency_triggered", False))
-        
-        avg_duration = total_duration / total_calls if total_calls > 0 else 0
-        
-        return {
-            "user_id": user_id,
-            "total_calls": total_calls,
-            "total_duration_seconds": total_duration,
-            "average_call_duration_seconds": avg_duration,
-            "emergency_triggers": emergency_triggers
-        }
-        
+        async with get_db_context() as session:
+            stmt = select(VoiceCall).where(VoiceCall.user_id == user_id)
+            res = await session.execute(stmt)
+            calls = res.scalars().all()
+            total_calls = len(calls)
+            total_duration = sum(call.duration_seconds or 0 for call in calls)
+            emergency_triggers = sum(1 for call in calls if call.threat_level == "critical")
+            avg_duration = total_duration / total_calls if total_calls > 0 else 0
+            
+            return {
+                "user_id": user_id,
+                "total_calls": total_calls,
+                "total_duration_seconds": total_duration,
+                "average_call_duration_seconds": avg_duration,
+                "emergency_triggers": emergency_triggers
+            }
     except Exception as e:
         logger.error(f"Error fetching voice call stats: {e}")
-        return {
-            "error": str(e)
-        }
+        return {"error": str(e)}
 
 @router.get("/history")
-async def get_call_history(
-    user_id: str = Query(...),
-    limit: int = Query(default=10, le=50)
-):
-    """Get recent call history for a user"""
+async def get_call_history(user_id: str = Query(...), limit: int = Query(default=10, le=50)):
     try:
-        db = get_database()
-        
-        calls = await db.voice_calls.find(
-            {"user_id": user_id}
-        ).sort("start_time", -1).limit(limit).to_list(length=limit)
-        
-        # Convert ObjectId to string
-        for call in calls:
-            call["_id"] = str(call["_id"])
-        
-        return {
-            "user_id": user_id,
-            "calls": calls
-        }
-        
+        async with get_db_context() as session:
+            stmt = select(VoiceCall).where(VoiceCall.user_id == user_id).order_by(desc(VoiceCall.started_at)).limit(limit)
+            res = await session.execute(stmt)
+            calls = [c.to_dict() for c in res.scalars().all()]
+            return {"user_id": user_id, "calls": calls}
     except Exception as e:
         logger.error(f"Error fetching call history: {e}")
-        return {
-            "error": str(e),
-            "calls": []
-        }
+        return {"error": str(e), "calls": []}
