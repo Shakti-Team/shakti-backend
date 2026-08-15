@@ -25,3 +25,4 @@ python-socketio[asyncio_asgi]>=5.11.2
 
 # Production monitoring and performance
 psutil>=5.9.0
+firebase-admin

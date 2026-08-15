@@ -54,21 +54,68 @@ async def send_connection_request(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    target_identifier = req.target_user_id.strip()
+    if not target_identifier:
+        raise HTTPException(status_code=400, detail="Target user ID is required")
+
+    # Look up canonical target user by UID, ID, username, or parent_code
+    target_stmt = select(User).where(
+        or_(
+            User.firebase_uid == target_identifier,
+            User.id == target_identifier,
+            User.username == target_identifier,
+            User.parent_code == target_identifier.upper(),
+            User.parent_code == f"SHK-{target_identifier.upper()}"
+        )
+    )
+    res = await db.execute(target_stmt)
+    target_user = res.scalars().first()
+
+    target_uid = (target_user.firebase_uid or target_user.id) if target_user else target_identifier
+
+    if target_uid == user_id:
+        raise HTTPException(status_code=400, detail="Cannot send request to yourself")
+
     # Check if a pending request already exists
     stmt = select(ConnectionRequest).where(
         ConnectionRequest.from_user_id == user_id,
-        ConnectionRequest.to_user_id == req.target_user_id,
+        ConnectionRequest.to_user_id == target_uid,
         ConnectionRequest.status == "pending"
     )
     res = await db.execute(stmt)
-    if res.scalars().first():
-        raise HTTPException(status_code=400, detail="Request already sent")
+    existing = res.scalars().first()
+    if existing:
+        existing.updated_at = datetime.datetime.utcnow()
+        if req.connection_type == "parent" and not existing.pairing_code:
+            existing.pairing_code = generate_pairing_code()
+        await db.commit()
+
+        # Re-notify target user via WebSocket
+        try:
+            u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+            u_res = await db.execute(u_stmt)
+            current_user = u_res.scalars().first()
+            sender_name = current_user.name if current_user and current_user.name else "Someone"
+            await realtime_service.send_personal_message(target_uid, {
+                "type": "friend_request",
+                "title": "New Request",
+                "message": f"{sender_name} sent you a {req.connection_type} request."
+            })
+        except Exception as e:
+            print(f"Failed to send WS notification: {e}")
+
+        return {
+            "status": "success",
+            "message": f"{req.connection_type.capitalize()} request refreshed & sent",
+            "request_id": existing.id,
+            "pairing_code": existing.pairing_code
+        }
 
     pairing_code = generate_pairing_code() if req.connection_type == "parent" else None
     
     conn_req = ConnectionRequest(
         from_user_id=user_id,
-        to_user_id=req.target_user_id,
+        to_user_id=target_uid,
         connection_type=req.connection_type,
         status="pending",
         pairing_code=pairing_code,
@@ -82,7 +129,7 @@ async def send_connection_request(
         u_res = await db.execute(u_stmt)
         current_user = u_res.scalars().first()
         sender_name = current_user.name if current_user and current_user.name else "Someone"
-        await realtime_service.send_personal_message(req.target_user_id, {
+        await realtime_service.send_personal_message(target_uid, {
             "type": "friend_request",
             "title": "New Request",
             "message": f"{sender_name} sent you a {req.connection_type} request."
@@ -117,8 +164,9 @@ async def accept_connection_request(
         raise HTTPException(status_code=400, detail="Request is not pending")
 
     if request.connection_type == "parent":
-        if req.pairing_code and request.pairing_code and request.pairing_code != req.pairing_code:
-            raise HTTPException(status_code=400, detail="Invalid pairing code")
+        if req.pairing_code and request.pairing_code:
+            if req.pairing_code.strip().upper() != request.pairing_code.strip().upper():
+                raise HTTPException(status_code=400, detail="Invalid pairing code")
 
     # Update request status
     request.status = "accepted"
@@ -293,3 +341,125 @@ async def get_sent_requests(
         })
 
     return result
+
+
+@router.delete("/requests/{request_id}")
+@router.delete("/cancel/{request_id}")
+async def cancel_connection_request(
+    request_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    stmt = select(ConnectionRequest).where(
+        ConnectionRequest.id == request_id,
+        or_(ConnectionRequest.from_user_id == user_id, ConnectionRequest.to_user_id == user_id)
+    )
+    res = await db.execute(stmt)
+    req_obj = res.scalars().first()
+    if not req_obj:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    target_notify_uid = req_obj.to_user_id if req_obj.from_user_id == user_id else req_obj.from_user_id
+    await db.delete(req_obj)
+    await db.commit()
+
+    try:
+        await realtime_service.send_personal_message(target_notify_uid, {
+            "type": "request_cancelled",
+            "request_id": request_id
+        })
+    except Exception:
+        pass
+
+    return {"status": "success", "message": "Request cancelled"}
+
+
+class UnfriendRequest(BaseModel):
+    other_user_id: Optional[str] = None
+    connection_id: Optional[str] = None
+
+
+@router.delete("/remove/{other_user_id}")
+@router.delete("/connection/{connection_id}")
+@router.post("/unfriend")
+async def unfriend_user(
+    other_user_id: Optional[str] = None,
+    connection_id: Optional[str] = None,
+    req_body: Optional[UnfriendRequest] = None,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    target_id = other_user_id
+    conn_id = connection_id
+    if req_body:
+        if req_body.other_user_id:
+            target_id = req_body.other_user_id
+        if req_body.connection_id:
+            conn_id = req_body.connection_id
+
+    # Resolve target_id if conn_id is provided
+    if conn_id and not target_id:
+        conn_stmt = select(Connection).where(Connection.id == conn_id)
+        conn_res = await db.execute(conn_stmt)
+        c_obj = conn_res.scalars().first()
+        if c_obj:
+            target_id = c_obj.user_id_2 if c_obj.user_id_1 == user_id else c_obj.user_id_1
+
+    # Also resolve if target_id is a username or parent_code
+    if target_id:
+        u_lookup = select(User).where(
+            or_(
+                User.firebase_uid == target_id,
+                User.id == target_id,
+                User.username == target_id,
+                User.parent_code == target_id.upper()
+            )
+        )
+        u_res = await db.execute(u_lookup)
+        found_u = u_res.scalars().first()
+        if found_u:
+            target_id = found_u.firebase_uid or found_u.id
+
+    if not target_id:
+        raise HTTPException(status_code=400, detail="User ID or Connection ID is required")
+
+    # 1. Delete Connection rows
+    del_conn_stmt = delete(Connection).where(
+        or_(
+            and_(Connection.user_id_1 == user_id, Connection.user_id_2 == target_id),
+            and_(Connection.user_id_1 == target_id, Connection.user_id_2 == user_id),
+            Connection.id == conn_id if conn_id else False
+        )
+    )
+    await db.execute(del_conn_stmt)
+
+    # 2. Delete Guardian relationship rows
+    del_guardian_stmt = delete(Guardian).where(
+        or_(
+            and_(Guardian.guardian_id == user_id, Guardian.child_id == target_id),
+            and_(Guardian.guardian_id == target_id, Guardian.child_id == user_id)
+        )
+    )
+    await db.execute(del_guardian_stmt)
+
+    # 3. Delete any ConnectionRequest rows between them
+    del_req_stmt = delete(ConnectionRequest).where(
+        or_(
+            and_(ConnectionRequest.from_user_id == user_id, ConnectionRequest.to_user_id == target_id),
+            and_(ConnectionRequest.from_user_id == target_id, ConnectionRequest.to_user_id == user_id)
+        )
+    )
+    await db.execute(del_req_stmt)
+
+    await db.commit()
+
+    # 4. Notify other user in real time
+    try:
+        await realtime_service.send_personal_message(target_id, {
+            "type": "friend_removed",
+            "user_id": user_id
+        })
+    except Exception as e:
+        print(f"Failed to notify on unfriend: {e}")
+
+    return {"status": "success", "message": "Connection and friendship removed completely"}

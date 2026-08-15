@@ -66,10 +66,12 @@ async def get_my_parent_code(uid: str = Depends(get_current_user)):
 async def lookup_by_parent_code(code: str, db: AsyncSession = Depends(get_db)):
     """Resolve a parent code to minimal public info."""
     code = code.strip().upper()
-    if not code.startswith("SHK-") or len(code) != 9:
-        raise HTTPException(status_code=400, detail="Invalid parent code format.")
+    if not code:
+        raise HTTPException(status_code=400, detail="Parent code is required.")
     
-    stmt = select(User).where(User.parent_code == code)
+    clean_code = code if code.startswith("SHK-") else f"SHK-{code}"
+    
+    stmt = select(User).where(or_(User.parent_code == clean_code, User.parent_code == code))
     res = await db.execute(stmt)
     user = res.scalars().first()
     if not user:
