@@ -25,6 +25,7 @@ from app.routes import (
     users,
     documents,
     monitoring,
+    parental,
 )
 from app.services.gemini_service import gemini_service
 import socketio
@@ -97,7 +98,14 @@ async def startup_db_client():
         from app.database import get_database
         db = get_database()
         import pymongo
+        # Existing TTL index for location history
         await db.location_history.create_index([("timestamp", pymongo.ASCENDING)], expireAfterSeconds=604800)
+        # Parental monitoring indexes
+        await db.monitoring_events.create_index([("parent_user_id", pymongo.ASCENDING), ("child_user_id", pymongo.ASCENDING), ("event_type", pymongo.ASCENDING), ("created_at", pymongo.ASCENDING)])
+        await db.geofence_states.create_index([("geofence_id", pymongo.ASCENDING), ("child_user_id", pymongo.ASCENDING)], unique=True)
+        await db.active_trips.create_index([("child_user_id", pymongo.ASCENDING), ("status", pymongo.ASCENDING)])
+        await db.guardians.create_index([("guardian_id", pymongo.ASCENDING), ("child_id", pymongo.ASCENDING)], unique=True)
+        await db.users.create_index([("parent_code", pymongo.ASCENDING)], sparse=True)
     except Exception as e:
         logger.error(f"Startup MongoDB connection error: {e}")
 
@@ -127,6 +135,7 @@ app.include_router(chat_api.router)
 app.include_router(users.router)
 app.include_router(documents.router)
 app.include_router(monitoring.router)
+app.include_router(parental.router)
 
 
 # Create local uploads folder if it doesn't exist

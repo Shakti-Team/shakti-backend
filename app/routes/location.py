@@ -46,6 +46,43 @@ async def get_shared_locations(uid: str = Depends(get_current_user)):
     locations = await location_service.get_allowed_locations(uid)
     return {"locations": locations}
 
+@router.get("/child/{child_id}")
+async def get_child_live_location(child_id: str, uid: str = Depends(get_current_user)):
+    from app.database import get_database
+    db = get_database()
+    # Check guardian or connection permission
+    is_allowed = False
+    if uid == child_id:
+        is_allowed = True
+    else:
+        g = await db.guardians.find_one({"$or": [{"guardian_id": uid, "child_id": child_id}, {"guardian_id": child_id, "child_id": uid}]})
+        if g:
+            is_allowed = True
+        else:
+            conn = await db.connections.find_one({
+                "$or": [
+                    {"user_id_1": uid, "user_id_2": child_id, "connection_type": "parent"},
+                    {"user_id_1": child_id, "user_id_2": uid, "connection_type": "parent"},
+                ]
+            })
+            if conn:
+                is_allowed = True
+
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail="Not authorized to view this location.")
+
+    loc = await db.live_locations.find_one({"user_id": child_id})
+    if not loc:
+        return {"location": None}
+    loc["_id"] = str(loc["_id"])
+    loc["is_live"] = True
+    u = await db.users.find_one({"firebase_uid": child_id})
+    if u:
+        loc["name"] = u.get("name") or u.get("username") or ""
+        loc["username"] = u.get("username") or u.get("name") or ""
+        loc["profile_picture_url"] = u.get("profile_picture_url") or ""
+    return {"location": loc}
+
 class RouteHistorySave(BaseModel):
     points: List[dict]
 
@@ -118,6 +155,10 @@ class GeofenceCreate(BaseModel):
     latitude: float
     longitude: float
     radius_meters: float = 100.0
+    zone_type: str = "safe" # 'safe' or 'restricted'
+    shape: str = "circle" # 'circle' or 'square'
+    notify_on_enter: bool = True
+    notify_on_exit: bool = True
 
 @router.post("/geofences")
 async def create_geofence(req: GeofenceCreate, uid: str = Depends(get_current_user)):
@@ -131,22 +172,70 @@ async def create_geofence(req: GeofenceCreate, uid: str = Depends(get_current_us
         "latitude": req.latitude,
         "longitude": req.longitude,
         "radius_meters": req.radius_meters,
+        "zone_type": req.zone_type,
+        "shape": req.shape,
+        "notify_on_enter": req.notify_on_enter,
+        "notify_on_exit": req.notify_on_exit,
         "created_at": datetime.utcnow()
     }
     
     res = await db["geofences"].insert_one(doc)
     return {"status": "success", "geofence_id": str(res.inserted_id)}
 
+@router.get("/geofences")
+async def get_geofences_query(child_id: Optional[str] = None, uid: str = Depends(get_current_user)):
+    from app.database import get_database
+    db = get_database()
+    
+    query = {"$or": [{"parent_user_id": uid}, {"child_user_id": uid}]}
+    if child_id:
+        query = {"$or": [
+            {"parent_user_id": uid, "child_user_id": child_id},
+            {"child_user_id": child_id},
+            {"parent_user_id": uid}
+        ]}
+    
+    cursor = db["geofences"].find(query)
+    geofences = await cursor.to_list(length=50)
+    
+    for g in geofences:
+        g["_id"] = str(g["_id"])
+        g["id"] = str(g["_id"])
+        
+    return geofences
+
 @router.get("/geofences/{child_id}")
 async def get_geofences(child_id: str, uid: str = Depends(get_current_user)):
     from app.database import get_database
     db = get_database()
     
-    cursor = db["geofences"].find({"parent_user_id": uid, "child_user_id": child_id})
-    geofences = await cursor.to_list(length=20)
+    cursor = db["geofences"].find({"$or": [
+        {"parent_user_id": uid, "child_user_id": child_id},
+        {"child_user_id": child_id},
+        {"parent_user_id": uid}
+    ]})
+    geofences = await cursor.to_list(length=50)
     
     for g in geofences:
         g["_id"] = str(g["_id"])
+        g["id"] = str(g["_id"])
         
     return geofences
+
+
+@router.delete("/geofences/{geofence_id}")
+async def delete_geofence(geofence_id: str, uid: str = Depends(get_current_user)):
+    from app.database import get_database
+    from bson import ObjectId
+    db = get_database()
+    try:
+        obj_id = ObjectId(geofence_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid geofence ID.")
+    result = await db["geofences"].delete_one({"_id": obj_id, "$or": [{"parent_user_id": uid}, {"child_user_id": uid}]})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Geofence not found or not owned by you.")
+    # Clean up state doc
+    await db["geofence_states"].delete_many({"geofence_id": geofence_id})
+    return {"status": "success"}
 
