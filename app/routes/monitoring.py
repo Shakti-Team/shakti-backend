@@ -1,32 +1,27 @@
 """
-Production Monitoring and Metrics Endpoint
-Provides system health, performance metrics, and status information
+Production Monitoring and Metrics Endpoint (PostgreSQL)
+Provides system health, performance metrics, and status information.
 """
 import psutil
 import time
 from datetime import datetime
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from typing import Dict, Any
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from app.database import get_db
 
 router = APIRouter(prefix="/api/monitoring", tags=["Monitoring"])
 
 # Store startup time for uptime calculation
 startup_time = time.time()
 
-
 @router.get("/metrics")
 async def get_metrics() -> Dict[str, Any]:
-    """
-    Get system metrics for monitoring dashboard
-    Useful for tracking performance and resource usage
-    """
     try:
-        # Calculate uptime
         uptime_seconds = time.time() - startup_time
         uptime_hours = uptime_seconds / 3600
-        
-        # Get system metrics
-        cpu_percent = psutil.cpu_percent(interval=1)
+        cpu_percent = psutil.cpu_percent(interval=0.1)
         memory = psutil.virtual_memory()
         disk = psutil.disk_usage('/')
         
@@ -58,58 +53,32 @@ async def get_metrics() -> Dict[str, Any]:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get metrics: {str(e)}")
 
-
 @router.get("/status")
 async def get_status() -> Dict[str, Any]:
-    """
-    Quick status check for load balancers and monitoring tools
-    Returns 200 OK if service is running properly
-    """
     return {
         "status": "ok",
         "timestamp": datetime.utcnow().isoformat(),
         "service": "shakti-backend",
-        "version": "1.0.0"
+        "version": "2.0.0 (PostgreSQL)"
     }
 
-
 @router.get("/ready")
-async def readiness_check() -> Dict[str, Any]:
-    """
-    Kubernetes/Docker readiness probe endpoint
-    Checks if service is ready to accept traffic
-    """
+async def readiness_check(db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
     try:
-        from app.database import get_database
-        db = get_database()
-        
-        # Quick database ping
-        if db is not None:
-            await db.command("ping")
-            return {
-                "ready": True,
-                "database": "connected",
-                "timestamp": datetime.utcnow().isoformat()
-            }
-        else:
-            return {
-                "ready": False,
-                "database": "not_connected",
-                "timestamp": datetime.utcnow().isoformat()
-            }
+        await db.execute(text("SELECT 1"))
+        return {
+            "ready": True,
+            "database": "postgresql_connected",
+            "timestamp": datetime.utcnow().isoformat()
+        }
     except Exception as e:
         raise HTTPException(
             status_code=503,
             detail={"ready": False, "error": str(e)}
         )
 
-
 @router.get("/liveness")
 async def liveness_check() -> Dict[str, Any]:
-    """
-    Kubernetes/Docker liveness probe endpoint
-    Returns 200 if service is alive (even if not fully ready)
-    """
     return {
         "alive": True,
         "timestamp": datetime.utcnow().isoformat()

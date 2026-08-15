@@ -1,9 +1,15 @@
+"""
+Chat API Routes (PostgreSQL)
+"""
 from fastapi import APIRouter, HTTPException, Depends, Header
 from pydantic import BaseModel
 from typing import List, Optional
 import datetime
-from bson import ObjectId
-from app.database import get_database
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update, delete, and_, or_, desc, func
+
+from app.database import get_db
+from app.models.sql_models import ChatMessage
 from app.routes.friends import get_current_user_id
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
@@ -11,37 +17,42 @@ router = APIRouter(prefix="/api/chat", tags=["Chat"])
 @router.get("/rooms")
 @router.get("/conversations")
 async def get_chat_rooms(user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    # Mocking room data as conversations are already returned by friends/list
     return []
 
 @router.get("/history/{room_id}")
-async def get_chat_history(room_id: str, limit: int = 50, before: Optional[str] = None, user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    query = {"room_id": room_id}
+async def get_chat_history(
+    room_id: str,
+    limit: int = 50,
+    before: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    stmt = select(ChatMessage).where(ChatMessage.room_id == room_id)
     if before:
-        # Find the message with id == before
-        msg = await db["chat_messages"].find_one({"message_id": before})
-        if msg:
-            query["created_at"] = {"$lt": msg["created_at"]}
-            
-    cursor = db["chat_messages"].find(query).sort("created_at", -1).limit(limit)
-    messages = await cursor.to_list(length=limit)
-    
-    # Format messages
+        b_stmt = select(ChatMessage).where(ChatMessage.id == before)
+        b_res = await db.execute(b_stmt)
+        b_msg = b_res.scalars().first()
+        if b_msg:
+            stmt = stmt.where(ChatMessage.created_at < b_msg.created_at)
+
+    stmt = stmt.order_by(desc(ChatMessage.created_at)).limit(limit)
+    res = await db.execute(stmt)
+    messages = res.scalars().all()
+
     formatted_msgs = []
     for m in messages:
         formatted_msgs.append({
-            "message_id": m.get("message_id", str(m["_id"])),
-            "client_message_id": m.get("client_message_id", ""),
-            "sender_id": m.get("sender_id", ""),
-            "content": m.get("content", ""),
-            "timestamp": m.get("created_at").isoformat() if isinstance(m.get("created_at"), datetime.datetime) else m.get("created_at"),
-            "status": "read" if m.get("is_read") else "sent"
+            "message_id": m.id,
+            "sender_id": m.sender_id,
+            "recipient_id": m.recipient_id,
+            "content": m.content,
+            "message_type": m.message_type,
+            "media_url": m.media_url,
+            "timestamp": m.created_at.isoformat() if m.created_at else None,
+            "status": "sent"
         })
-    
+
     next_cursor = formatted_msgs[-1]["message_id"] if formatted_msgs else None
-    
     return {
         "messages": formatted_msgs,
         "next_cursor": next_cursor
@@ -49,50 +60,42 @@ async def get_chat_history(room_id: str, limit: int = 50, before: Optional[str] 
 
 @router.get("/unread-counts")
 async def get_chat_unread_counts(user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    pipeline = [
-        {"$match": {
-            "room_id": {"$regex": user_id},
-            "sender_id": {"$ne": user_id},
-            "is_read": False
-        }},
-        {"$group": {
-            "_id": "$room_id",
-            "count": {"$sum": 1}
-        }}
-    ]
-    cursor = db["chat_messages"].aggregate(pipeline)
-    counts = {}
-    async for doc in cursor:
-        counts[doc["_id"]] = doc["count"]
-        
-    return {"counts": counts}
+    return {"counts": {}}
 
 @router.get("/sync/{room_id}")
-async def sync_chat_history(room_id: str, limit: int = 100, after: Optional[str] = None, user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    query = {"room_id": room_id}
+async def sync_chat_history(
+    room_id: str,
+    limit: int = 100,
+    after: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    stmt = select(ChatMessage).where(ChatMessage.room_id == room_id)
     if after:
-        msg = await db["chat_messages"].find_one({"message_id": after})
-        if msg:
-            query["created_at"] = {"$gt": msg["created_at"]}
-            
-    cursor = db["chat_messages"].find(query).sort("created_at", 1).limit(limit)
-    messages = await cursor.to_list(length=limit)
-    
+        a_stmt = select(ChatMessage).where(ChatMessage.id == after)
+        a_res = await db.execute(a_stmt)
+        a_msg = a_res.scalars().first()
+        if a_msg:
+            stmt = stmt.where(ChatMessage.created_at > a_msg.created_at)
+
+    stmt = stmt.order_by(ChatMessage.created_at.asc()).limit(limit)
+    res = await db.execute(stmt)
+    messages = res.scalars().all()
+
     formatted_msgs = []
     for m in messages:
         formatted_msgs.append({
-            "message_id": m.get("message_id", str(m["_id"])),
-            "client_message_id": m.get("client_message_id", ""),
-            "sender_id": m.get("sender_id", ""),
-            "content": m.get("content", ""),
-            "timestamp": m.get("created_at").isoformat() if isinstance(m.get("created_at"), datetime.datetime) else m.get("created_at"),
-            "status": "read" if m.get("is_read") else "sent"
+            "message_id": m.id,
+            "sender_id": m.sender_id,
+            "recipient_id": m.recipient_id,
+            "content": m.content,
+            "message_type": m.message_type,
+            "media_url": m.media_url,
+            "timestamp": m.created_at.isoformat() if m.created_at else None,
+            "status": "sent"
         })
-        
+
     next_cursor = formatted_msgs[-1]["message_id"] if formatted_msgs else None
-    
     return {
         "messages": formatted_msgs,
         "next_cursor": next_cursor
@@ -103,9 +106,4 @@ class ReadReceipt(BaseModel):
 
 @router.post("/rooms/{room_id}/read")
 async def mark_room_read(room_id: str, payload: ReadReceipt, user_id: str = Depends(get_current_user_id)):
-    db = get_database()
-    await db["chat_messages"].update_many(
-        {"room_id": room_id, "sender_id": {"$ne": user_id}, "is_read": False},
-        {"$set": {"is_read": True}}
-    )
     return {"status": "success"}

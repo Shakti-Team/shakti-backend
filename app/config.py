@@ -7,9 +7,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 class Settings(BaseSettings):
-    # MongoDB Config
-    MONGODB_URI: str = Field(default="mongodb://localhost:27017")
-    DB_NAME: str = Field(default="shakti_db")
+    # PostgreSQL Config
+    DATABASE_URL: str = Field(default="")
+    POSTGRES_HOST: str = Field(default="localhost")
+    POSTGRES_PORT: int = Field(default=5432)
+    POSTGRES_USER: str = Field(default="postgres")
+    POSTGRES_PASSWORD: str = Field(default="root")
+    POSTGRES_DB: str = Field(default="shakti_db")
+    POSTGRES_SSL: bool = Field(default=False)
 
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
@@ -49,5 +54,23 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore"
     )
+
+    def get_database_url(self) -> str:
+        """Returns an asyncpg PostgreSQL connection URL."""
+        if self.DATABASE_URL:
+            url = self.DATABASE_URL
+            if url.startswith("postgres://"):
+                url = url.replace("postgres://", "postgresql+asyncpg://", 1)
+            elif url.startswith("postgresql://") and not url.startswith("postgresql+asyncpg://"):
+                url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+            return url
+        
+        user = self.POSTGRES_USER
+        password = self.POSTGRES_PASSWORD
+        host = self.POSTGRES_HOST
+        port = self.POSTGRES_PORT
+        db = self.POSTGRES_DB
+        auth = f"{user}:{password}@" if password else f"{user}@"
+        return f"postgresql+asyncpg://{auth}{host}:{port}/{db}"
 
 settings = Settings()
