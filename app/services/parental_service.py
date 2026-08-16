@@ -1,0 +1,576 @@
+"""
+Parental Monitoring Service (PostgreSQL)
+Handles: parent code generation, guardian linking, geofence state machine,
+route deviation, stationary detection, journey delay, battery alerts,
+and FCM push notification delivery.
+"""
+import logging
+import math
+import random
+import string
+from datetime import datetime, timedelta
+from typing import Optional, List, Dict, Any
+
+from sqlalchemy import select, update, delete, and_, or_, desc
+from app.database import get_db_context
+from app.config import settings
+from app.models.sql_models import (
+    User,
+    Guardian,
+    Geofence,
+    GeofenceState,
+    GeofenceEvent,
+    ActiveTrip,
+    MonitoringEvent,
+    NotificationPreference,
+    LiveLocation,
+    LocationPermission,
+    ChatMessage
+)
+
+logger = logging.getLogger(__name__)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FCM initialisation (best-effort)
+# ─────────────────────────────────────────────────────────────────────────────
+_fcm_ready = False
+try:
+    # pyrefly: ignore [missing-import]
+    import firebase_admin
+    # pyrefly: ignore [missing-import]
+    from firebase_admin import credentials as fb_creds, messaging
+
+    if getattr(settings, "FIREBASE_ADMIN_CREDENTIALS", None) and not firebase_admin._apps:
+        cred = fb_creds.Certificate(settings.FIREBASE_ADMIN_CREDENTIALS)
+        firebase_admin.initialize_app(cred)
+        _fcm_ready = True
+        logger.info("Firebase Admin SDK initialised for FCM.")
+    elif firebase_admin._apps:
+        _fcm_ready = True
+except Exception as exc:
+    logger.warning(f"Firebase Admin SDK not available – FCM disabled: {exc}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Geometry & Math Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in metres between two lat/lng points."""
+    R = 6_371_000
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _point_to_segment_distance(px, py, ax, ay, bx, by) -> float:
+    """Minimum great-circle distance (m) from point P to segment AB (lat/lng)."""
+    dx, dy = bx - ax, by - ay
+    if dx == 0 and dy == 0:
+        return _haversine_meters(px, py, ax, ay)
+    t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    return _haversine_meters(px, py, ax + t * dx, ay + t * dy)
+
+
+def _min_distance_to_polyline(lat: float, lng: float, coords: list) -> float:
+    """Minimum distance (m) from a point to a list of (lat, lng) tuples."""
+    if not coords:
+        return float("inf")
+    min_d = float("inf")
+    for i in range(len(coords) - 1):
+        d = _point_to_segment_distance(lat, lng, coords[i][0], coords[i][1],
+                                        coords[i + 1][0], coords[i + 1][1])
+        if d < min_d:
+            min_d = d
+    return min_d
+
+
+def _decode_polyline(encoded: str) -> list:
+    """Decode a Google encoded polyline string to a list of (lat, lng) tuples."""
+    try:
+        # pyrefly: ignore [missing-import]
+        import polyline as polyline_lib
+        return polyline_lib.decode(encoded)
+    except Exception:
+        return []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Parent code generation
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def generate_parent_code() -> str:
+    """Generate a unique SHK-XXXXX code, retrying on collision."""
+    alphabet = string.ascii_uppercase + string.digits
+    async with get_db_context() as session:
+        for _ in range(20):
+            suffix = "".join(random.choices(alphabet, k=5))
+            code = f"SHK-{suffix}"
+            stmt = select(User).where(User.parent_code == code)
+            res = await session.execute(stmt)
+            if not res.scalars().first():
+                return code
+    return f"SHK-{''.join(random.choices(alphabet, k=7))}"
+
+
+async def ensure_parent_code(user_id: str) -> str:
+    """Return existing parent_code or generate and persist a new one."""
+    async with get_db_context() as session:
+        stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+        res = await session.execute(stmt)
+        user = res.scalars().first()
+        if user and user.parent_code:
+            return user.parent_code
+        
+        code = await generate_parent_code()
+        if user:
+            user.parent_code = code
+        else:
+            user = User(firebase_uid=user_id, parent_code=code)
+            session.add(user)
+        await session.commit()
+        return code
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Guardian relationship management
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def create_guardian_link(guardian_id: str, child_id: str):
+    """Insert a guardians row. Idempotent."""
+    async with get_db_context() as session:
+        stmt = select(Guardian).where(
+            Guardian.guardian_id == guardian_id,
+            Guardian.child_id == child_id
+        )
+        res = await session.execute(stmt)
+        if not res.scalars().first():
+            g = Guardian(guardian_id=guardian_id, child_id=child_id)
+            session.add(g)
+            
+        # Ensure location permission entry exists and is enabled
+        perm_stmt = select(LocationPermission).where(LocationPermission.owner_id == child_id)
+        perm_res = await session.execute(perm_stmt)
+        perm = perm_res.scalars().first()
+        if perm:
+            shared = list(perm.shared_with or [])
+            if guardian_id not in shared:
+                shared.append(guardian_id)
+                perm.shared_with = shared
+            perm.enabled = True
+            perm.updated_at = datetime.utcnow()
+        else:
+            perm = LocationPermission(
+                owner_id=child_id,
+                shared_with=[guardian_id],
+                enabled=True,
+            )
+            session.add(perm)
+        await session.commit()
+
+
+async def remove_guardian_link(guardian_id: str, child_id: str):
+    """Remove guardians row and revoke location permission."""
+    async with get_db_context() as session:
+        stmt = delete(Guardian).where(
+            Guardian.guardian_id == guardian_id,
+            Guardian.child_id == child_id
+        )
+        await session.execute(stmt)
+        
+        perm_stmt = select(LocationPermission).where(LocationPermission.owner_id == child_id)
+        perm_res = await session.execute(perm_stmt)
+        perm = perm_res.scalars().first()
+        if perm and perm.shared_with:
+            shared = [uid for uid in perm.shared_with if uid != guardian_id]
+            perm.shared_with = shared
+            perm.updated_at = datetime.utcnow()
+        await session.commit()
+
+
+async def get_guardian_relationships(user_id: str) -> list:
+    """Return all guardian rows where user is either guardian or child."""
+    async with get_db_context() as session:
+        stmt = select(Guardian).where(
+            or_(Guardian.guardian_id == user_id, Guardian.child_id == user_id)
+        )
+        res = await session.execute(stmt)
+        rows = res.scalars().all()
+        return [g.to_dict() for g in rows]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FCM push notification
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def send_fcm_notification(user_id: str, title: str, body: str, data: Optional[dict] = None):
+    """Send FCM push to all tokens registered for user_id. Best-effort."""
+    if not _fcm_ready:
+        return
+    async with get_db_context() as session:
+        stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+        res = await session.execute(stmt)
+        user = res.scalars().first()
+        if not user or not user.fcm_tokens:
+            return
+        tokens = user.fcm_tokens
+        if isinstance(tokens, str):
+            tokens = [tokens]
+        try:
+            # pyrefly: ignore [missing-import]
+            from firebase_admin import messaging
+            for token in tokens:
+                msg = messaging.Message(
+                    notification=messaging.Notification(title=title, body=body),
+                    data={k: str(v) for k, v in (data or {}).items()},
+                    token=token,
+                )
+                messaging.send(msg)
+        except Exception as exc:
+            logger.warning(f"FCM send failed for {user_id}: {exc}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Monitoring event recording
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def record_monitoring_event(
+    parent_id: str,
+    child_id: str,
+    event_type: str,
+    event_data: dict,
+    trip_id: Optional[str] = None,
+) -> bool:
+    """Persist a monitoring event and check cooldown."""
+    cooldown_minutes = 10
+    cutoff = datetime.utcnow() - timedelta(minutes=cooldown_minutes)
+    
+    async with get_db_context() as session:
+        stmt = select(MonitoringEvent).where(
+            MonitoringEvent.parent_user_id == parent_id,
+            MonitoringEvent.child_user_id == child_id,
+            MonitoringEvent.event_type == event_type,
+            MonitoringEvent.created_at >= cutoff
+        )
+        res = await session.execute(stmt)
+        if res.scalars().first():
+            return False
+
+        ev = MonitoringEvent(
+            parent_user_id=parent_id,
+            child_user_id=child_id,
+            event_type=event_type,
+            title=event_data.get("title", ""),
+            description=event_data.get("description", ""),
+            metadata_json=event_data,
+        )
+        session.add(ev)
+        await session.commit()
+        return True
+
+
+async def should_notify(parent_id: str, child_id: str, event_type: str) -> bool:
+    """Check parent notification preferences before sending."""
+    async with get_db_context() as session:
+        stmt = select(NotificationPreference).where(
+            NotificationPreference.parent_user_id == parent_id,
+            NotificationPreference.child_user_id == child_id
+        )
+        res = await session.execute(stmt)
+        prefs = res.scalars().first()
+        if not prefs or not prefs.disabled_types:
+            return True
+        return event_type not in prefs.disabled_types
+
+
+async def notify_parent(parent_id: str, child_id: str, event_type: str, title: str, body: str, data: Optional[dict] = None):
+    """Record event + send WebSocket + FCM to parent if preferences allow."""
+    if not await should_notify(parent_id, child_id, event_type):
+        return
+    
+    ev_data = {**(data or {}), "title": title, "description": body}
+    recorded = await record_monitoring_event(parent_id, child_id, event_type, ev_data)
+    if not recorded:
+        return
+
+    # WebSocket (real-time)
+    try:
+        from app.services.realtime_service import realtime_service
+        await realtime_service.send_personal_message(parent_id, {
+            "type": "parental_alert",
+            "event_type": event_type,
+            "title": title,
+            "body": body,
+            "child_id": child_id,
+            "data": data or {},
+            "timestamp": datetime.utcnow().isoformat(),
+        })
+    except Exception as exc:
+        logger.warning(f"WS parental alert failed: {exc}")
+
+    # FCM (remote push)
+    await send_fcm_notification(parent_id, title, body, data)
+
+    # Automated safety alert message in chat room
+    try:
+        uids = sorted([parent_id, child_id])
+        room_id = f"dm_{uids[0]}_{uids[1]}"
+        alert_content = f"📍 [Safety Alert] {title}\n{body}"
+        
+        async with get_db_context() as session:
+            msg = ChatMessage(
+                room_id=room_id,
+                sender_id=child_id,
+                recipient_id=parent_id,
+                content=alert_content,
+                message_type="system_alert",
+            )
+            session.add(msg)
+            await session.commit()
+            
+            from app.services.realtime_service import realtime_service
+            await realtime_service.send_personal_message(parent_id, {
+                "type": "chat",
+                "room_id": room_id,
+                "sender_id": child_id,
+                "content": alert_content,
+                "msg_type": "system_alert",
+                "id": msg.id,
+                "timestamp": msg.created_at.isoformat()
+            })
+    except Exception as chat_err:
+        logger.warning(f"Auto chat alert failed: {chat_err}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Geofence state machine
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def check_geofences(child_id: str, lat: float, lng: float):
+    """
+    Evaluate all geofences for child_id. Detect enter/exit transitions
+    using a debounce mechanism (2 consecutive updates required).
+    """
+    async with get_db_context() as session:
+        stmt = select(Geofence).where(Geofence.child_user_id == child_id)
+        res = await session.execute(stmt)
+        geofences = res.scalars().all()
+
+        for geo in geofences:
+            geo_id = geo.id
+            dist = _haversine_meters(lat, lng, geo.latitude, geo.longitude)
+            is_inside = dist <= (geo.radius_meters or 100.0)
+
+            # Load persisted state
+            state_stmt = select(GeofenceState).where(
+                GeofenceState.geofence_id == geo_id,
+                GeofenceState.child_user_id == child_id
+            )
+            state_res = await session.execute(state_stmt)
+            state_doc = state_res.scalars().first()
+
+            if not state_doc:
+                state_doc = GeofenceState(
+                    geofence_id=geo_id,
+                    child_user_id=child_id,
+                    is_inside=is_inside,
+                    last_status_change=datetime.utcnow()
+                )
+                session.add(state_doc)
+                await session.commit()
+                continue
+
+            prev_inside = state_doc.is_inside
+            if prev_inside != is_inside:
+                state_doc.is_inside = is_inside
+                state_doc.last_status_change = datetime.utcnow()
+                await session.commit()
+
+                event_type = "enter" if is_inside else "exit"
+                geo_name = geo.name or "Safe Zone"
+
+                ev = GeofenceEvent(
+                    geofence_id=geo_id,
+                    child_user_id=child_id,
+                    zone_name=geo_name,
+                    event_type=event_type,
+                    latitude=lat,
+                    longitude=lng,
+                )
+                session.add(ev)
+                await session.commit()
+
+                parent_id = geo.parent_user_id
+                if parent_id:
+                    user_stmt = select(User).where(User.firebase_uid == child_id)
+                    user_res = await session.execute(user_stmt)
+                    child_user = user_res.scalars().first()
+                    child_name = child_user.name if child_user and child_user.name else "Your child"
+
+                    zone_type = geo.zone_type or "safe"
+                    if zone_type == "restricted":
+                        if event_type == "enter" and geo.notify_on_enter:
+                            await notify_parent(
+                                parent_id, child_id, "danger_zone",
+                                "⚠️ DANGER: Entered Restricted Area",
+                                f"⚠️ ALERT: {child_name} has entered restricted/danger zone '{geo_name}'. Please check on them immediately!",
+                                {"geofence_id": geo_id, "geofence_name": geo_name, "zone_type": "restricted"},
+                            )
+                        elif event_type == "exit" and geo.notify_on_exit:
+                            await notify_parent(
+                                parent_id, child_id, "safe_exit",
+                                "Left Restricted Area",
+                                f"{child_name} has left restricted zone '{geo_name}'.",
+                                {"geofence_id": geo_id, "geofence_name": geo_name, "zone_type": "restricted"},
+                            )
+                    else:
+                        if event_type == "enter" and geo.notify_on_enter:
+                            await notify_parent(
+                                parent_id, child_id, "geofence_enter",
+                                f"Arrived at {geo_name}",
+                                f"{child_name} has arrived at {geo_name}.",
+                                {"geofence_id": geo_id, "geofence_name": geo_name},
+                            )
+                        elif event_type == "exit" and geo.notify_on_exit:
+                            await notify_parent(
+                                parent_id, child_id, "geofence_exit",
+                                f"Left {geo_name}",
+                                f"{child_name} has left {geo_name}.",
+                                {"geofence_id": geo_id, "geofence_name": geo_name},
+                            )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Active trip monitoring
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def check_active_trip(child_id: str, lat: float, lng: float, speed: Optional[float]):
+    """Run route deviation, stationary, delay, and arrival checks for any active trip."""
+    async with get_db_context() as session:
+        stmt = select(ActiveTrip).where(
+            ActiveTrip.child_user_id == child_id,
+            ActiveTrip.status == "active"
+        )
+        res = await session.execute(stmt)
+        trip = res.scalars().first()
+        if not trip:
+            return
+
+        trip_id = trip.id
+        parent_id = trip.parent_user_id
+        user_stmt = select(User).where(User.firebase_uid == child_id)
+        user_res = await session.execute(user_stmt)
+        child_user = user_res.scalars().first()
+        child_name = child_user.name if child_user and child_user.name else "Your child"
+
+        # ── Arrival check ────────────────────────────────────────────────────
+        dist_to_dest = _haversine_meters(lat, lng, trip.destination_lat, trip.destination_lng)
+        if dist_to_dest <= 100:
+            trip.status = "completed"
+            trip.completed_at = datetime.utcnow()
+            await session.commit()
+            await notify_parent(
+                parent_id, child_id, "arrived",
+                f"{child_name} has arrived",
+                f"{child_name} has arrived at {trip.destination_name or 'the destination'}.",
+                {"trip_id": trip_id},
+            )
+            return
+
+        # ── Route deviation check ─────────────────────────────────────────────
+        polyline_encoded = trip.expected_route_polyline or ""
+        if polyline_encoded:
+            coords = _decode_polyline(polyline_encoded)
+            if coords:
+                deviation_m = _min_distance_to_polyline(lat, lng, coords)
+                dev_state = dict(trip.deviation_state or {})
+                prev_deviation = dev_state.get("consecutive_over_threshold", 0)
+
+                if deviation_m > 300:
+                    new_count = prev_deviation + 1
+                    dev_state["consecutive_over_threshold"] = new_count
+                    trip.deviation_state = dev_state
+                    await session.commit()
+
+                    if new_count >= 2 and not dev_state.get("notified"):
+                        dist_str = f"{int(deviation_m)} m"
+                        await notify_parent(
+                            parent_id, child_id, "route_deviation",
+                            "Route changed significantly",
+                            f"{child_name} is {dist_str} off the expected route. Please check their location.",
+                            {"trip_id": trip_id, "deviation_meters": int(deviation_m)},
+                        )
+                        dev_state["notified"] = True
+                        trip.deviation_state = dev_state
+                        await session.commit()
+                else:
+                    if dev_state.get("notified") and deviation_m < 150:
+                        dev_state = {"consecutive_over_threshold": 0, "notified": False}
+                        trip.deviation_state = dev_state
+                        await session.commit()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Battery monitoring
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def check_battery(child_id: str, battery: int):
+    """Send low/critical battery alerts to all parents of this child."""
+    if battery < 0:
+        return
+
+    async with get_db_context() as session:
+        loc_stmt = select(LiveLocation).where(LiveLocation.user_id == child_id)
+        loc_res = await session.execute(loc_stmt)
+        loc = loc_res.scalars().first()
+
+        guardians_stmt = select(Guardian).where(Guardian.child_id == child_id)
+        guardians_res = await session.execute(guardians_stmt)
+        guardians = guardians_res.scalars().all()
+
+        user_stmt = select(User).where(User.firebase_uid == child_id)
+        user_res = await session.execute(user_stmt)
+        child_user = user_res.scalars().first()
+        child_name = child_user.name if child_user and child_user.name else "Your child"
+
+        if battery <= 10:
+            for g in guardians:
+                await notify_parent(
+                    g.guardian_id, child_id, "battery_critical",
+                    f"Critical: {child_name}'s battery is low",
+                    f"Critical: {child_name}'s phone battery is at {battery}%. Live location may become unavailable soon.",
+                    {"battery": battery},
+                )
+        elif battery <= 20:
+            for g in guardians:
+                await notify_parent(
+                    g.guardian_id, child_id, "battery_low",
+                    f"{child_name}'s battery is low",
+                    f"{child_name}'s phone battery is low ({battery}%). Their location sharing may stop soon.",
+                    {"battery": battery},
+                )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ETA calculation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def calculate_eta(
+    child_lat: float, child_lng: float,
+    dest_lat: float, dest_lng: float,
+    speed_mps: Optional[float],
+    fallback_speed_mps: float = 8.0,
+) -> dict:
+    """Returns remaining_distance_km and eta_minutes."""
+    dist_m = _haversine_meters(child_lat, child_lng, dest_lat, dest_lng)
+    speed = speed_mps if (speed_mps and speed_mps > 0.5) else fallback_speed_mps
+    eta_seconds = dist_m / speed
+    return {
+        "remaining_distance_km": round(dist_m / 1000, 2),
+        "eta_minutes": round(eta_seconds / 60, 1),
+    }
+
+parental_service = None

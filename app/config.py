@@ -7,9 +7,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 class Settings(BaseSettings):
-    # MongoDB Config
-    MONGODB_URI: str = Field(default="mongodb://localhost:27017")
-    DB_NAME: str = Field(default="shakti_db")
+    # PostgreSQL Config
+    DATABASE_URL: str = Field(default="")
+    POSTGRES_HOST: str = Field(default="localhost")
+    POSTGRES_PORT: int = Field(default=5432)
+    POSTGRES_USER: str = Field(default="postgres")
+    POSTGRES_PASSWORD: str = Field(default="root")
+    POSTGRES_DB: str = Field(default="shakti_db")
+    POSTGRES_SSL: bool = Field(default=False)
 
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
@@ -55,5 +60,48 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore"
     )
+
+    def get_database_url(self) -> str:
+        """Returns a clean asyncpg PostgreSQL connection URL with proper error handling and fallback."""
+        import urllib.parse
+        import re
+
+        raw_url = (self.DATABASE_URL or "").strip().strip("'\"")
+        
+        if raw_url:
+            # Fix postgres:// or postgresql:// to postgresql+asyncpg://
+            if raw_url.startswith("postgres://"):
+                raw_url = raw_url.replace("postgres://", "postgresql+asyncpg://", 1)
+            elif raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+asyncpg://"):
+                raw_url = raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+            elif not (raw_url.startswith("postgresql+asyncpg://") or raw_url.startswith("sqlite+aiosqlite://")):
+                raw_url = f"postgresql+asyncpg://{raw_url}"
+
+            # Try to sanitize any unencoded characters in credentials
+            try:
+                # Regex to extract scheme, credentials, host, port, db
+                match = re.match(r"^([^:]+)://(?:([^:]+)(?::([^@]*))?@)?([^:/]+)(?::(\d+))?/(.+)$", raw_url)
+                if match:
+                    scheme, user, pwd, host, port, db_path = match.groups()
+                    user = urllib.parse.quote_plus(user or "postgres")
+                    pwd = urllib.parse.quote_plus(pwd or "")
+                    port = port or "5432"
+                    auth = f"{user}:{pwd}@" if pwd else f"{user}@"
+                    # Strip any query parameters for clean path or keep them
+                    clean_url = f"{scheme}://{auth}{host}:{port}/{db_path}"
+                    return clean_url
+            except Exception:
+                pass
+            return raw_url
+        
+        # Fallback to individual components
+        user = urllib.parse.quote_plus((self.POSTGRES_USER or "postgres").strip().strip("'\""))
+        password = urllib.parse.quote_plus((self.POSTGRES_PASSWORD or "").strip().strip("'\""))
+        host = (self.POSTGRES_HOST or "localhost").strip().strip("'\"")
+        port = self.POSTGRES_PORT or 5432
+        db = (self.POSTGRES_DB or "postgres").strip().strip("'\"")
+        auth = f"{user}:{password}@" if password else f"{user}@"
+        ssl_suffix = "?ssl=require" if self.POSTGRES_SSL else ""
+        return f"postgresql+asyncpg://{auth}{host}:{port}/{db}{ssl_suffix}"
 
 settings = Settings()

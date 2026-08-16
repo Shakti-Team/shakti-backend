@@ -2,6 +2,7 @@ import logging
 import base64
 import os
 import re
+import httpx
 from app.config import settings
 
 # Google Cloud Speech synthesis
@@ -13,24 +14,37 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Default ElevenLabs high-quality voices fallback
+ELEVENLABS_VOICES = {
+    "female": "21m00Tcm4TlvDq8ikWAM",  # Rachel
+    "male": "TxGEqn7nUaPPbx7519Jg"      # Josh
+}
+
 
 class VoiceService:
     def __init__(self):
+        self.elevenlabs_api_key = settings.ELEVENLABS_API_KEY
+        self.base_url = "https://api.elevenlabs.io/v1"
         self.creds_path = self._find_credentials_path()
 
     def _find_credentials_path(self) -> str | None:
+        """Ensures GOOGLE_APPLICATION_CREDENTIALS points to a valid file."""
         base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         possible_paths = [
             os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),
+            getattr(settings, "GOOGLE_APPLICATION_CREDENTIALS", None),
             os.path.join(base_dir, "credentials", "google-tts-key.json"),
-            os.path.join(os.getcwd(), "credentials", "google-tts-key.json"),
-            "credentials/google-tts-key.json",
+            os.path.join(base_dir, "credentials.json"),
+            os.path.join(base_dir, "my-key.json"),
+            os.path.join(os.path.dirname(base_dir), "Demo Test", "credentials.json"),
         ]
         for path in possible_paths:
-            if path and os.path.exists(path):
+            if path and os.path.isfile(path):
+                os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = os.path.abspath(path)
                 logger.info(f"Loaded Google Cloud TTS credentials from: {path}")
                 return os.path.abspath(path)
         return None
+
     def _clean_text(self, text: str) -> str:
         """Clean text from markdown, emojis, and unsupported unicode characters."""
         clean_text = re.sub(r'[*_`#~\[\]\(\)>]', '', text)
@@ -42,7 +56,8 @@ class VoiceService:
 
     async def _generate_google_tts(self, text: str, voice_type: str = "female", language: str = "auto") -> bytes:
         """
-        Generate speech with Google Cloud Text-to-Speech Neural2 Indian voices.
+        Generate speech with Google Cloud Text-to-Speech (Neural2 / WaveNet Indian voices).
+        Supports Hindi, Marathi, and English (India).
         """
         if not GOOGLE_TTS_AVAILABLE:
             logger.warning("google-cloud-texttospeech is not installed")
@@ -53,30 +68,31 @@ class VoiceService:
             if not clean_text:
                 return b""
 
-            if self.creds_path:
+            if self.creds_path and os.path.isfile(self.creds_path):
                 client = texttospeech.TextToSpeechClient.from_service_account_file(self.creds_path)
             else:
                 client = texttospeech.TextToSpeechClient()
+
             input_text = texttospeech.SynthesisInput(text=clean_text)
 
             # Auto-detect language from text
             has_devanagari = any(ord(c) >= 0x0900 and ord(c) <= 0x097F for c in clean_text)
             
             # Marathi detection
-            marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "सोबत", "ळ"]
+            marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "सोबत", "ळ", "कसा", "कशी", "घरी"]
             is_marathi = has_devanagari and any(kw in clean_text for kw in marathi_keywords)
             
             gender = "FEMALE" if voice_type.lower() == "female" else "MALE"
-            
+
             if is_marathi:
                 lang = "mr-IN"
                 voice_name = "mr-IN-Wavenet-A" if gender == "FEMALE" else "mr-IN-Wavenet-B"
             elif has_devanagari:
                 lang = "hi-IN"
-                voice_name = "hi-IN-Chirp3-HD-Aoede" if gender == "FEMALE" else "hi-IN-Chirp3-HD-Fenrir"
+                voice_name = "hi-IN-Neural2-A" if gender == "FEMALE" else "hi-IN-Neural2-B"
             else:
                 lang = "en-IN"
-                voice_name = "en-IN-Chirp3-HD-Aoede" if gender == "FEMALE" else "en-IN-Chirp3-HD-Fenrir"
+                voice_name = "en-IN-Neural2-A" if gender == "FEMALE" else "en-IN-Neural2-B"
 
             try:
                 voice = texttospeech.VoiceSelectionParams(
@@ -87,38 +103,79 @@ class VoiceService:
                     audio_encoding=texttospeech.AudioEncoding.MP3,
                     speaking_rate=1.0,
                     pitch=0.0,
-                    sample_rate_hertz=24000,
                 )
                 response = client.synthesize_speech(
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}
                 )
-            except Exception as chirp_err:
-                logger.warning(f"Chirp3-HD failed, falling back to Neural2: {chirp_err}")
-                fallback_voice = "hi-IN-Neural2-A" if (has_devanagari or is_marathi) else "en-IN-Neural2-D"
+                if response.audio_content and len(response.audio_content) > 100:
+                    logger.info(f"✅ Google Cloud TTS success ({voice_name}): {len(response.audio_content)} bytes")
+                    return response.audio_content
+            except Exception as tts_err:
+                logger.warning(f"Google TTS voice {voice_name} failed, trying standard: {tts_err}")
                 voice = texttospeech.VoiceSelectionParams(
                     language_code=lang,
-                    name=fallback_voice,
+                    ssml_gender=texttospeech.SsmlVoiceGender.FEMALE if gender == "FEMALE" else texttospeech.SsmlVoiceGender.MALE
                 )
+                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3)
                 response = client.synthesize_speech(
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}
                 )
-            
-            if response.audio_content and len(response.audio_content) > 100:
-                logger.info(f"✅ Google Cloud TTS success ({voice_name}): {len(response.audio_content)} bytes")
-                return response.audio_content
-            else:
-                logger.warning("Google TTS returned empty/invalid audio")
-                return b""
-                
+                if response.audio_content and len(response.audio_content) > 100:
+                    return response.audio_content
+
+            return b""
+
         except Exception as e:
             logger.error(f"Google TTS failed: {e}")
             return b""
 
     async def text_to_speech(self, text: str, voice_type: str = "female", language: str = "auto") -> bytes:
         """
-        Synthesizes text into high-quality speech audio using Google Cloud TTS.
-        Exclusively uses natural Indian female/male voices.
+        Synthesizes text into high-quality speech audio.
+        Priority: Google Cloud TTS (Neural2/WaveNet) > ElevenLabs (Fallback)
         """
-        return await self._generate_google_tts(text, voice_type, language)
+        # PRIORITY 1: Google Cloud TTS
+        if GOOGLE_TTS_AVAILABLE:
+            google_audio = await self._generate_google_tts(text, voice_type, language)
+            if google_audio and len(google_audio) > 100:
+                return google_audio
+
+        # PRIORITY 2: ElevenLabs Fallback
+        has_elevenlabs_key = bool(
+            self.elevenlabs_api_key and
+            "your_elevenlabs_api_key" not in self.elevenlabs_api_key and
+            len(self.elevenlabs_api_key) > 20
+        )
+
+        if has_elevenlabs_key:
+            logger.info("Trying ElevenLabs TTS fallback")
+            voice_id = ELEVENLABS_VOICES.get(voice_type.lower(), ELEVENLABS_VOICES["female"])
+            clean_text = self._clean_text(text)
+            url = f"{self.base_url}/text-to-speech/{voice_id}"
+            headers = {
+                "xi-api-key": self.elevenlabs_api_key,
+                "Content-Type": "application/json"
+            }
+            data = {
+                "text": clean_text,
+                "model_id": "eleven_multilingual_v2",
+                "voice_settings": {
+                    "stability": 0.5,
+                    "similarity_boost": 0.75
+                }
+            }
+
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.post(url, json=data, headers=headers)
+                    if response.status_code == 200:
+                        logger.info(f"ElevenLabs TTS success: {len(response.content)} bytes")
+                        return response.content
+            except Exception as e:
+                logger.error(f"ElevenLabs API error: {e}")
+
+        logger.error("❌ All backend TTS services failed.")
+        return b""
+
 
 voice_service = VoiceService()

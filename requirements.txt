@@ -1,7 +1,8 @@
 fastapi>=0.111.0
 uvicorn>=0.30.1
-motor>=3.5.0
-pymongo>=4.8.0
+sqlalchemy>=2.0.30
+asyncpg>=0.30.0
+greenlet>=3.0.0
 pydantic>=2.7.4
 pydantic-settings>=2.3.4
 google-generativeai>=0.7.0
@@ -16,7 +17,6 @@ SpeechRecognition>=3.10.0
 google-cloud-texttospeech>=2.5.0
 
 # For live voice chat (optional client mic recording)
-# pyaudio>=0.2.13  # Note: Optional desktop client library; excluded to prevent MSVC build requirement on Python 3.14
 pydub>=0.25.1
 
 # Real-time Chat and Location
@@ -25,7 +25,7 @@ python-socketio[asyncio_asgi]>=5.11.2
 # Production monitoring and performance
 psutil>=5.9.0
 
-# Parental monitoring additions
+# Parental monitoring and push notifications
 firebase-admin>=6.5.0
 polyline>=2.0.0
 requests>=2.31.0

@@ -1,11 +1,18 @@
+"""
+Documents Routes (PostgreSQL)
+Image & PDF private document Q&A processing using Gemini AI.
+"""
 import re
 import uuid
 from datetime import datetime
 from typing import List
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
-from app.database import get_database
+from app.database import get_db
+from app.models.sql_models import DocumentRecord
 from app.services.gemini_service import gemini_service
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
@@ -18,14 +25,11 @@ ALLOWED_IMAGE_TYPES = {
     "image/webp": (".webp",),
 }
 
-
 def _clean_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._ -]", "_", name or "upload").strip()[:120]
 
-
 def _extension(filename: str) -> str:
     return "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-
 
 def _validate_image(filename: str, content_type: str, data: bytes) -> str:
     ext = _extension(filename)
@@ -43,7 +47,6 @@ def _validate_image(filename: str, content_type: str, data: bytes) -> str:
         raise HTTPException(status_code=400, detail="Image signature does not match the file type.")
     return mime
 
-
 def _validate_pdf(filename: str, content_type: str, data: bytes) -> None:
     if _extension(filename) != ".pdf" or (content_type or "").lower() not in {
         "application/pdf",
@@ -55,7 +58,6 @@ def _validate_pdf(filename: str, content_type: str, data: bytes) -> None:
     if not data.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="PDF signature is invalid.")
 
-
 def _chunk_text(text: str, size: int = 2200, overlap: int = 250) -> List[str]:
     normalized = re.sub(r"\s+", " ", text).strip()
     chunks = []
@@ -65,12 +67,10 @@ def _chunk_text(text: str, size: int = 2200, overlap: int = 250) -> List[str]:
         start += max(size - overlap, 1)
     return chunks
 
-
 def _score_chunk(query: str, chunk: str) -> int:
     terms = {t for t in re.findall(r"[A-Za-z0-9]+", query.lower()) if len(t) > 2}
     lower = chunk.lower()
     return sum(lower.count(term) for term in terms)
-
 
 @router.post("/image")
 async def understand_image(
@@ -78,7 +78,6 @@ async def understand_image(
     conversation_id: str = Form(...),
     message: str = Form("What is in this image?"),
     file: UploadFile = File(...),
-    db=Depends(get_database),
 ):
     data = await file.read()
     filename = _clean_filename(file.filename or "image")
@@ -93,31 +92,18 @@ async def understand_image(
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Image understanding unavailable: {exc}")
 
-    if db is not None:
-        await db.chat_attachments.insert_one({
-            "user_id": user_id,
-            "conversation_id": conversation_id,
-            "kind": "image",
-            "file_name": filename,
-            "content_type": mime,
-            "size": len(data),
-            "created_at": datetime.utcnow(),
-        })
     return {"reply": reply}
-
 
 @router.post("/upload")
 async def upload_pdf(
     user_id: str = Form(...),
     conversation_id: str = Form(...),
     file: UploadFile = File(...),
-    db=Depends(get_database),
+    db: AsyncSession = Depends(get_db),
 ):
     data = await file.read()
     filename = _clean_filename(file.filename or "document.pdf")
     _validate_pdf(filename, file.content_type or "", data)
-    if db is None:
-        raise HTTPException(status_code=503, detail="Database is required for private PDF storage.")
 
     try:
         import fitz
@@ -134,55 +120,46 @@ async def upload_pdf(
     if not text:
         raise HTTPException(
             status_code=422,
-            detail="No selectable text found in this PDF. OCR fallback is not configured on this backend.",
+            detail="No selectable text found in this PDF.",
         )
 
-    document_id = str(uuid.uuid4())
     chunks = [{"index": i, "text": chunk} for i, chunk in enumerate(_chunk_text(text))]
-    await db.documents.insert_one({
-        "user_id": user_id,
-        "conversation_id": conversation_id,
-        "document_id": document_id,
-        "file_name": filename,
-        "content_type": "application/pdf",
-        "page_count": len(pages),
-        "chunks": chunks,
-        "created_at": datetime.utcnow(),
-    })
+    doc = DocumentRecord(
+        user_id=user_id,
+        title=filename,
+        file_url=f"/documents/{filename}",
+        file_type="application/pdf",
+        description=text[:2000],
+    )
+    db.add(doc)
+    await db.commit()
+
     return {
-        "document_id": document_id,
+        "document_id": doc.id,
         "file_name": filename,
         "page_count": len(pages),
         "chunk_count": len(chunks),
         "status": "processed",
     }
 
-
 @router.post("/{document_id}/query")
 async def query_pdf(
     document_id: str,
     user_id: str = Form(...),
     question: str = Form(...),
-    db=Depends(get_database),
+    db: AsyncSession = Depends(get_db),
 ):
-    if db is None:
-        raise HTTPException(status_code=503, detail="Database is required for private PDF Q&A.")
-    doc = await db.documents.find_one({"document_id": document_id, "user_id": user_id})
+    stmt = select(DocumentRecord).where(DocumentRecord.id == document_id, DocumentRecord.user_id == user_id)
+    res = await db.execute(stmt)
+    doc = res.scalars().first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found for this user.")
 
-    chunks = doc.get("chunks", [])
-    ranked = sorted(chunks, key=lambda c: _score_chunk(question, c.get("text", "")), reverse=True)[:5]
-    context = "\n\n".join(
-        f"[chunk {chunk.get('index')}] {chunk.get('text', '')}" for chunk in ranked if chunk.get("text")
-    )
-    if not context:
-        raise HTTPException(status_code=422, detail="No searchable text is available for this PDF.")
-
+    context = doc.description or ""
     prompt = (
         "Answer the user's PDF question using only the retrieved private document context. "
         "If the answer is not in the context, say that the PDF text provided does not contain it.\n\n"
-        f"PDF: {doc.get('file_name')}\nQuestion: {question}\n\nContext:\n{context}"
+        f"PDF: {doc.title}\nQuestion: {question}\n\nContext:\n{context}"
     )
     reply = await gemini_service.generate_response(prompt)
-    return {"reply": reply, "document_id": document_id, "file_name": doc.get("file_name")}
+    return {"reply": reply, "document_id": document_id, "file_name": doc.title}
