@@ -56,16 +56,39 @@ class Settings(BaseSettings):
     )
 
     def get_database_url(self) -> str:
-        """Returns a clean asyncpg PostgreSQL connection URL."""
+        """Returns a clean asyncpg PostgreSQL connection URL with proper error handling and fallback."""
         import urllib.parse
-        if self.DATABASE_URL and self.DATABASE_URL.strip():
-            url = self.DATABASE_URL.strip().strip("'\"")
-            if url.startswith("postgres://"):
-                url = url.replace("postgres://", "postgresql+asyncpg://", 1)
-            elif url.startswith("postgresql://") and not url.startswith("postgresql+asyncpg://"):
-                url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
-            return url
+        import re
+
+        raw_url = (self.DATABASE_URL or "").strip().strip("'\"")
         
+        if raw_url:
+            # Fix postgres:// or postgresql:// to postgresql+asyncpg://
+            if raw_url.startswith("postgres://"):
+                raw_url = raw_url.replace("postgres://", "postgresql+asyncpg://", 1)
+            elif raw_url.startswith("postgresql://") and not raw_url.startswith("postgresql+asyncpg://"):
+                raw_url = raw_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+            elif not (raw_url.startswith("postgresql+asyncpg://") or raw_url.startswith("sqlite+aiosqlite://")):
+                raw_url = f"postgresql+asyncpg://{raw_url}"
+
+            # Try to sanitize any unencoded characters in credentials
+            try:
+                # Regex to extract scheme, credentials, host, port, db
+                match = re.match(r"^([^:]+)://(?:([^:]+)(?::([^@]*))?@)?([^:/]+)(?::(\d+))?/(.+)$", raw_url)
+                if match:
+                    scheme, user, pwd, host, port, db_path = match.groups()
+                    user = urllib.parse.quote_plus(user or "postgres")
+                    pwd = urllib.parse.quote_plus(pwd or "")
+                    port = port or "5432"
+                    auth = f"{user}:{pwd}@" if pwd else f"{user}@"
+                    # Strip any query parameters for clean path or keep them
+                    clean_url = f"{scheme}://{auth}{host}:{port}/{db_path}"
+                    return clean_url
+            except Exception:
+                pass
+            return raw_url
+        
+        # Fallback to individual components
         user = urllib.parse.quote_plus((self.POSTGRES_USER or "postgres").strip().strip("'\""))
         password = urllib.parse.quote_plus((self.POSTGRES_PASSWORD or "").strip().strip("'\""))
         host = (self.POSTGRES_HOST or "localhost").strip().strip("'\"")
