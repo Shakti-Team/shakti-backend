@@ -21,7 +21,7 @@ logger.info(f"Configuring PostgreSQL database engine with URL: {database_url.spl
 
 # Configure connection arguments (disable SSL negotiation if POSTGRES_SSL is False)
 connect_args = {}
-if not settings.POSTGRES_SSL and not ("ssl=require" in database_url or "ssl=true" in database_url.lower()):
+if not settings.POSTGRES_SSL:
     connect_args["ssl"] = False
 
 engine: AsyncEngine = create_async_engine(

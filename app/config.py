@@ -77,9 +77,20 @@ class Settings(BaseSettings):
             elif not (raw_url.startswith("postgresql+asyncpg://") or raw_url.startswith("sqlite+aiosqlite://")):
                 raw_url = f"postgresql+asyncpg://{raw_url}"
 
+            # Strip ssl query parameter if POSTGRES_SSL is False (since VM doesn't use SSL)
+            if not self.POSTGRES_SSL:
+                try:
+                    url_parts = urllib.parse.urlparse(raw_url)
+                    query_params = urllib.parse.parse_qs(url_parts.query)
+                    query_params.pop('sslmode', None)
+                    query_params.pop('ssl', None)
+                    new_query = urllib.parse.urlencode(query_params, doseq=True)
+                    raw_url = urllib.parse.urlunparse((url_parts.scheme, url_parts.netloc, url_parts.path, url_parts.params, new_query, url_parts.fragment))
+                except Exception:
+                    pass
+
             # Try to sanitize any unencoded characters in credentials
             try:
-                # Regex to extract scheme, credentials, host, port, db
                 match = re.match(r"^([^:]+)://(?:([^:]+)(?::([^@]*))?@)?([^:/]+)(?::(\d+))?/(.+)$", raw_url)
                 if match:
                     scheme, user, pwd, host, port, db_path = match.groups()
@@ -87,7 +98,6 @@ class Settings(BaseSettings):
                     pwd = urllib.parse.quote_plus(pwd or "")
                     port = port or "5432"
                     auth = f"{user}:{pwd}@" if pwd else f"{user}@"
-                    # Strip any query parameters for clean path or keep them
                     clean_url = f"{scheme}://{auth}{host}:{port}/{db_path}"
                     return clean_url
             except Exception:
