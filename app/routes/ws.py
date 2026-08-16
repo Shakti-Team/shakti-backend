@@ -15,5 +15,5 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
                 await realtime_service.handle_message(user_id, message)
             except json.JSONDecodeError:
                 pass # Ignore malformed json
-    except WebSocketDisconnect:
-        await realtime_service.disconnect(user_id, websocket)
+    except (WebSocketDisconnect, Exception):
+        realtime_service.disconnect(user_id, websocket)
