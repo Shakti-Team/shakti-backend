@@ -19,12 +19,18 @@ logger = logging.getLogger(__name__)
 database_url = settings.get_database_url()
 logger.info(f"Configuring PostgreSQL database engine with URL: {database_url.split('@')[-1]}")
 
+# Configure connection arguments (disable SSL negotiation if POSTGRES_SSL is False)
+connect_args = {}
+if not settings.POSTGRES_SSL and not ("ssl=require" in database_url or "ssl=true" in database_url.lower()):
+    connect_args["ssl"] = False
+
 engine: AsyncEngine = create_async_engine(
     database_url,
     echo=False,
     pool_pre_ping=True,
     pool_size=10,
     max_overflow=20,
+    connect_args=connect_args,
 )
 
 # Async Session Factory
