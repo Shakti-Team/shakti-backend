@@ -6,7 +6,7 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
@@ -30,6 +30,7 @@ from app.routes import (
     monitoring,
     parental,
     notifications,
+    app_config,
 )
 from app.services.gemini_service import gemini_service
 import socketio
@@ -122,6 +123,7 @@ api_app.include_router(documents.router)
 api_app.include_router(monitoring.router)
 api_app.include_router(parental.router)
 api_app.include_router(notifications.router)
+api_app.include_router(app_config.router)
 
 # Static Uploads directory
 UPLOAD_DIR = os.path.join(
@@ -228,5 +230,93 @@ async def legacy_chat_compat(
     reply = await gemini_service.generate_response(message)
     return {"reply": reply}
 
+@api_app.get("/privacy-policy", response_class=HTMLResponse, tags=["Privacy"])
+async def privacy_policy_page():
+    return """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Privacy Policy - Shakti Women Safety App</title>
+        <style>
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #1e293b; max-width: 800px; margin: 0 auto; padding: 24px 16px; background: #f8fafc; }
+            .container { background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); }
+            h1 { color: #e11d48; margin-top: 0; }
+            h2 { color: #334155; margin-top: 24px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px; }
+            p, li { color: #475569; }
+            .badge { background: #ffe4e6; color: #e11d48; padding: 4px 12px; border-radius: 9999px; font-weight: 600; font-size: 14px; display: inline-block; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <div class="badge">Official Policy</div>
+            <h1>Privacy Policy for Shakti</h1>
+            <p><strong>Effective Date:</strong> August 17, 2026</p>
+            <p>Shakti ("we", "our", or "us") is dedicated to protecting the safety and privacy of our users. This Privacy Policy describes how we collect, use, and handle your data when you use the Shakti mobile application and backend services.</p>
+
+            <h2>1. Information We Collect</h2>
+            <ul>
+                <li><strong>Location Data:</strong> We collect precise and background location data exclusively to provide real-time SOS tracking, live route sharing, and safety alerts to your designated emergency contacts and parents.</li>
+                <li><strong>Audio & Microphone Data:</strong> Used strictly for hands-free voice threat detection ("Emergency Voice Guard") when enabled by the user. Audio streams are analyzed locally and securely in real-time.</li>
+                <li><strong>Emergency Contacts:</strong> Stored securely to notify trusted individuals during an SOS event.</li>
+                <li><strong>Account Information:</strong> Basic profile data (name, username, phone/email) via Google Sign-In or phone authentication.</li>
+            </ul>
+
+            <h2>2. How We Use Your Information</h2>
+            <p>All collected information is used solely for personal safety features, emergency alert dispatching, parental monitoring with consent, and AI safety assistant responses. We do NOT sell user data or use it for third-party advertising.</p>
+
+            <h2>3. User Data Deletion & Control</h2>
+            <p>Users have full control over their data at all times. You can permanently delete your entire account, chat messages, location history, and emergency contacts directly inside the Shakti app under <em>Profile &gt; Delete Account</em>, or submit an online request at <a href="/privacy/delete-request">Data Deletion Request</a>.</p>
+
+            <h2>4. Contact Us</h2>
+            <p>If you have any questions regarding privacy or data protection, please contact us at support@shaktisafety.app.</p>
+        </div>
+    </body>
+    </html>
+    """
+
+@api_app.get("/privacy/delete-request", response_class=HTMLResponse, tags=["Privacy"])
+async def data_deletion_request_page():
+    return """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Account & Data Deletion Request - Shakti App</title>
+        <style>
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #1e293b; max-width: 700px; margin: 0 auto; padding: 24px 16px; background: #f8fafc; }
+            .container { background: #ffffff; padding: 32px; border-radius: 16px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); }
+            h1 { color: #dc2626; margin-top: 0; }
+            .btn { display: inline-block; background: #e11d48; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold; margin-top: 16px; }
+            .step-box { background: #f1f5f9; padding: 16px; border-radius: 8px; margin-bottom: 12px; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>Delete Your Shakti Account & Data</h1>
+            <p>In accordance with Google Play Store User Data policies, users of the <strong>Shakti - Women Safety App</strong> have the absolute right to request permanent deletion of their account and all associated data.</p>
+            
+            <h3>How to Delete Your Data In-App (Instant):</h3>
+            <div class="step-box">
+                <ol>
+                    <li>Open the <strong>Shakti</strong> app on your Android device.</li>
+                    <li>Go to the <strong>Profile</strong> tab.</li>
+                    <li>Scroll to the bottom and tap <strong>"Delete Account & Wipe Data"</strong>.</li>
+                    <li>Confirm the prompt. Your profile, contacts, chat messages, and location history will be permanently wiped immediately from our servers.</li>
+                </ol>
+            </div>
+
+            <h3>Request Deletion via Email/Web:</h3>
+            <p>If you have uninstalled the app or cannot access your device, send a data deletion request with your registered email or username to:</p>
+            <p><strong>Email:</strong> <a href="mailto:support@shaktisafety.app?subject=Account%20and%20Data%20Deletion%20Request">support@shaktisafety.app</a></p>
+            <p><em>All associated records (User account, emergency contacts, messages, geofences, and location trails) will be purged within 48 hours of verification.</em></p>
+        </div>
+    </body>
+    </html>
+    """
+
 # Mount Socket.IO App
 app = socketio.ASGIApp(sio, other_asgi_app=api_app)
+

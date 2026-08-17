@@ -2,6 +2,7 @@ import logging
 import base64
 import os
 import re
+import hashlib
 import httpx
 from app.config import settings
 
@@ -13,6 +14,22 @@ except ImportError:
     GOOGLE_TTS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+# Curated high-definition maternal & realistic voice pools
+VOICE_POOLS = {
+    "mr-IN": {
+        "female": ["mr-IN-Chirp3-HD-Achernar", "mr-IN-Chirp3-HD-Aoede", "mr-IN-Chirp3-HD-Pulcherrima"],
+        "male": ["mr-IN-Chirp3-HD-Achird", "mr-IN-Wavenet-B"]
+    },
+    "hi-IN": {
+        "female": ["hi-IN-Chirp3-HD-Aoede", "hi-IN-Chirp3-HD-Despina", "hi-IN-Neural2-A"],
+        "male": ["hi-IN-Chirp3-HD-Achird", "hi-IN-Neural2-B"]
+    },
+    "en-IN": {
+        "female": ["en-IN-Chirp3-HD-Aoede", "en-IN-Neural2-D", "en-IN-Neural2-A"],
+        "male": ["en-IN-Neural2-B", "en-IN-Standard-B"]
+    }
+}
 
 # Default ElevenLabs high-quality voices fallback
 ELEVENLABS_VOICES = {
@@ -54,10 +71,33 @@ class VoiceService:
         clean_text = re.sub(r'[\u2b50-\u2b55]', '', clean_text)
         return re.sub(r'\s+', ' ', clean_text).strip()
 
-    async def _generate_google_tts(self, text: str, voice_type: str = "female", language: str = "auto") -> bytes:
+    def _select_voice_from_pool(self, lang: str, gender_key: str, session_id: str | None = None, specific_voice: str | None = None) -> str:
+        """Select a consistent voice for a single session from the curated voice pool."""
+        if specific_voice:
+            return specific_voice
+            
+        pool = VOICE_POOLS.get(lang, VOICE_POOLS["en-IN"]).get(gender_key, [])
+        if not pool:
+            return "en-IN-Chirp3-HD-Aoede" if gender_key == "female" else "en-IN-Neural2-B"
+
+        if session_id:
+            # Deterministic hash to maintain consistent voice across entire call/session
+            idx = int(hashlib.md5(session_id.encode('utf-8')).hexdigest(), 16) % len(pool)
+            return pool[idx]
+        
+        return pool[0]
+
+    async def _generate_google_tts(
+        self, 
+        text: str, 
+        voice_type: str = "female", 
+        language: str = "auto",
+        session_id: str | None = None,
+        voice_name: str | None = None
+    ) -> bytes:
         """
-        Generate speech with Google Cloud Text-to-Speech (Neural2 / WaveNet Indian voices).
-        Supports Hindi, Marathi, and English (India).
+        Generate speech with Google Cloud Text-to-Speech (Chirp3-HD / Neural2 / WaveNet).
+        Supports Marathi, Hindi, and English with warm maternal pacing.
         """
         if not GOOGLE_TTS_AVAILABLE:
             logger.warning("google-cloud-texttospeech is not installed")
@@ -75,48 +115,46 @@ class VoiceService:
 
             input_text = texttospeech.SynthesisInput(text=clean_text)
 
-            # Auto-detect language from text
-            has_devanagari = any(ord(c) >= 0x0900 and ord(c) <= 0x097F for c in clean_text)
-            
-            # Marathi detection
-            marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "सोबत", "ळ", "कसा", "कशी", "घरी"]
-            is_marathi = has_devanagari and any(kw in clean_text for kw in marathi_keywords)
-            
-            gender = "FEMALE" if voice_type.lower() == "female" else "MALE"
-
-            if is_marathi:
-                lang = "mr-IN"
-                voice_name = "mr-IN-Wavenet-A" if gender == "FEMALE" else "mr-IN-Wavenet-B"
-            elif has_devanagari:
-                lang = "hi-IN"
-                voice_name = "hi-IN-Neural2-A" if gender == "FEMALE" else "hi-IN-Neural2-B"
+            # Auto-detect language if auto
+            if language and language != "auto":
+                lang = language if "-IN" in language else f"{language}-IN"
             else:
-                lang = "en-IN"
-                voice_name = "en-IN-Neural2-A" if gender == "FEMALE" else "en-IN-Neural2-B"
+                has_devanagari = any(ord(c) >= 0x0900 and ord(c) <= 0x097F for c in clean_text)
+                marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "सोबत", "ळ", "कसा", "कशी", "घरी", "बाळा", "बाबांना", "दार"]
+                is_marathi = has_devanagari and any(kw in clean_text for kw in marathi_keywords)
+                if is_marathi:
+                    lang = "mr-IN"
+                elif has_devanagari:
+                    lang = "hi-IN"
+                else:
+                    lang = "en-IN"
+
+            gender_key = "female" if voice_type.lower() == "female" else "male"
+            selected_voice = self._select_voice_from_pool(lang, gender_key, session_id=session_id, specific_voice=voice_name)
 
             try:
                 voice = texttospeech.VoiceSelectionParams(
                     language_code=lang,
-                    name=voice_name,
+                    name=selected_voice,
                 )
                 audio_config = texttospeech.AudioConfig(
                     audio_encoding=texttospeech.AudioEncoding.MP3,
-                    speaking_rate=1.0,
+                    speaking_rate=0.92,  # Calm, warm maternal pacing
                     pitch=0.0,
                 )
                 response = client.synthesize_speech(
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}
                 )
                 if response.audio_content and len(response.audio_content) > 100:
-                    logger.info(f"✅ Google Cloud TTS success ({voice_name}): {len(response.audio_content)} bytes")
+                    logger.info(f"✅ Google Cloud TTS success ({selected_voice}): {len(response.audio_content)} bytes")
                     return response.audio_content
             except Exception as tts_err:
-                logger.warning(f"Google TTS voice {voice_name} failed, trying standard: {tts_err}")
+                logger.warning(f"Google TTS voice {selected_voice} failed, trying fallback: {tts_err}")
                 voice = texttospeech.VoiceSelectionParams(
                     language_code=lang,
-                    ssml_gender=texttospeech.SsmlVoiceGender.FEMALE if gender == "FEMALE" else texttospeech.SsmlVoiceGender.MALE
+                    ssml_gender=texttospeech.SsmlVoiceGender.FEMALE if gender_key == "female" else texttospeech.SsmlVoiceGender.MALE
                 )
-                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3)
+                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3, speaking_rate=0.92)
                 response = client.synthesize_speech(
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}
                 )
@@ -129,14 +167,27 @@ class VoiceService:
             logger.error(f"Google TTS failed: {e}")
             return b""
 
-    async def text_to_speech(self, text: str, voice_type: str = "female", language: str = "auto") -> bytes:
+    async def text_to_speech(
+        self, 
+        text: str, 
+        voice_type: str = "female", 
+        language: str = "auto",
+        session_id: str | None = None,
+        voice_name: str | None = None
+    ) -> bytes:
         """
-        Synthesizes text into high-quality speech audio.
-        Priority: Google Cloud TTS (Neural2/WaveNet) > ElevenLabs (Fallback)
+        Synthesizes text into high-quality speech audio with session consistency.
+        Priority: Google Cloud TTS (Chirp3-HD / Neural2) > ElevenLabs (Fallback)
         """
         # PRIORITY 1: Google Cloud TTS
         if GOOGLE_TTS_AVAILABLE:
-            google_audio = await self._generate_google_tts(text, voice_type, language)
+            google_audio = await self._generate_google_tts(
+                text, 
+                voice_type=voice_type, 
+                language=language, 
+                session_id=session_id, 
+                voice_name=voice_name
+            )
             if google_audio and len(google_audio) > 100:
                 return google_audio
 

@@ -12,7 +12,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, func
 
 from app.database import get_db
-from app.models.sql_models import User
+from app.models.sql_models import (
+    User,
+    Connection,
+    ConnectionRequest,
+    Guardian,
+    Geofence,
+    GeofenceState,
+    GeofenceEvent,
+    Notification,
+    ChatMessage,
+    LiveLocation,
+    LocationHistory,
+    LocationPermission,
+)
 
 router = APIRouter(prefix="/api/users", tags=["Users"])
 
@@ -206,3 +219,92 @@ async def add_emergency_contacts(
     user.emergency_contacts = contacts_data
     await db.commit()
     return {"status": "success", "message": f"{len(contacts_data)} emergency contacts saved"}
+
+@router.delete("/me")
+@router.delete("/delete-account")
+async def delete_my_account(
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Permanently delete the user's account and all associated personal data.
+    Complies with Google Play Store User Data Deletion Policy.
+    """
+    stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    res = await db.execute(stmt)
+    user = res.scalars().first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User account not found")
+
+    uids = list({uid for uid in [user.id, user.firebase_uid, user_id] if uid})
+
+    try:
+        # 1. Delete all Connections
+        await db.execute(
+            delete(Connection).where(
+                or_(Connection.user_id_1.in_(uids), Connection.user_id_2.in_(uids))
+            )
+        )
+
+        # 2. Delete all Guardian links
+        await db.execute(
+            delete(Guardian).where(
+                or_(Guardian.guardian_id.in_(uids), Guardian.child_id.in_(uids))
+            )
+        )
+
+        # 3. Delete all ConnectionRequests
+        await db.execute(
+            delete(ConnectionRequest).where(
+                or_(ConnectionRequest.from_user_id.in_(uids), ConnectionRequest.to_user_id.in_(uids))
+            )
+        )
+
+        # 4. Delete all ChatMessages
+        await db.execute(
+            delete(ChatMessage).where(
+                or_(ChatMessage.sender_id.in_(uids), ChatMessage.recipient_id.in_(uids))
+            )
+        )
+
+        # 5. Delete all Notifications
+        await db.execute(
+            delete(Notification).where(Notification.user_id.in_(uids))
+        )
+
+        # 6. Delete Geofences, States, and Events
+        await db.execute(
+            delete(GeofenceEvent).where(GeofenceEvent.child_user_id.in_(uids))
+        )
+        await db.execute(
+            delete(GeofenceState).where(GeofenceState.child_user_id.in_(uids))
+        )
+        await db.execute(
+            delete(Geofence).where(
+                or_(Geofence.parent_user_id.in_(uids), Geofence.child_user_id.in_(uids))
+            )
+        )
+
+        # 7. Delete User Locations, History, and Permissions
+        await db.execute(
+            delete(LiveLocation).where(LiveLocation.user_id.in_(uids))
+        )
+        await db.execute(
+            delete(LocationHistory).where(LocationHistory.user_id.in_(uids))
+        )
+        await db.execute(
+            delete(LocationPermission).where(LocationPermission.owner_id.in_(uids))
+        )
+
+        # 8. Delete the User row itself
+        await db.delete(user)
+        await db.commit()
+
+        return {
+            "status": "success",
+            "message": "Account and all associated personal data have been permanently deleted."
+        }
+    except Exception as e:
+        await db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to delete account: {str(e)}")
+

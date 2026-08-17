@@ -107,3 +107,18 @@ class ReadReceipt(BaseModel):
 @router.post("/rooms/{room_id}/read")
 async def mark_room_read(room_id: str, payload: ReadReceipt, user_id: str = Depends(get_current_user_id)):
     return {"status": "success"}
+
+@router.delete("/history/{room_id}")
+async def clear_chat_history(
+    room_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Clear all messages in the specified chat room.
+    """
+    stmt = delete(ChatMessage).where(ChatMessage.room_id == room_id)
+    await db.execute(stmt)
+    await db.commit()
+    return {"status": "success", "message": "Chat history cleared successfully"}
+
