@@ -11,11 +11,25 @@ class CommunityAuthor(BaseModel):
     approximate_area: str
 
 
+class PromoBannerResponse(BaseModel):
+    id: str
+    tag: str
+    title: str
+    subtitle: str
+    cta_text: str
+    badge_color: str = "#E94E77"
+    gradient_colors: List[str] = Field(default_factory=lambda: ["#FFF1F5", "#FFE4EC"])
+    action_type: str = "internal"
+    action_value: str = ""
+
+
 class CommunityPostCreate(BaseModel):
-    user_id: str
+    user_id: str = "community_user"
     author_name: str = "Priya"
-    approximate_area: str
-    category: str
+    approximate_area: str = "Nanded"
+    city: str = "Nanded"
+    category: str = "Gigs"
+    duration_hours: int = 24
     content: str
     image_urls: List[str] = Field(default_factory=list)
     visibility: Literal["public", "friends_only", "trusted_circle"] = "public"
@@ -25,7 +39,9 @@ class CommunityPostCreate(BaseModel):
 class CommunityPostResponse(BaseModel):
     id: str
     author: CommunityAuthor
+    city: str = "Nanded"
     category: str
+    duration_hours: int = 24
     content: str
     image_urls: List[str] = Field(default_factory=list)
     likes: int = 0
