@@ -63,8 +63,9 @@ class VoiceService:
         return None
 
     def _clean_text(self, text: str) -> str:
-        """Clean text from markdown, emojis, and unsupported unicode characters."""
-        clean_text = re.sub(r'[*_`#~\[\]\(\)>]', '', text)
+        """Clean text from markdown, think tags, emojis, and unsupported unicode characters."""
+        clean_text = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.IGNORECASE)
+        clean_text = re.sub(r'[*_`#~\[\]\(\)>"]', '', clean_text)
         clean_text = re.sub(r'[\U00010000-\U0010ffff]', '', clean_text)
         clean_text = re.sub(r'[\u2600-\u27bf]', '', clean_text)
         clean_text = re.sub(r'[\u2300-\u23ff]', '', clean_text)

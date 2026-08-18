@@ -4,7 +4,7 @@ import json
 import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.services.gemini_service import gemini_service
 from app.services.voice_service import voice_service
 from app.services.voice_assistant_manager import voice_assistant_manager
@@ -12,30 +12,38 @@ from app.services.voice_assistant_manager import voice_assistant_manager
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent-call", tags=["AI Agent Call"])
 
+
 class CallTurnRequest(BaseModel):
     message: str
     user_id: str = "anonymous"
     voice_type: str = "female"  # 'female' or 'male'
-    mode: str = "assistant"
-    persona: str | None = None
+    mode: str = "assistant"     # 'assistant', 'emergency', 'fake_call'
+    persona: str | None = None  # 'mother', 'father', 'brother', 'sister', 'friend', 'police'
     session_context: str | None = None
+    user_nickname: str = "बेटा"
+    user_gender: str = "female"
+    recent_turns: list[dict[str, str]] = Field(default_factory=list)
+    personal_memories: list[str] = Field(default_factory=list)
+
 
 class CallTurnResponse(BaseModel):
     reply: str
     audio_base64: str  # Base64 encoded audio bytes
 
-def _build_contextual_prompt(message: str, mode: str = "assistant", persona: str | None = None, session_context: str | None = None) -> str:
-    base_prompt = voice_assistant_manager.build_prompt(
-        message,
-        mode=mode,
-        persona=persona,
-        session_context=session_context,
+
+def _build_contextual_prompt(request: CallTurnRequest) -> str:
+    valid_mode = "fake_call" if request.mode == "fake_call" else ("emergency" if request.mode == "emergency" else "assistant")
+    return voice_assistant_manager.build_prompt(
+        user_message=request.message,
+        mode=valid_mode,
+        persona=request.persona,
+        session_context=request.session_context,
+        user_nickname=request.user_nickname,
+        user_gender=request.user_gender,
+        recent_turns=request.recent_turns,
+        personal_memories=request.personal_memories,
     )
-    return (
-        f"{base_prompt}\n\n"
-        "Reply only as spoken text. No markdown, bullets, or headers.\n"
-        "Reply in the same language as the user."
-    )
+
 
 @router.post("/turn", response_model=CallTurnResponse)
 async def call_turn(request: CallTurnRequest):
@@ -43,41 +51,34 @@ async def call_turn(request: CallTurnRequest):
     Simulates a phone call turn. Takes user speech transcript, asks Gemini
     (using call dispatcher persona), synthesizes voice using backend TTS, 
     and returns text + base64 audio.
-    Supports voice_type: 'female' or 'male'.
     """
-    logger.info(f"📞 Agent call turn: message='{request.message[:50]}...', voice={request.voice_type}")
+    logger.info(f"📞 Agent call turn: mode={request.mode}, persona={request.persona}, msg='{request.message[:40]}...'")
     
-    mode = "emergency" if request.mode == "emergency" else "assistant"
-    contextual_prompt = _build_contextual_prompt(
-        request.message,
-        mode=mode,
-        persona=request.persona,
-        session_context=request.session_context,
-    )
+    contextual_prompt = _build_contextual_prompt(request)
     
     # Generate AI response
     reply = await gemini_service.generate_response(contextual_prompt)
-    logger.info(f"🤖 AI reply generated: {len(reply)} chars")
+    clean_reply = reply.replace('"', '').replace('*', '').replace('#', '').strip()
+    logger.info(f"🤖 AI reply: {clean_reply}")
     
-    # Generate backend TTS audio (Google Cloud Neural2 / Edge TTS / Groq / ElevenLabs)
-    logger.info(f"🎙️ Generating TTS audio for voice_type={request.voice_type}")
+    # Generate backend TTS audio (Google Cloud Chirp3-HD / Neural2)
     audio_bytes = await voice_service.text_to_speech(
-        text=reply, 
+        text=clean_reply, 
         voice_type=request.voice_type,
-        language="auto"  # Auto-detect Hindi/English/Marathi
+        language="auto"
     )
     if not audio_bytes or len(audio_bytes) < 100:
-        logger.error(f"❌ TTS FAILED! Audio bytes: {len(audio_bytes) if audio_bytes else 0}")
-        logger.warning("⚠️  Flutter will use device TTS as fallback")
+        logger.warning("⚠️ Backend TTS empty, Flutter will use local TTS fallback")
         audio_base64 = ""
     else:
         audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
-        logger.info(f"✅ Backend TTS success: {len(audio_bytes)} bytes → {len(audio_base64)} base64 chars")
+        logger.info(f"✅ Backend TTS success: {len(audio_bytes)} bytes")
 
     return CallTurnResponse(
-        reply=reply,
+        reply=clean_reply,
         audio_base64=audio_base64
     )
+
 
 @router.post("/stream")
 async def call_stream(request: CallTurnRequest):
@@ -86,15 +87,8 @@ async def call_stream(request: CallTurnRequest):
     chunks the text by sentences, generates TTS for each chunk,
     and yields SSE containing JSON with base64 audio and text.
     """
-    logger.info(f"📞 Agent stream request: message='{request.message[:50]}...', voice={request.voice_type}")
-    
-    mode = "emergency" if request.mode == "emergency" else "assistant"
-    contextual_prompt = _build_contextual_prompt(
-        request.message,
-        mode=mode,
-        persona=request.persona,
-        session_context=request.session_context,
-    )
+    logger.info(f"📞 Agent stream request: mode={request.mode}, persona={request.persona}")
+    contextual_prompt = _build_contextual_prompt(request)
 
     async def event_generator():
         current_sentence = ""
@@ -103,8 +97,8 @@ async def call_stream(request: CallTurnRequest):
                 current_sentence += text_chunk
                 
                 # If we hit a sentence boundary, synthesize and yield
-                if any(punct in current_sentence for punct in ['.', '?', '!', '\n']):
-                    sentence_to_synth = current_sentence.strip()
+                if any(punct in current_sentence for punct in ['.', '?', '!', '।', '\n']):
+                    sentence_to_synth = current_sentence.replace('"', '').replace('*', '').replace('#', '').strip()
                     current_sentence = ""
                     
                     if sentence_to_synth:
@@ -119,7 +113,7 @@ async def call_stream(request: CallTurnRequest):
                         
             # Synthesize any remaining text
             if current_sentence.strip():
-                sentence_to_synth = current_sentence.strip()
+                sentence_to_synth = current_sentence.replace('"', '').replace('*', '').replace('#', '').strip()
                 audio_bytes = await voice_service.text_to_speech(
                     text=sentence_to_synth, 
                     voice_type=request.voice_type,
@@ -142,8 +136,6 @@ async def call_stream(request: CallTurnRequest):
 async def call_websocket(websocket: WebSocket):
     """
     Duplex WebSocket connection for real-time safety call agent.
-    Client sends text JSON packets: {"type": "user_speech", "content": "...", "voice_type": "female"}
-    Server replies with text packet followed by audio streaming base64 payload.
     """
     await websocket.accept()
     logger.info("Call WebSocket connection opened.")
@@ -157,41 +149,39 @@ async def call_websocket(websocket: WebSocket):
                 voice_type = payload.get("voice_type", "female")
                 mode = payload.get("mode", "assistant")
                 persona = payload.get("persona")
-                session_context = payload.get("session_context")
+                user_nickname = payload.get("user_nickname", "बेटा")
+                user_gender = payload.get("user_gender", "female")
+                recent_turns = payload.get("recent_turns", [])
+                personal_memories = payload.get("personal_memories", [])
                 
                 if payload.get("type") == "user_speech" and user_msg:
-                    logger.info(f"📞 WebSocket user speech: '{user_msg[:50]}...'")
-                    
-                    contextual_prompt = _build_contextual_prompt(
-                        user_msg,
+                    req_obj = CallTurnRequest(
+                        message=user_msg,
+                        voice_type=voice_type,
                         mode=mode,
                         persona=persona,
-                        session_context=session_context,
+                        user_nickname=user_nickname,
+                        user_gender=user_gender,
+                        recent_turns=recent_turns,
+                        personal_memories=personal_memories,
                     )
+                    contextual_prompt = _build_contextual_prompt(req_obj)
                     reply = await gemini_service.generate_response(contextual_prompt)
-                    logger.info(f"🤖 AI reply: {len(reply)} chars")
+                    clean_reply = reply.replace('"', '').replace('*', '').replace('#', '').strip()
+                    logger.info(f"🤖 AI reply: {clean_reply}")
                     
-                    # Generate Voice with backend TTS if not local
-                    if voice_type == "local":
-                        audio_bytes = b""
-                    else:
-                        logger.info(f"🎙️ Generating TTS audio (voice={voice_type})")
-                        audio_bytes = await voice_service.text_to_speech(
-                            text=reply, 
-                            voice_type=voice_type,
-                            language="auto"
-                        )
-                    if audio_bytes and len(audio_bytes) > 100:
-                        audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
-                        logger.info(f"✅ TTS success: {len(audio_bytes)} bytes")
-                    else:
-                        audio_base64 = ""
-                        logger.error(f"❌ TTS failed! Bytes: {len(audio_bytes) if audio_bytes else 0}")
+                    # Generate Voice with backend TTS
+                    audio_bytes = await voice_service.text_to_speech(
+                        text=clean_reply, 
+                        voice_type=voice_type,
+                        language="auto"
+                    )
+                    audio_base64 = base64.b64encode(audio_bytes).decode("utf-8") if audio_bytes and len(audio_bytes) > 100 else ""
                     
                     # Send response back to client
                     await websocket.send_text(json.dumps({
                         "type": "agent_speech",
-                        "content": reply,
+                        "content": clean_reply,
                         "audio_base64": audio_base64
                     }))
             except json.JSONDecodeError:
@@ -204,4 +194,5 @@ async def call_websocket(websocket: WebSocket):
         logger.info("Call WebSocket connection disconnected.")
     except Exception as e:
         logger.error(f"WebSocket connection error: {e}")
+
 
