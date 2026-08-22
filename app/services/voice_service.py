@@ -16,20 +16,40 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Curated high-definition & low-latency Neural2 voice pools
+# Curated high-definition Google Cloud Chirp 3: HD / Neural2 voice pools
 VOICE_POOLS = {
     "mr-IN": {
-        "female": ["mr-IN-Wavenet-A", "mr-IN-Chirp3-HD-Achernar", "mr-IN-Chirp3-HD-Aoede"],
-        "male": ["mr-IN-Wavenet-B", "mr-IN-Chirp3-HD-Achird"]
+        "female": ["mr-IN-Chirp3-HD-Aoede", "mr-IN-Chirp3-HD-Achernar", "mr-IN-Chirp3-HD-Callirrhoe", "mr-IN-Wavenet-A"],
+        "male": ["mr-IN-Chirp3-HD-Achird", "mr-IN-Chirp3-HD-Alnilam", "mr-IN-Wavenet-B"]
     },
     "hi-IN": {
-        "female": ["hi-IN-Neural2-A", "hi-IN-Chirp3-HD-Aoede", "hi-IN-Wavenet-A"],
-        "male": ["hi-IN-Neural2-B", "hi-IN-Chirp3-HD-Achird"]
+        "female": ["hi-IN-Chirp3-HD-Aoede", "hi-IN-Chirp3-HD-Achernar", "hi-IN-Chirp3-HD-Callirrhoe", "hi-IN-Neural2-A"],
+        "male": ["hi-IN-Chirp3-HD-Achird", "hi-IN-Chirp3-HD-Alnilam", "hi-IN-Neural2-B"]
     },
     "en-IN": {
-        "female": ["en-IN-Neural2-A", "en-IN-Neural2-D", "en-IN-Chirp3-HD-Aoede"],
-        "male": ["en-IN-Neural2-B", "en-IN-Standard-B"]
-    }
+        "female": ["en-IN-Chirp3-HD-Aoede", "en-IN-Chirp3-HD-Achernar", "en-IN-Chirp-HD-F", "en-IN-Neural2-A"],
+        "male": ["en-IN-Chirp3-HD-Achird", "en-IN-Chirp-HD-D", "en-IN-Neural2-B"]
+    },
+    "ta-IN": {
+        "female": ["ta-IN-Chirp3-HD-Aoede", "ta-IN-Chirp3-HD-Achernar", "ta-IN-Chirp3-HD-Callirrhoe", "ta-IN-Wavenet-A"],
+        "male": ["ta-IN-Chirp3-HD-Achird", "ta-IN-Chirp3-HD-Alnilam", "ta-IN-Wavenet-B"]
+    },
+    "te-IN": {
+        "female": ["te-IN-Chirp3-HD-Aoede", "te-IN-Chirp3-HD-Achernar", "te-IN-Standard-A"],
+        "male": ["te-IN-Chirp3-HD-Achird", "te-IN-Standard-C"]
+    },
+    "kn-IN": {
+        "female": ["kn-IN-Chirp3-HD-Aoede", "kn-IN-Chirp3-HD-Achernar", "kn-IN-Standard-A"],
+        "male": ["kn-IN-Chirp3-HD-Achird", "kn-IN-Standard-C"]
+    },
+    "bn-IN": {
+        "female": ["bn-IN-Chirp3-HD-Aoede", "bn-IN-Chirp3-HD-Achernar", "bn-IN-Wavenet-A"],
+        "male": ["bn-IN-Chirp3-HD-Achird", "bn-IN-Wavenet-B"]
+    },
+    "gu-IN": {
+        "female": ["gu-IN-Chirp3-HD-Aoede", "gu-IN-Chirp3-HD-Achernar", "gu-IN-Wavenet-A"],
+        "male": ["gu-IN-Chirp3-HD-Achird", "gu-IN-Wavenet-B"]
+    },
 }
 
 # Default ElevenLabs high-quality voices fallback
@@ -145,7 +165,7 @@ class VoiceService:
                 )
                 audio_config = texttospeech.AudioConfig(
                     audio_encoding=texttospeech.AudioEncoding.MP3,
-                    speaking_rate=1.05,  # Clear, fast, natural pacing
+                    speaking_rate=0.92,  # Natural, warm, relaxed human pacing
                     pitch=0.0,
                 )
                 response = await asyncio.to_thread(
@@ -161,7 +181,7 @@ class VoiceService:
                     language_code=lang,
                     ssml_gender=texttospeech.SsmlVoiceGender.FEMALE if gender_key == "female" else texttospeech.SsmlVoiceGender.MALE
                 )
-                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3, speaking_rate=1.05)
+                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3, speaking_rate=0.92)
                 response = await asyncio.to_thread(
                     client.synthesize_speech,
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}

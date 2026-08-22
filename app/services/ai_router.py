@@ -44,7 +44,7 @@ class AIRouter:
                 temperature=temperature
             )
             if reply and reply.strip():
-                clean_reply = self._clean_output(reply)
+                clean_reply = self._clean_output(reply, mode=mode)
                 if clean_reply:
                     return clean_reply
         except Exception as e:
@@ -55,11 +55,10 @@ class AIRouter:
             full_prompt = f"{system_prompt}\n\nUser: {prompt}\nAssistant:"
             gemini_reply = await gemini_service.generate_response(
                 prompt=full_prompt,
-                # pyrefly: ignore [unexpected-keyword]
-                conversation_history=history
+                chat_history=history
             )
             if gemini_reply and gemini_reply.strip():
-                return self._clean_output(gemini_reply)
+                return self._clean_output(gemini_reply, mode=mode)
         except Exception as e:
             logger.error(f"Gemini fallback exception in mode {mode}: {e}")
 
@@ -68,14 +67,21 @@ class AIRouter:
             return "हाँ, फोन चालू रखो, मैं सुन रही हूँ।"
         return "मैं आपकी पूरी सहायता करने के लिए तैयार हूँ। बताइए मैं क्या मदद करूँ?"
 
-    def _clean_output(self, text: str) -> str:
-        """Strips reasoning artifacts, markdown formatting, and extra quotes."""
+    def _clean_output(self, text: str, mode: str = "assistant") -> str:
+        """Strips reasoning artifacts. Preserves markdown for chatbot, cleans for voice."""
         if not text:
             return ""
         clean = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.IGNORECASE)
         clean = re.sub(r'^<think>[\s\S]*$', '', clean, flags=re.IGNORECASE)
         clean = re.sub(r"^\s*Here\s*'?s?\s*a?\s*thinking\s*process:[\s\S]*?\n\n", '', clean, flags=re.IGNORECASE)
-        clean = clean.replace('"', '').replace('*', '').replace('#', '').strip()
+        clean = re.sub(r"^\s*\d+\.\s*Analyze\s+User\s+Input:[\s\S]*?\n\n", '', clean, flags=re.IGNORECASE)
+
+        if mode == "chatbot":
+            # Keep markdown formatting (bold, bullet points, headers) for rich Chatbot UI
+            return clean.strip()
+
+        # Clean markdown symbols for voice assistant and fake calls
+        clean = clean.replace('"', '').replace('*', '').replace('#', '').replace('`', '').strip()
         return clean
 
 
