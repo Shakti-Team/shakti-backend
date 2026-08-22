@@ -55,8 +55,20 @@ class AIService:
         live_data = context_data.get("live_data_context", "")
         detected_action = context_data.get("action_intent")
 
-        # 2. Build Contextual System Prompt
-        valid_mode = "fake_call" if mode == "fake_call" else ("emergency" if mode == "emergency" else "assistant")
+        # 2. Build Contextual System Prompt based on specialized mode
+        if mode in ["fake_call", "call"]:
+            valid_mode = "fake_call"
+            max_tok = 60
+        elif mode in ["voice_assistant", "voice"]:
+            valid_mode = "voice_assistant"
+            max_tok = 450
+        elif mode == "emergency":
+            valid_mode = "emergency"
+            max_tok = 150
+        else:
+            valid_mode = "chatbot"
+            max_tok = 1500
+
         system_prompt = voice_assistant_manager.build_prompt(
             user_message=message + live_data,
             mode=valid_mode,
@@ -72,10 +84,10 @@ class AIService:
         reply_text = await ai_router.route_and_generate(
             prompt=message + (f"\n\nContext: {live_data}" if live_data else ""),
             system_prompt=system_prompt,
-            mode=mode,
+            mode=valid_mode,
             history=recent_turns,
-            max_tokens=250 if mode == "fake_call" else 350,
-            temperature=0.3
+            max_tokens=max_tok,
+            temperature=0.35 if valid_mode == "chatbot" else 0.25
         )
 
         # 4. Optional Server-Side TTS Generation
