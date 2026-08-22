@@ -96,10 +96,11 @@ class GeminiService:
         else:
             logger.warning("GEMINI_API_KEY not configured in settings.")
 
-    async def generate_response(self, prompt: str, chat_history: list = None) -> str:
+    async def generate_response(self, prompt: str, chat_history: list = None, conversation_history: list = None) -> str:
         """
         Generates response using Groq LLaMA (Primary - ~200ms) or Gemini (Fallback).
         """
+        history = chat_history if chat_history is not None else conversation_history
         system_instruction = f"{SYSTEM_INSTRUCTION}\n\nEmergency Numbers Reference:\n{str(emergency_numbers)}\nStatic Resources Reference:\n{str(RESOURCES)}"
 
         # 1. PRIORITY 1: Ultra-Fast Groq (~200ms response)
@@ -108,7 +109,7 @@ class GeminiService:
             groq_reply = await groq_service.generate_fast_reply(
                 prompt=prompt,
                 system_prompt=system_instruction,
-                chat_history=chat_history,
+                chat_history=history,
                 max_tokens=180
             )
             if groq_reply and len(groq_reply.strip()) > 0:
@@ -132,8 +133,8 @@ class GeminiService:
                     system_instruction=system_instruction,
                 )
                 contents = []
-                if chat_history:
-                    for msg in chat_history[-6:]:
+                if history:
+                    for msg in history[-6:]:
                         role = "user" if msg["role"] == "user" else "model"
                         contents.append({"role": role, "parts": [msg["content"]]})
                 contents.append({"role": "user", "parts": [prompt]})
@@ -148,10 +149,11 @@ class GeminiService:
 
         return "नमस्ते! मैं आपकी पूरी सहायता करने के लिए यहाँ हूँ। आप मुझसे कुछ भी पूछ सकते हैं।"
 
-    async def generate_streaming_response(self, prompt: str, chat_history: list = None):
+    async def generate_streaming_response(self, prompt: str, chat_history: list = None, conversation_history: list = None):
         """
         Streaming response exclusively using Google Gemini.
         """
+        history = chat_history if chat_history is not None else conversation_history
         system_instruction = f"{SYSTEM_INSTRUCTION}\n\nEmergency Reference:\n{str(emergency_numbers)}"
 
         for model_name in GEMINI_MODELS:
@@ -161,8 +163,8 @@ class GeminiService:
                     system_instruction=system_instruction,
                 )
                 contents = []
-                if chat_history:
-                    for msg in chat_history[-6:]:
+                if history:
+                    for msg in history[-6:]:
                         role = "user" if msg["role"] == "user" else "model"
                         contents.append({"role": role, "parts": [msg["content"]]})
                 contents.append({"role": "user", "parts": [prompt]})
