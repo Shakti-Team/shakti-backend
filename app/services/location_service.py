@@ -145,12 +145,9 @@ class LocationService:
             for g in g_res.scalars().all():
                 authorized.append(g.guardian_id)
 
-            # 2. Parent connections
+            # 2. Connections (Parent and Friend connections)
             c_stmt = select(Connection).where(
-                and_(
-                    Connection.connection_type == "parent",
-                    or_(Connection.user_id_1 == owner_id, Connection.user_id_2 == owner_id)
-                )
+                or_(Connection.user_id_1 == owner_id, Connection.user_id_2 == owner_id)
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
@@ -179,12 +176,9 @@ class LocationService:
             for g in g_res.scalars().all():
                 allowed_targets.append(g.child_id)
 
-            # 2. Parent connections
+            # 2. Connections (Parent and Friend connections)
             c_stmt = select(Connection).where(
-                and_(
-                    Connection.connection_type == "parent",
-                    or_(Connection.user_id_1 == requester_id, Connection.user_id_2 == requester_id)
-                )
+                or_(Connection.user_id_1 == requester_id, Connection.user_id_2 == requester_id)
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
