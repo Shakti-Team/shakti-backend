@@ -31,6 +31,7 @@ from app.routes import (
     parental,
     notifications,
     app_config,
+    ai,
 )
 from app.services.gemini_service import gemini_service
 import socketio
@@ -106,6 +107,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 # Register Router Modules
+api_app.include_router(ai.router)
 api_app.include_router(chatbot.router)
 api_app.include_router(voice.router)
 api_app.include_router(voice_stream.router)
