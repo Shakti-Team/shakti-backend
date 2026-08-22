@@ -16,6 +16,15 @@ class SpeechService:
         self.groq_stt_model = settings.GROQ_STT_MODEL
         self.base_url = "https://api.groq.com/openai/v1/audio/transcriptions"
         
+    async def transcribe_audio_chunk(
+        self, 
+        audio_data: bytes, 
+        language: str = "auto"
+    ) -> dict:
+        """Helper for streaming audio chunks."""
+        text, lang = await self.transcribe_audio(audio_data, language)
+        return {"text": text, "language": lang or "auto"}
+
     async def transcribe_audio(
         self, 
         audio_data: bytes, 
