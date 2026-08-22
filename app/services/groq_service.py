@@ -7,7 +7,7 @@ logger = logging.getLogger(__name__)
 class GroqService:
     def __init__(self):
         self.api_key = settings.GROQ_API_KEY
-        self.model = settings.GROQ_CHAT_MODEL or "openai/gpt-oss-20b"
+        self.model = settings.GROQ_CHAT_MODEL or "llama-3.3-70b-versatile"
         self.url = "https://api.groq.com/openai/v1/chat/completions"
 
     async def generate_fast_reply(

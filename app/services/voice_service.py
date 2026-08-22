@@ -3,6 +3,7 @@ import base64
 import os
 import re
 import hashlib
+import asyncio
 import httpx
 from app.config import settings
 
@@ -15,18 +16,18 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Curated high-definition maternal & realistic voice pools
+# Curated high-definition & low-latency Neural2 voice pools
 VOICE_POOLS = {
     "mr-IN": {
-        "female": ["mr-IN-Chirp3-HD-Achernar", "mr-IN-Chirp3-HD-Aoede", "mr-IN-Chirp3-HD-Pulcherrima"],
-        "male": ["mr-IN-Chirp3-HD-Achird", "mr-IN-Wavenet-B"]
+        "female": ["mr-IN-Wavenet-A", "mr-IN-Chirp3-HD-Achernar", "mr-IN-Chirp3-HD-Aoede"],
+        "male": ["mr-IN-Wavenet-B", "mr-IN-Chirp3-HD-Achird"]
     },
     "hi-IN": {
-        "female": ["hi-IN-Chirp3-HD-Aoede", "hi-IN-Chirp3-HD-Despina", "hi-IN-Neural2-A"],
-        "male": ["hi-IN-Chirp3-HD-Achird", "hi-IN-Neural2-B"]
+        "female": ["hi-IN-Neural2-A", "hi-IN-Chirp3-HD-Aoede", "hi-IN-Wavenet-A"],
+        "male": ["hi-IN-Neural2-B", "hi-IN-Chirp3-HD-Achird"]
     },
     "en-IN": {
-        "female": ["en-IN-Chirp3-HD-Aoede", "en-IN-Neural2-D", "en-IN-Neural2-A"],
+        "female": ["en-IN-Neural2-A", "en-IN-Neural2-D", "en-IN-Chirp3-HD-Aoede"],
         "male": ["en-IN-Neural2-B", "en-IN-Standard-B"]
     }
 }
@@ -140,10 +141,11 @@ class VoiceService:
                 )
                 audio_config = texttospeech.AudioConfig(
                     audio_encoding=texttospeech.AudioEncoding.MP3,
-                    speaking_rate=0.92,  # Calm, warm maternal pacing
+                    speaking_rate=1.05,  # Clear, fast, natural pacing
                     pitch=0.0,
                 )
-                response = client.synthesize_speech(
+                response = await asyncio.to_thread(
+                    client.synthesize_speech,
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}
                 )
                 if response.audio_content and len(response.audio_content) > 100:
@@ -155,8 +157,9 @@ class VoiceService:
                     language_code=lang,
                     ssml_gender=texttospeech.SsmlVoiceGender.FEMALE if gender_key == "female" else texttospeech.SsmlVoiceGender.MALE
                 )
-                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3, speaking_rate=0.92)
-                response = client.synthesize_speech(
+                audio_config = texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3, speaking_rate=1.05)
+                response = await asyncio.to_thread(
+                    client.synthesize_speech,
                     request={"input": input_text, "voice": voice, "audio_config": audio_config}
                 )
                 if response.audio_content and len(response.audio_content) > 100:
