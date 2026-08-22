@@ -19,8 +19,13 @@ logger = logging.getLogger(__name__)
 database_url = settings.get_database_url()
 logger.info(f"Configuring PostgreSQL database engine with URL: {database_url.split('@')[-1]}")
 
+import asyncio
+
 # Configure connection arguments (disable SSL negotiation if POSTGRES_SSL is False)
-connect_args = {}
+connect_args = {
+    "timeout": 5.0,
+    "command_timeout": 5.0,
+}
 if not settings.POSTGRES_SSL:
     connect_args["ssl"] = False
 
@@ -30,6 +35,7 @@ engine: AsyncEngine = create_async_engine(
     pool_pre_ping=True,
     pool_size=10,
     max_overflow=20,
+    pool_timeout=5.0,
     connect_args=connect_args,
 )
 
@@ -43,15 +49,18 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 async def init_db():
-    """Initializes tables on startup."""
-    logger.info("Connecting to PostgreSQL and creating tables if not present...")
+    """Initializes tables on startup with safe timeout."""
+    logger.info("Connecting to PostgreSQL and verifying tables...")
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        logger.info("Successfully connected to PostgreSQL and verified tables.")
+        async def _do_init():
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+        await asyncio.wait_for(_do_init(), timeout=5.0)
+        logger.info("✅ Successfully connected to PostgreSQL and verified tables.")
+    except asyncio.TimeoutError:
+        logger.warning("⚠️ PostgreSQL connection timed out (5s). Startup will proceed with on-demand connection retry.")
     except Exception as e:
-        logger.error(f"Error during PostgreSQL table initialization: {e}")
-        raise e
+        logger.warning(f"⚠️ PostgreSQL connection warning: {e}. Startup continuing.")
 
 async def close_db():
     """Disposes engine on shutdown."""

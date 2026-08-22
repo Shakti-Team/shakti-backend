@@ -172,13 +172,25 @@ async def accept_connection_request(
     request.status = "accepted"
     request.updated_at = datetime.datetime.utcnow()
 
-    # Create connection
-    conn = Connection(
-        user_id_1=request.from_user_id,
-        user_id_2=request.to_user_id,
-        connection_type=request.connection_type,
+    # Create or update connection (avoid duplicates)
+    exist_conn_stmt = select(Connection).where(
+        or_(
+            and_(Connection.user_id_1 == request.from_user_id, Connection.user_id_2 == request.to_user_id),
+            and_(Connection.user_id_1 == request.to_user_id, Connection.user_id_2 == request.from_user_id),
+        )
     )
-    db.add(conn)
+    existing_conn = (await db.execute(exist_conn_stmt)).scalars().first()
+    if existing_conn:
+        if request.connection_type == "parent":
+            existing_conn.connection_type = "parent"
+        existing_conn.updated_at = datetime.datetime.utcnow()
+    else:
+        conn = Connection(
+            user_id_1=request.from_user_id,
+            user_id_2=request.to_user_id,
+            connection_type=request.connection_type,
+        )
+        db.add(conn)
     await db.commit()
 
     # If this is a parent connection, create guardian link
@@ -246,10 +258,18 @@ async def get_connections(
     )
     res = await db.execute(stmt)
     connections = res.scalars().all()
-    result = []
+    
+    seen_users = {}
 
     for c in connections:
         other_id = c.user_id_2 if c.user_id_1 == user_id else c.user_id_1
+        
+        # If user already processed, prefer 'parent' connection type
+        if other_id in seen_users:
+            if c.connection_type == "parent":
+                seen_users[other_id]["connection_type"] = "parent"
+            continue
+
         u_stmt = select(User).where(or_(User.firebase_uid == other_id, User.id == other_id))
         u_res = await db.execute(u_stmt)
         other_user = u_res.scalars().first()
@@ -279,7 +299,7 @@ async def get_connections(
                 elif g_row.child_id == user_id:
                     is_my_guardian = True
 
-        result.append({
+        entry = {
             "connection_id": c.id,
             "user_id": other_id,
             "username": other_user.username if other_user and other_user.username else "Unknown",
@@ -291,9 +311,10 @@ async def get_connections(
             "parental_role": "guardian" if is_my_child else ("child" if is_my_guardian else None),
             "room_id": room_id,
             "last_message": last_msg.content if last_msg else None
-        })
+        }
+        seen_users[other_id] = entry
 
-    return result
+    return list(seen_users.values())
 
 
 @router.get("/unread-counts")
