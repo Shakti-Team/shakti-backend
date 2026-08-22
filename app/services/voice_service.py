@@ -117,19 +117,23 @@ class VoiceService:
 
             input_text = texttospeech.SynthesisInput(text=clean_text)
 
-            # Auto-detect language if auto
-            if language and language != "auto":
-                lang = language if "-IN" in language else f"{language}-IN"
+            # Normalize language with BCP-47
+            lang_lower = (language or "auto").lower()
+            if "mr" in lang_lower or "marathi" in lang_lower:
+                lang = "mr-IN"
+            elif "hi" in lang_lower or "hindi" in lang_lower or "hinglish" in lang_lower:
+                lang = "hi-IN"
+            elif "en" in lang_lower or "english" in lang_lower:
+                lang = "en-IN"
             else:
                 has_devanagari = any(ord(c) >= 0x0900 and ord(c) <= 0x097F for c in clean_text)
                 marathi_keywords = ["आहे", "नाही", "काय", "करतो", "करते", "आणि", "मला", "तुला", "काळजी", "सोबत", "ळ", "कसा", "कशी", "घरी", "बाळा", "बाबांना", "दार"]
-                is_marathi = has_devanagari and any(kw in clean_text for kw in marathi_keywords)
-                if is_marathi:
+                if any(k in clean_text for k in marathi_keywords):
                     lang = "mr-IN"
                 elif has_devanagari:
                     lang = "hi-IN"
                 else:
-                    lang = "en-IN"
+                    lang = "hi-IN" if any(w in clean_text.lower() for w in ["kahan", "beta", "theek", "hoon", "aao", "aana", "der", "raha", "jaldi", "dhyan"]) else "en-IN"
 
             gender_key = "female" if voice_type.lower() == "female" else "male"
             selected_voice = self._select_voice_from_pool(lang, gender_key, session_id=session_id, specific_voice=voice_name)
