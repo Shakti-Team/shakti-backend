@@ -193,24 +193,19 @@ async def accept_connection_request(
         db.add(conn)
     await db.commit()
 
-    # If this is a parent connection, create guardian link
-    if request.connection_type == "parent":
+    # If this is a parent connection, create guardian link correctly
+    if request.connection_type in ("parent", "guardian"):
         from app.services.parental_service import create_guardian_link
-        from_u_stmt = select(User).where(or_(User.firebase_uid == request.from_user_id, User.id == request.from_user_id))
-        to_u_stmt = select(User).where(or_(User.firebase_uid == request.to_user_id, User.id == request.to_user_id))
-        from_u = (await db.execute(from_u_stmt)).scalars().first()
-        to_u = (await db.execute(to_u_stmt)).scalars().first()
-
-        if to_u and to_u.parent_code:
-            guardian_id = request.to_user_id
-            child_id = request.from_user_id
-        elif from_u and from_u.parent_code:
-            guardian_id = request.from_user_id
-            child_id = request.to_user_id
-        else:
-            guardian_id = request.to_user_id
-            child_id = request.from_user_id
-
+        # The user who initiated the request as Parent ('from_user_id') is the Guardian.
+        # The user who accepted the request ('to_user_id') is the Child.
+        guardian_id = request.from_user_id
+        child_id = request.to_user_id
+        await create_guardian_link(guardian_id=guardian_id, child_id=child_id)
+    elif request.connection_type in ("child", "child_to_parent"):
+        from app.services.parental_service import create_guardian_link
+        # Child initiated link to parent
+        guardian_id = request.to_user_id
+        child_id = request.from_user_id
         await create_guardian_link(guardian_id=guardian_id, child_id=child_id)
 
     # Notify original sender
