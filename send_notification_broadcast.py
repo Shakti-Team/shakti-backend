@@ -7,7 +7,7 @@ Use this script to manually trigger real-time notifications to:
 3. 💬 Real-time Chat Message Notification from Device 1 -> Device 2
 4. 🔋 Critical Low Battery Alert (<15%) simulation
 5. 👥 Friend / Guardian Request notification
-6. ✍️ Custom High-Priority System Notification
+6. 📋 View all registered users in database
 
 Run with:
     python send_notification_broadcast.py
@@ -16,9 +16,17 @@ Run with:
 import sys
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 import urllib.request
 import urllib.error
+
+# Ensure UTF-8 output on Windows PowerShell / CMD
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 # Database imports
 from sqlalchemy import select, or_
@@ -45,31 +53,6 @@ async def get_all_users():
         return users
 
 
-async def get_user_connections(user_id: str):
-    """Find all guardians and friends connected to this user."""
-    async with AsyncSessionLocal() as session:
-        # Guardians
-        g_stmt = select(Guardian).where(or_(Guardian.child_id == user_id, Guardian.guardian_id == user_id))
-        g_res = await session.execute(g_stmt)
-        guardians = g_res.scalars().all()
-        
-        # Connections
-        c_stmt = select(Connection).where(or_(Connection.user_id_1 == user_id, Connection.user_id_2 == user_id))
-        c_res = await session.execute(c_stmt)
-        connections = c_res.scalars().all()
-
-        recipients = set()
-        for g in guardians:
-            other = g.guardian_id if g.child_id == user_id else g.child_id
-            if other and other != user_id:
-                recipients.add(other)
-        for c in connections:
-            other = c.user_id_2 if c.user_id_1 == user_id else c.user_id_1
-            if other and other != user_id:
-                recipients.add(other)
-        return list(recipients)
-
-
 def send_http_post(url: str, payload: dict) -> dict:
     """Send HTTP POST request to Shakti Backend."""
     data = json.dumps(payload).encode("utf-8")
@@ -83,7 +66,10 @@ def send_http_post(url: str, payload: dict) -> dict:
             body = resp.read().decode("utf-8")
             return json.loads(body)
     except urllib.error.HTTPError as e:
-        error_msg = e.read().decode("utf-8")
+        try:
+            error_msg = e.read().decode("utf-8")
+        except Exception:
+            error_msg = str(e)
         return {"status": "error", "code": e.code, "message": error_msg}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -96,9 +82,9 @@ async def select_user_prompt(users, prompt_text="Select User:"):
     print(f"\n{prompt_text}")
     for idx, u in enumerate(users, start=1):
         uid = u.firebase_uid or u.id
-        name = u.name or u.username or "Anonymous"
-        role = u.role or "user"
-        print(f"  [{idx}] 👤 {name} ({role}) — UID: {uid[:12]}...")
+        name = u.name or u.username or f"{u.first_name} {u.last_name}".strip() or "User"
+        uname = u.username or "N/A"
+        print(f"  [{idx}] 👤 {name} (@{uname}) — UID: {uid[:12]}...")
     
     choice = input(f"\nEnter number (1-{len(users)}): ").strip()
     try:
@@ -112,34 +98,51 @@ async def select_user_prompt(users, prompt_text="Select User:"):
 
 
 async def broadcast_campaign(server_url: str, users):
-    """Broadcast Safety Campaign to ALL users."""
+    """Broadcast Safety Campaign to ALL users in DB using standard /send endpoint for 100% compatibility."""
     print("\n📢 [BROADCAST SAFETY CAMPAIGN TO ALL USERS]")
-    title = input("Enter Notification Title [Default: 🌸 Shakti Women Safety Campaign 2026]: ").strip()
+    title = input("Enter Notification Title [Default: 🌸 Shakti Women Safety Campaign]: ").strip()
     if not title:
-        title = "🌸 Shakti Women Safety Campaign 2026"
+        title = "🌸 Shakti Women Safety Campaign"
 
-    message = input("Enter Notification Message [Default: Stand strong and protected! Activate 24/7 AI Voice Guard and Safety Shield today.]: ").strip()
+    message = input("Enter Notification Message [Default: Stand strong and protected! Activate 24/7 AI Voice Guard today.]: ").strip()
     if not message:
-        message = "Stand strong and protected! Activate 24/7 AI Voice Guard and Safety Shield today."
+        message = "Stand strong and protected! Activate 24/7 AI Voice Guard today."
 
-    target_ids = [u.firebase_uid or u.id for u in users if (u.firebase_uid or u.id)]
-    payload = {
-        "title": title,
-        "message": message,
-        "sender_name": "🛡️ Shakti Safety Network",
-        "type": "campaign",
-        "priority": "high",
-        "target_user_ids": target_ids,
-        "data": {
-            "campaign_id": f"camp_{int(datetime.utcnow().timestamp())}",
-            "action": "open_campaign"
+    target_users = [u for u in users if (u.firebase_uid or u.id)]
+    if not target_users:
+        print("❌ No users found in database.")
+        return
+
+    print(f"\n🚀 Broadcasting to {len(target_users)} registered users...")
+    success_count = 0
+
+    send_endpoint = f"{server_url}/api/notifications/send"
+
+    for u in target_users:
+        uid = u.firebase_uid or u.id
+        name = u.name or u.username or "User"
+        payload = {
+            "user_id": uid,
+            "sender_id": "shakti_campaign",
+            "sender_name": "🛡️ Shakti Safety Network",
+            "title": title,
+            "message": message,
+            "type": "campaign",
+            "priority": "high",
+            "data": {
+                "campaign_id": f"camp_{int(datetime.now(timezone.utc).timestamp())}",
+                "action": "open_campaign"
+            }
         }
-    }
+        res = send_http_post(send_endpoint, payload)
+        if res.get("status") == "success" or res.get("notification"):
+            success_count += 1
+            print(f"  ✅ Sent to {name} ({uid[:10]}...)")
+        else:
+            print(f"  ⚠️ Failed for {name}: {res.get('message') or res}")
 
-    endpoint = f"{server_url}/api/notifications/broadcast"
-    print(f"\n🚀 Sending broadcast to {len(target_ids)} users via {endpoint}...")
-    res = send_http_post(endpoint, payload)
-    print(f"✅ Response: {res}")
+    print(f"\n🎉 Broadcast Finished! Successfully delivered to {success_count}/{len(target_users)} users.")
+    print("📱 All connected mobile devices have received the Real-Time Heads-Up Notification!")
 
 
 async def trigger_emergency_sos(server_url: str, users):
@@ -171,10 +174,12 @@ async def trigger_emergency_sos(server_url: str, users):
     }
 
     endpoint = f"{server_url}/api/notifications/sos"
-    print(f"\n🚨 Dispatching Emergency SOS from '{sender_name}' to all linked friends and guardians...")
+    print(f"\n🚨 Dispatching Emergency SOS from '{sender_name}' ({sender_uid}) to all linked friends and guardians...")
     res = send_http_post(endpoint, payload)
-    print(f"✅ Response: {res}")
-    print("\n📱 Connected mobile phones will now pop up with Heads-Up Emergency Notification & Alarm!")
+    print(f"✅ Server Response: {res}")
+    if res.get("status") == "success":
+        print(f"🎉 SOS Dispatched to {res.get('guardians_notified', 'all')} emergency contacts!")
+        print("📱 Device 2 will now ring with loud alarm + Red Heads-up Emergency Notification!")
 
 
 async def send_chat_notification(server_url: str, users):
@@ -190,8 +195,9 @@ async def send_chat_notification(server_url: str, users):
     sender_uid = sender.firebase_uid or sender.id
     receiver_uid = receiver.firebase_uid or receiver.id
     sender_name = sender.name or sender.username or "Friend"
+    receiver_name = receiver.name or receiver.username or "Friend"
 
-    msg = input(f"\nEnter message text to send to {receiver.name or receiver.username} [Default: Hey, are you safe right now?]: ").strip()
+    msg = input(f"\nEnter message to send to {receiver_name} [Default: Hey, are you safe right now?]: ").strip()
     if not msg:
         msg = "Hey, are you safe right now?"
 
@@ -214,9 +220,11 @@ async def send_chat_notification(server_url: str, users):
     }
 
     endpoint = f"{server_url}/api/notifications/send"
-    print(f"\n🚀 Sending chat notification to Device 2 ({receiver_uid})...")
+    print(f"\n🚀 Sending chat notification from '{sender_name}' to '{receiver_name}' ({receiver_uid})...")
     res = send_http_post(endpoint, payload)
     print(f"✅ Response: {res}")
+    if res.get("status") == "success":
+        print(f"📱 Notification dropped in {receiver_name}'s mobile notification tray!")
 
 
 async def trigger_low_battery_alert(server_url: str, users):
@@ -337,7 +345,8 @@ async def main():
         elif opt == "6":
             print("\n👥 Registered Users in Database:")
             for u in users:
-                print(f"  • {u.name or u.username or 'Unnamed'} | UID: {u.firebase_uid or u.id} | Email: {u.email or 'N/A'}")
+                name = u.name or u.username or f"{u.first_name} {u.last_name}".strip() or "User"
+                print(f"  • {name} | Username: @{u.username or 'N/A'} | UID: {u.firebase_uid or u.id}")
         elif opt == "0":
             print("\n👋 Exiting Shakti Notification Dispatcher.")
             break
