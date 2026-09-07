@@ -13,7 +13,7 @@ async def run():
         users = res.scalars().all()
         print(f"Total Users in PostgreSQL: {len(users)}")
         for u in users:
-            print(f"ID: {u.id} | FB_UID: {u.firebase_uid} | Username: {u.username} | ParentCode: {u.parent_code}")
+            print(f"ID: {u.id} | FB_UID: {u.firebase_uid} | Username: {u.username}")
     await close_db()
 
 if __name__ == "__main__":

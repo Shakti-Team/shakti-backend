@@ -17,7 +17,6 @@ class ConnectionRequest(BaseModel):
     to_user_id: str
     connection_type: ConnectionType
     status: ConnectionStatus = ConnectionStatus.PENDING
-    pairing_code: Optional[str] = None # Used mainly for parent/child to verify
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 

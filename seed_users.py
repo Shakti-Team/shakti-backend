@@ -18,7 +18,6 @@ async def seed_users():
             "last_name": "Parent",
             "is_profile_complete": True,
             "gender": "Female",
-            "parent_code": "SHK-DEMO1"
         },
         {
             "firebase_uid": str(uuid.uuid4()),
@@ -28,7 +27,6 @@ async def seed_users():
             "last_name": "Child",
             "is_profile_complete": True,
             "gender": "Male",
-            "parent_code": "SHK-DEMO2"
         },
         {
             "firebase_uid": str(uuid.uuid4()),
@@ -38,7 +36,6 @@ async def seed_users():
             "last_name": "Friend",
             "is_profile_complete": True,
             "gender": "Non-Binary",
-            "parent_code": "SHK-DEMO3"
         }
     ]
 

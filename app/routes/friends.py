@@ -1,12 +1,12 @@
 """
 Friends and Connections Routes (PostgreSQL)
 Covers: Sending friend/parent requests, accepting requests, listing connections, and real-time alerts.
+Canonical User ID architecture throughout.
 """
 import datetime
-import random
-import string
 import base64
 import json
+import logging
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Depends, Header
 from pydantic import BaseModel
@@ -14,8 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, desc
 
 from app.database import get_db, get_db_context
-from app.models.sql_models import User, Connection, ConnectionRequest, Guardian, ChatMessage
+from app.models.sql_models import User, Connection, ConnectionRequest, Guardian, ChatMessage, LocationPermission
 from app.services.realtime_service import realtime_service
+from app.services.location_service import location_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/friends", tags=["Friends"])
 
@@ -25,7 +28,6 @@ class FriendRequest(BaseModel):
 
 class AcceptRequest(BaseModel):
     request_id: str
-    pairing_code: Optional[str] = None
 
 async def get_current_user_id(authorization: Optional[str] = Header(None), x_user_id: Optional[str] = Header(None)) -> str:
     if authorization and authorization.startswith("Bearer "):
@@ -34,18 +36,17 @@ async def get_current_user_id(authorization: Optional[str] = Header(None), x_use
             payload_b64 = token.split(".")[1]
             payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
             payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-            if "user_id" in payload:
+            if "user_id" in payload and payload["user_id"]:
                 return payload["user_id"]
-            if "uid" in payload:
+            if "uid" in payload and payload["uid"]:
                 return payload["uid"]
+            if "sub" in payload and payload["sub"]:
+                return payload["sub"]
         except Exception:
             pass
-    if x_user_id:
-        return x_user_id
+    if x_user_id and x_user_id.strip():
+        return x_user_id.strip()
     return "current_user_id"
-
-def generate_pairing_code():
-    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
 
 
 @router.post("/request")
@@ -58,14 +59,19 @@ async def send_connection_request(
     if not target_identifier:
         raise HTTPException(status_code=400, detail="Target user ID is required")
 
-    # Look up canonical target user by UID, ID, username, or parent_code
+    # Resolve canonical sender user
+    s_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    s_res = await db.execute(s_stmt)
+    sender_user = s_res.scalars().first()
+    canonical_sender = (sender_user.firebase_uid or sender_user.id) if sender_user else user_id
+
+    # Look up canonical target user by UID, ID, or username
     target_stmt = select(User).where(
         or_(
             User.firebase_uid == target_identifier,
             User.id == target_identifier,
             User.username == target_identifier,
-            User.parent_code == target_identifier.upper(),
-            User.parent_code == f"SHK-{target_identifier.upper()}"
+            User.email == target_identifier
         )
     )
     res = await db.execute(target_stmt)
@@ -73,75 +79,80 @@ async def send_connection_request(
 
     target_uid = (target_user.firebase_uid or target_user.id) if target_user else target_identifier
 
-    if target_uid == user_id:
+    if target_uid == canonical_sender:
         raise HTTPException(status_code=400, detail="Cannot send request to yourself")
+
+    # Check if active connection already exists
+    exist_conn_stmt = select(Connection).where(
+        or_(
+            and_(Connection.user_id_1 == canonical_sender, Connection.user_id_2 == target_uid),
+            and_(Connection.user_id_1 == target_uid, Connection.user_id_2 == canonical_sender),
+        )
+    )
+    existing_conn = (await db.execute(exist_conn_stmt)).scalars().first()
+    if existing_conn:
+        if req.connection_type == "parent" and existing_conn.connection_type != "parent":
+            existing_conn.connection_type = "parent"
+            await db.commit()
+        return {
+            "status": "success",
+            "message": "You are already connected with this user"
+        }
 
     # Check if a pending request already exists
     stmt = select(ConnectionRequest).where(
-        ConnectionRequest.from_user_id == user_id,
+        ConnectionRequest.from_user_id == canonical_sender,
         ConnectionRequest.to_user_id == target_uid,
         ConnectionRequest.status == "pending"
     )
     res = await db.execute(stmt)
     existing = res.scalars().first()
     if existing:
+        existing.connection_type = req.connection_type
         existing.updated_at = datetime.datetime.utcnow()
-        if req.connection_type == "parent" and not existing.pairing_code:
-            existing.pairing_code = generate_pairing_code()
         await db.commit()
 
         # Re-notify target user via WebSocket
-        try:
-            u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-            u_res = await db.execute(u_stmt)
-            current_user = u_res.scalars().first()
-            sender_name = current_user.name if current_user and current_user.name else "Someone"
-            await realtime_service.send_personal_message(target_uid, {
-                "type": "friend_request",
-                "title": "New Request",
-                "message": f"{sender_name} sent you a {req.connection_type} request."
-            })
-        except Exception as e:
-            print(f"Failed to send WS notification: {e}")
+        sender_name = sender_user.name if sender_user and sender_user.name else (sender_user.username if sender_user else "Someone")
+        await realtime_service.send_personal_message(target_uid, {
+            "type": "friend_request",
+            "title": "New Request",
+            "message": f"{sender_name} sent you a {req.connection_type} request.",
+            "from_user_id": canonical_sender,
+            "connection_type": req.connection_type,
+            "request_id": existing.id
+        })
 
         return {
             "status": "success",
             "message": f"{req.connection_type.capitalize()} request refreshed & sent",
-            "request_id": existing.id,
-            "pairing_code": existing.pairing_code
+            "request_id": existing.id
         }
 
-    pairing_code = generate_pairing_code() if req.connection_type == "parent" else None
-    
     conn_req = ConnectionRequest(
-        from_user_id=user_id,
+        from_user_id=canonical_sender,
         to_user_id=target_uid,
         connection_type=req.connection_type,
         status="pending",
-        pairing_code=pairing_code,
     )
     db.add(conn_req)
     await db.commit()
 
     # Notify target user via WebSocket
-    try:
-        u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-        u_res = await db.execute(u_stmt)
-        current_user = u_res.scalars().first()
-        sender_name = current_user.name if current_user and current_user.name else "Someone"
-        await realtime_service.send_personal_message(target_uid, {
-            "type": "friend_request",
-            "title": "New Request",
-            "message": f"{sender_name} sent you a {req.connection_type} request."
-        })
-    except Exception as e:
-        print(f"Failed to send WS notification: {e}")
+    sender_name = sender_user.name if sender_user and sender_user.name else (sender_user.username if sender_user else "Someone")
+    await realtime_service.send_personal_message(target_uid, {
+        "type": "friend_request",
+        "title": "New Request",
+        "message": f"{sender_name} sent you a {req.connection_type} request.",
+        "from_user_id": canonical_sender,
+        "connection_type": req.connection_type,
+        "request_id": conn_req.id
+    })
 
     return {
         "status": "success",
         "message": f"{req.connection_type.capitalize()} request sent",
-        "request_id": conn_req.id,
-        "pairing_code": pairing_code
+        "request_id": conn_req.id
     }
 
 
@@ -157,22 +168,23 @@ async def accept_connection_request(
     if not request:
         raise HTTPException(status_code=404, detail="Request not found")
 
-    if request.to_user_id != user_id and user_id != "current_user_id":
+    # Resolve canonical caller UID
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    current_user = u_res.scalars().first()
+    canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
+
+    if request.to_user_id != canonical_user_id and request.to_user_id != user_id and user_id != "current_user_id":
         raise HTTPException(status_code=403, detail="Not authorized to accept this request")
 
     if request.status != "pending":
-        raise HTTPException(status_code=400, detail="Request is not pending")
+        return {"status": "success", "message": "Request already accepted"}
 
-    if request.connection_type == "parent":
-        if req.pairing_code and request.pairing_code:
-            if req.pairing_code.strip().upper() != request.pairing_code.strip().upper():
-                raise HTTPException(status_code=400, detail="Invalid pairing code")
-
-    # Update request status
+    # Update request status to accepted immediately
     request.status = "accepted"
     request.updated_at = datetime.datetime.utcnow()
 
-    # Create or update connection (avoid duplicates)
+    # Create or update active connection (avoid duplicates)
     exist_conn_stmt = select(Connection).where(
         or_(
             and_(Connection.user_id_1 == request.from_user_id, Connection.user_id_2 == request.to_user_id),
@@ -183,7 +195,7 @@ async def accept_connection_request(
     if existing_conn:
         if request.connection_type == "parent":
             existing_conn.connection_type = "parent"
-        existing_conn.updated_at = datetime.datetime.utcnow()
+        existing_conn.created_at = datetime.datetime.utcnow()
     else:
         conn = Connection(
             user_id_1=request.from_user_id,
@@ -191,36 +203,59 @@ async def accept_connection_request(
             connection_type=request.connection_type,
         )
         db.add(conn)
+
+    # Automatically ensure location permission is enabled for both users
+    for owner, peer in [(request.from_user_id, request.to_user_id), (request.to_user_id, request.from_user_id)]:
+        p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
+        p_res = await db.execute(p_stmt)
+        perm = p_res.scalars().first()
+        if perm:
+            shared = list(perm.shared_with or [])
+            if peer not in shared:
+                shared.append(peer)
+                perm.shared_with = shared
+            perm.enabled = True
+            perm.updated_at = datetime.datetime.utcnow()
+        else:
+            perm = LocationPermission(
+                owner_id=owner,
+                shared_with=[peer],
+                enabled=True,
+            )
+            db.add(perm)
+
     await db.commit()
 
-    # If this is a parent connection, create guardian link correctly
+    # If this is a parent connection, establish guardian link
     if request.connection_type in ("parent", "guardian"):
         from app.services.parental_service import create_guardian_link
-        # The user who initiated the request as Parent ('from_user_id') is the Guardian.
-        # The user who accepted the request ('to_user_id') is the Child.
-        guardian_id = request.from_user_id
-        child_id = request.to_user_id
-        await create_guardian_link(guardian_id=guardian_id, child_id=child_id)
+        # Requester as Parent ('from_user_id') is the Guardian, Acceptor ('to_user_id') is Child.
+        await create_guardian_link(guardian_id=request.from_user_id, child_id=request.to_user_id)
     elif request.connection_type in ("child", "child_to_parent"):
         from app.services.parental_service import create_guardian_link
-        # Child initiated link to parent
-        guardian_id = request.to_user_id
-        child_id = request.from_user_id
-        await create_guardian_link(guardian_id=guardian_id, child_id=child_id)
+        await create_guardian_link(guardian_id=request.to_user_id, child_id=request.from_user_id)
 
-    # Notify original sender
+    # Immediately fetch acceptor's latest location for the requester
+    acceptor_name = current_user.name if current_user and current_user.name else (current_user.username if current_user else "Friend")
+    latest_loc = None
     try:
-        u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-        u_res = await db.execute(u_stmt)
-        current_user = u_res.scalars().first()
-        acceptor_name = current_user.name if current_user and current_user.name else "Someone"
+        latest_loc = await location_service.get_user_live_location(canonical_user_id, request.from_user_id)
+    except Exception as e:
+        logger.debug(f"Could not retrieve latest location on accept: {e}")
+
+    # Notify requester via WebSocket
+    try:
         await realtime_service.send_personal_message(request.from_user_id, {
             "type": "friend_accept",
             "title": "Request Accepted",
-            "message": f"{acceptor_name} accepted your request."
+            "message": f"{acceptor_name} accepted your {request.connection_type} request.",
+            "connection_type": request.connection_type,
+            "user_id": canonical_user_id,
+            "name": acceptor_name,
+            "latest_location": latest_loc
         })
     except Exception as e:
-        print(f"Failed to send WS notification: {e}")
+        logger.warning(f"Failed to send WS friend_accept notification: {e}")
 
     return {"status": "success", "message": "Request accepted"}
 
@@ -248,8 +283,19 @@ async def get_connections(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    # Resolve canonical user ID
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    current_user = u_res.scalars().first()
+    canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
+
     stmt = select(Connection).where(
-        or_(Connection.user_id_1 == user_id, Connection.user_id_2 == user_id)
+        or_(
+            Connection.user_id_1 == canonical_user_id,
+            Connection.user_id_2 == canonical_user_id,
+            Connection.user_id_1 == user_id,
+            Connection.user_id_2 == user_id
+        )
     )
     res = await db.execute(stmt)
     connections = res.scalars().all()
@@ -257,19 +303,21 @@ async def get_connections(
     seen_users = {}
 
     for c in connections:
-        other_id = c.user_id_2 if c.user_id_1 == user_id else c.user_id_1
+        other_raw_id = c.user_id_2 if (c.user_id_1 in (canonical_user_id, user_id)) else c.user_id_1
         
+        other_stmt = select(User).where(or_(User.firebase_uid == other_raw_id, User.id == other_raw_id))
+        other_res = await db.execute(other_stmt)
+        other_user = other_res.scalars().first()
+
+        canonical_other_id = (other_user.firebase_uid or other_user.id) if other_user else other_raw_id
+
         # If user already processed, prefer 'parent' connection type
-        if other_id in seen_users:
+        if canonical_other_id in seen_users:
             if c.connection_type == "parent":
-                seen_users[other_id]["connection_type"] = "parent"
+                seen_users[canonical_other_id]["connection_type"] = "parent"
             continue
 
-        u_stmt = select(User).where(or_(User.firebase_uid == other_id, User.id == other_id))
-        u_res = await db.execute(u_stmt)
-        other_user = u_res.scalars().first()
-
-        pair = sorted([user_id, other_id])
+        pair = sorted([canonical_user_id, canonical_other_id])
         room_id = f"dm_{pair[0]}_{pair[1]}"
         
         msg_stmt = select(ChatMessage).where(ChatMessage.room_id == room_id).order_by(desc(ChatMessage.created_at)).limit(1)
@@ -282,32 +330,34 @@ async def get_connections(
         if c.connection_type == "parent":
             g_stmt = select(Guardian).where(
                 or_(
-                    and_(Guardian.guardian_id == user_id, Guardian.child_id == other_id),
-                    and_(Guardian.guardian_id == other_id, Guardian.child_id == user_id)
+                    and_(Guardian.guardian_id == canonical_user_id, Guardian.child_id == canonical_other_id),
+                    and_(Guardian.guardian_id == canonical_other_id, Guardian.child_id == canonical_user_id)
                 )
             )
             g_res = await db.execute(g_stmt)
             g_row = g_res.scalars().first()
             if g_row:
-                if g_row.guardian_id == user_id:
+                if g_row.guardian_id == canonical_user_id:
                     is_my_child = True
-                elif g_row.child_id == user_id:
+                elif g_row.child_id == canonical_user_id:
                     is_my_guardian = True
 
         entry = {
             "connection_id": c.id,
-            "user_id": other_id,
+            "user_id": canonical_other_id,
+            "id": canonical_other_id,
             "username": other_user.username if other_user and other_user.username else "Unknown",
             "name": (other_user.name or f"{other_user.first_name} {other_user.last_name}".strip()) if other_user else "Unknown",
             "profile_picture_url": other_user.profile_picture_url if other_user else "",
             "connection_type": c.connection_type,
             "is_my_child": is_my_child,
             "is_my_guardian": is_my_guardian,
+            "is_online": realtime_service.is_user_online(canonical_other_id),
             "parental_role": "guardian" if is_my_child else ("child" if is_my_guardian else None),
             "room_id": room_id,
             "last_message": last_msg.content if last_msg else None
         }
-        seen_users[other_id] = entry
+        seen_users[canonical_other_id] = entry
 
     return list(seen_users.values())
 
@@ -322,22 +372,30 @@ async def get_incoming_requests(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    # Resolve canonical user ID
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    current_user = u_res.scalars().first()
+    canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
+
     stmt = select(ConnectionRequest).where(
-        ConnectionRequest.to_user_id == user_id,
+        or_(ConnectionRequest.to_user_id == canonical_user_id, ConnectionRequest.to_user_id == user_id),
         ConnectionRequest.status == "pending"
-    ).limit(50)
+    ).order_by(desc(ConnectionRequest.created_at)).limit(50)
     res = await db.execute(stmt)
     requests = res.scalars().all()
     result = []
 
     for r in requests:
-        u_stmt = select(User).where(or_(User.firebase_uid == r.from_user_id, User.id == r.from_user_id))
-        u_res = await db.execute(u_stmt)
-        from_user = u_res.scalars().first()
+        from_stmt = select(User).where(or_(User.firebase_uid == r.from_user_id, User.id == r.from_user_id))
+        from_res = await db.execute(from_stmt)
+        from_user = from_res.scalars().first()
+        canonical_from_id = (from_user.firebase_uid or from_user.id) if from_user else r.from_user_id
 
         result.append({
             "request_id": r.id,
-            "from_user_id": r.from_user_id,
+            "from_user_id": canonical_from_id,
+            "user_id": canonical_from_id,
             "username": from_user.username if from_user and from_user.username else "Unknown",
             "name": (from_user.name or f"{from_user.first_name} {from_user.last_name}".strip()) if from_user else "Unknown",
             "profile_picture_url": from_user.profile_picture_url if from_user else "",
@@ -353,27 +411,33 @@ async def get_sent_requests(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    current_user = u_res.scalars().first()
+    canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
+
     stmt = select(ConnectionRequest).where(
-        ConnectionRequest.from_user_id == user_id,
+        or_(ConnectionRequest.from_user_id == canonical_user_id, ConnectionRequest.from_user_id == user_id),
         ConnectionRequest.status == "pending"
-    ).limit(50)
+    ).order_by(desc(ConnectionRequest.created_at)).limit(50)
     res = await db.execute(stmt)
     requests = res.scalars().all()
     result = []
 
     for r in requests:
-        u_stmt = select(User).where(or_(User.firebase_uid == r.to_user_id, User.id == r.to_user_id))
-        u_res = await db.execute(u_stmt)
-        to_user = u_res.scalars().first()
+        to_stmt = select(User).where(or_(User.firebase_uid == r.to_user_id, User.id == r.to_user_id))
+        to_res = await db.execute(to_stmt)
+        to_user = to_res.scalars().first()
+        canonical_to_id = (to_user.firebase_uid or to_user.id) if to_user else r.to_user_id
 
         result.append({
             "request_id": r.id,
-            "to_user_id": r.to_user_id,
+            "to_user_id": canonical_to_id,
+            "user_id": canonical_to_id,
             "username": to_user.username if to_user and to_user.username else "Unknown",
             "name": (to_user.name or f"{to_user.first_name} {to_user.last_name}".strip()) if to_user else "Unknown",
             "profile_picture_url": to_user.profile_picture_url if to_user else "",
             "connection_type": r.connection_type,
-            "pairing_code": r.pairing_code,
             "created_at": r.created_at.isoformat() if r.created_at else None
         })
 
@@ -442,14 +506,13 @@ async def unfriend_user(
         if c_obj:
             target_id = c_obj.user_id_2 if c_obj.user_id_1 == user_id else c_obj.user_id_1
 
-    # Also resolve if target_id is a username or parent_code
+    # Also resolve canonical target_id
     if target_id:
         u_lookup = select(User).where(
             or_(
                 User.firebase_uid == target_id,
                 User.id == target_id,
-                User.username == target_id,
-                User.parent_code == target_id.upper()
+                User.username == target_id
             )
         )
         u_res = await db.execute(u_lookup)
@@ -497,6 +560,6 @@ async def unfriend_user(
             "user_id": user_id
         })
     except Exception as e:
-        print(f"Failed to notify on unfriend: {e}")
+        logger.debug(f"Failed to notify on unfriend: {e}")
 
     return {"status": "success", "message": "Connection and friendship removed completely"}

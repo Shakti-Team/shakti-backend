@@ -99,43 +99,6 @@ def _decode_polyline(encoded: str) -> list:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Parent code generation
-# ─────────────────────────────────────────────────────────────────────────────
-
-async def generate_parent_code() -> str:
-    """Generate a unique SHK-XXXXX code, retrying on collision."""
-    alphabet = string.ascii_uppercase + string.digits
-    async with get_db_context() as session:
-        for _ in range(20):
-            suffix = "".join(random.choices(alphabet, k=5))
-            code = f"SHK-{suffix}"
-            stmt = select(User).where(User.parent_code == code)
-            res = await session.execute(stmt)
-            if not res.scalars().first():
-                return code
-    return f"SHK-{''.join(random.choices(alphabet, k=7))}"
-
-
-async def ensure_parent_code(user_id: str) -> str:
-    """Return existing parent_code or generate and persist a new one."""
-    async with get_db_context() as session:
-        stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-        res = await session.execute(stmt)
-        user = res.scalars().first()
-        if user and user.parent_code:
-            return user.parent_code
-        
-        code = await generate_parent_code()
-        if user:
-            user.parent_code = code
-        else:
-            user = User(firebase_uid=user_id, parent_code=code)
-            session.add(user)
-        await session.commit()
-        return code
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 # Guardian relationship management
 # ─────────────────────────────────────────────────────────────────────────────
 

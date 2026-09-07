@@ -39,11 +39,20 @@ class LocationService:
         recorded_date = now.strftime("%Y-%m-%d")
 
         async with get_db_context() as session:
+            # Resolve canonical user ID
+            u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+            u_res = await session.execute(u_stmt)
+            user_obj = u_res.scalars().first()
+            canonical_uid = (user_obj.firebase_uid or user_obj.id) if user_obj else user_id
+
             # 1. Upsert live location
-            stmt = select(LiveLocation).where(LiveLocation.user_id == user_id)
+            stmt = select(LiveLocation).where(
+                or_(LiveLocation.user_id == canonical_uid, LiveLocation.user_id == user_id)
+            )
             res = await session.execute(stmt)
             loc = res.scalars().first()
             if loc:
+                loc.user_id = canonical_uid
                 loc.latitude = lat
                 loc.longitude = lng
                 loc.battery = battery
@@ -51,10 +60,11 @@ class LocationService:
                 loc.accuracy = accuracy
                 loc.is_live = True
                 loc.expires_at = expires_at
+                loc.last_seen = now
                 loc.updated_at = now
             else:
                 loc = LiveLocation(
-                    user_id=user_id,
+                    user_id=canonical_uid,
                     latitude=lat,
                     longitude=lng,
                     battery=battery,
@@ -62,13 +72,14 @@ class LocationService:
                     accuracy=accuracy,
                     is_live=True,
                     expires_at=expires_at,
+                    last_seen=now,
                     updated_at=now
                 )
                 session.add(loc)
 
             # 2. Add to location history
             history_entry = LocationHistory(
-                user_id=user_id,
+                user_id=canonical_uid,
                 latitude=lat,
                 longitude=lng,
                 speed=speed,
@@ -81,13 +92,13 @@ class LocationService:
 
         # 3. Geofence + trip + battery checks (non-blocking)
         from app.services.parental_service import check_geofences, check_active_trip, check_battery
-        asyncio.create_task(check_geofences(user_id, lat, lng))
-        asyncio.create_task(check_active_trip(user_id, lat, lng, speed))
+        asyncio.create_task(check_geofences(canonical_uid, lat, lng))
+        asyncio.create_task(check_active_trip(canonical_uid, lat, lng, speed))
         if battery is not None and battery >= 0:
-            asyncio.create_task(check_battery(user_id, battery))
+            asyncio.create_task(check_battery(canonical_uid, battery))
 
         # 4. Real-time WebSocket broadcast
-        asyncio.create_task(self._broadcast_to_receivers(user_id, lat, lng, battery, speed, accuracy, now))
+        asyncio.create_task(self._broadcast_to_receivers(canonical_uid, lat, lng, battery, speed, accuracy, now))
 
     async def _broadcast_to_receivers(
         self,
@@ -213,6 +224,81 @@ class LocationService:
                     loc_dict["is_live"] = not is_expired
                     locations.append(loc_dict)
             return locations
+
+    async def get_user_live_location(self, target_user_id: str, requester_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Securely returns live or last known location for a specific target user.
+        Verifies active connection or guardian relationship.
+        """
+        async with get_db_context() as session:
+            # Resolve canonical user IDs
+            t_stmt = select(User).where(or_(User.firebase_uid == target_user_id, User.id == target_user_id))
+            t_user = (await session.execute(t_stmt)).scalars().first()
+            canonical_target = (t_user.firebase_uid or t_user.id) if t_user else target_user_id
+
+            r_stmt = select(User).where(or_(User.firebase_uid == requester_id, User.id == requester_id))
+            r_user = (await session.execute(r_stmt)).scalars().first()
+            canonical_requester = (r_user.firebase_uid or r_user.id) if r_user else requester_id
+
+            is_authorized = (canonical_target == canonical_requester)
+
+            if not is_authorized:
+                # Check guardian link
+                g_stmt = select(Guardian).where(
+                    or_(
+                        and_(Guardian.guardian_id == canonical_requester, Guardian.child_id == canonical_target),
+                        and_(Guardian.guardian_id == canonical_target, Guardian.child_id == canonical_requester),
+                    )
+                )
+                if (await session.execute(g_stmt)).scalars().first():
+                    is_authorized = True
+
+            if not is_authorized:
+                # Check active connection
+                c_stmt = select(Connection).where(
+                    or_(
+                        and_(Connection.user_id_1 == canonical_requester, Connection.user_id_2 == canonical_target),
+                        and_(Connection.user_id_1 == canonical_target, Connection.user_id_2 == canonical_requester),
+                    )
+                )
+                if (await session.execute(c_stmt)).scalars().first():
+                    is_authorized = True
+
+            if not is_authorized:
+                # Check explicit location permission
+                p_stmt = select(LocationPermission).where(
+                    LocationPermission.owner_id == canonical_target,
+                    LocationPermission.enabled == True
+                )
+                perm = (await session.execute(p_stmt)).scalars().first()
+                if perm and perm.shared_with and (canonical_requester in perm.shared_with or requester_id in perm.shared_with):
+                    is_authorized = True
+
+            if not is_authorized:
+                raise ValueError("Unauthorized to access location for this user")
+
+            loc_stmt = select(LiveLocation).where(
+                or_(LiveLocation.user_id == canonical_target, LiveLocation.user_id == target_user_id)
+            )
+            loc = (await session.execute(loc_stmt)).scalars().first()
+            if not loc:
+                return None
+
+            from app.services.realtime_service import realtime_service
+            is_socket_connected = realtime_service.is_user_online(canonical_target) or realtime_service.is_user_online(target_user_id)
+
+            loc_dict = loc.to_dict()
+            if t_user:
+                loc_dict["name"] = t_user.name or f"{t_user.first_name} {t_user.last_name}".strip() or t_user.username or "User"
+                loc_dict["username"] = t_user.username or loc_dict["name"]
+                loc_dict["profile_picture_url"] = t_user.profile_picture_url or ""
+
+            is_expired = loc.expires_at and loc.expires_at < datetime.utcnow()
+            loc_dict["is_online"] = is_socket_connected
+            loc_dict["is_live"] = is_socket_connected and not is_expired
+            loc_dict["last_seen"] = (loc.last_seen or loc.updated_at).isoformat() if (loc.last_seen or loc.updated_at) else None
+
+            return loc_dict
 
     async def save_route_history(self, user_id: str, route_points: list):
         async with get_db_context() as session:

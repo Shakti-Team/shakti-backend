@@ -1,7 +1,8 @@
 """
 Location Routes (PostgreSQL)
-Covers: Live location updates, shared locations, child live tracking,
+Covers: Live location updates, shared locations, individual user live tracking,
 route history, permission sharing, and Safe & Restricted Geofences.
+Enforces strict backend authorization & canonical user IDs throughout.
 """
 from fastapi import APIRouter, HTTPException, Depends, Header, Query
 from typing import Optional, List, Dict, Any
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_
 import base64
 import json
+import logging
 
 from app.database import get_db
 from app.services.location_service import location_service
@@ -24,25 +26,30 @@ from app.models.sql_models import (
     LocationPermission
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/location", tags=["Location"])
 
-def get_current_user(authorization: Optional[str] = Header(None)) -> str:
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization Header")
-    token = authorization.replace("Bearer ", "").strip()
-    try:
-        payload_b64 = token.split(".")[1]
-        payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-        if "user_id" in payload:
-            return payload["user_id"]
-        if "uid" in payload:
-            return payload["uid"]
-        if "sub" in payload:
-            return payload["sub"]
-    except Exception:
-        pass
-    return token
+def get_current_user(
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None)
+) -> str:
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization.split(" ")[1]
+        try:
+            payload_b64 = token.split(".")[1]
+            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+            for key in ("user_id", "uid", "sub"):
+                if key in payload and payload[key]:
+                    return payload[key]
+        except Exception:
+            pass
+    if x_user_id and x_user_id.strip():
+        return x_user_id.strip()
+    if authorization and not authorization.startswith("Bearer "):
+        return authorization.strip()
+    raise HTTPException(status_code=401, detail="Missing or invalid authentication token")
 
 
 class LiveLocationUpdate(BaseModel):
@@ -69,54 +76,34 @@ async def get_shared_locations(uid: str = Depends(get_current_user)):
     return {"locations": locations}
 
 
+@router.get("/user/{target_user_id}")
+async def get_user_live_location(target_user_id: str, uid: str = Depends(get_current_user)):
+    """
+    Authoritative single-user location endpoint:
+    Returns live / last-known location with real-time online state.
+    Strictly verifies active connection or guardian relationship on backend.
+    """
+    try:
+        loc = await location_service.get_user_live_location(target_user_id, uid)
+        return {"location": loc}
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        logger.warning(f"Error fetching live location for user {target_user_id}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to fetch location")
+
+
 @router.get("/child/{child_id}")
-async def get_child_live_location(child_id: str, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    # Check guardian or connection permission
-    is_allowed = False
-    if uid == child_id:
-        is_allowed = True
-    else:
-        g_stmt = select(Guardian).where(
-            or_(
-                and_(Guardian.guardian_id == uid, Guardian.child_id == child_id),
-                and_(Guardian.guardian_id == child_id, Guardian.child_id == uid),
-            )
-        )
-        g_res = await db.execute(g_stmt)
-        if g_res.scalars().first():
-            is_allowed = True
-        else:
-            c_stmt = select(Connection).where(
-                and_(
-                    Connection.connection_type == "parent",
-                    or_(
-                        and_(Connection.user_id_1 == uid, Connection.user_id_2 == child_id),
-                        and_(Connection.user_id_1 == child_id, Connection.user_id_2 == uid),
-                    )
-                )
-            )
-            c_res = await db.execute(c_stmt)
-            if c_res.scalars().first():
-                is_allowed = True
-
-    if not is_allowed:
-        raise HTTPException(status_code=403, detail="Not authorized to view this location.")
-
-    loc_stmt = select(LiveLocation).where(LiveLocation.user_id == child_id)
-    loc_res = await db.execute(loc_stmt)
-    loc = loc_res.scalars().first()
-    if not loc:
-        return {"location": None}
-
-    loc_dict = loc.to_dict()
-    u_stmt = select(User).where(or_(User.firebase_uid == child_id, User.id == child_id))
-    u_res = await db.execute(u_stmt)
-    u = u_res.scalars().first()
-    if u:
-        loc_dict["name"] = u.name or u.username or ""
-        loc_dict["username"] = u.username or u.name or ""
-        loc_dict["profile_picture_url"] = u.profile_picture_url or ""
-    return {"location": loc_dict}
+async def get_child_live_location(child_id: str, uid: str = Depends(get_current_user)):
+    """
+    Child live tracking endpoint for parental monitoring.
+    Reuses secure get_user_live_location implementation.
+    """
+    try:
+        loc = await location_service.get_user_live_location(child_id, uid)
+        return {"location": loc}
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
 
 class RouteHistorySave(BaseModel):

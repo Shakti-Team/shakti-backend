@@ -25,7 +25,6 @@ from app.models.sql_models import (
     LocationPermission
 )
 from app.services.parental_service import (
-    ensure_parent_code,
     create_guardian_link,
     remove_guardian_link,
     get_guardian_relationships,
@@ -44,43 +43,13 @@ def get_current_user(authorization: Optional[str] = Header(None), x_user_id: Opt
             payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
             payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
             for key in ("user_id", "uid", "sub"):
-                if key in payload:
+                if key in payload and payload[key]:
                     return payload[key]
         except Exception:
             pass
-    if x_user_id:
-        return x_user_id
+    if x_user_id and x_user_id.strip():
+        return x_user_id.strip()
     raise HTTPException(status_code=401, detail="Unauthorized")
-
-
-# ── Parent Code ─────────────────────────────────────────────────────────────
-
-@router.get("/my-code")
-async def get_my_parent_code(uid: str = Depends(get_current_user)):
-    """Return (and lazily create) the caller's parent code."""
-    code = await ensure_parent_code(uid)
-    return {"parent_code": code}
-
-
-@router.get("/lookup/{code}")
-async def lookup_by_parent_code(code: str, db: AsyncSession = Depends(get_db)):
-    """Resolve a parent code to minimal public info."""
-    code = code.strip().upper()
-    if not code:
-        raise HTTPException(status_code=400, detail="Parent code is required.")
-    
-    clean_code = code if code.startswith("SHK-") else f"SHK-{code}"
-    
-    stmt = select(User).where(or_(User.parent_code == clean_code, User.parent_code == code))
-    res = await db.execute(stmt)
-    user = res.scalars().first()
-    if not user:
-        raise HTTPException(status_code=404, detail="No account found with this parent code.")
-    return {
-        "user_id": user.firebase_uid or user.id,
-        "name": user.name or f"{user.first_name} {user.last_name}".strip(),
-        "profile_picture_url": user.profile_picture_url or "",
-    }
 
 
 # ── Guardian Relationships ─────────────────────────────────────────────────

@@ -180,16 +180,6 @@ async def get_my_profile(
     Returns the authoritative Shakti profile from PostgreSQL.
     Flutter uses this to decide whether to skip onboarding or show setup.
     """
-    # Ensure parent_code exists
-    if not user.parent_code:
-        try:
-            from app.services.parental_service import ensure_parent_code
-            code = await ensure_parent_code(user.firebase_uid or user.id)
-            user.parent_code = code
-            await db.commit()
-        except Exception:
-            pass
-
     return user.to_dict()
 
 

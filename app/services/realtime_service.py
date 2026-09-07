@@ -1,19 +1,23 @@
 import json
 import logging
-from typing import Dict, List
+import asyncio
+from typing import Dict, List, Optional
 from fastapi import WebSocket
 from datetime import datetime
 from sqlalchemy import select, or_
 
 from app.database import get_db_context
-from app.models.sql_models import ChatMessage, Guardian, Notification
+from app.models.sql_models import ChatMessage, Guardian, Connection, Notification, LiveLocation, User
 
 logger = logging.getLogger(__name__)
 
 class RealtimeService:
     def __init__(self):
-        # Maps user_id -> List[WebSocket]
+        # Maps canonical user_id -> List[WebSocket]
         self.active_connections: Dict[str, List[WebSocket]] = {}
+
+    def is_user_online(self, user_id: str) -> bool:
+        return user_id in self.active_connections and len(self.active_connections[user_id]) > 0
 
     async def connect(self, user_id: str, websocket: WebSocket):
         await websocket.accept()
@@ -22,13 +26,38 @@ class RealtimeService:
         self.active_connections[user_id].append(websocket)
         logger.info(f"User {user_id} connected via WebSocket. Active sessions: {len(self.active_connections[user_id])}")
 
+        # Broadcast online presence to authorized connections
+        asyncio.create_task(self._notify_presence_change(user_id, is_online=True))
+
     def disconnect(self, user_id: str, websocket: WebSocket):
         if user_id in self.active_connections:
             if websocket in self.active_connections[user_id]:
                 self.active_connections[user_id].remove(websocket)
             if len(self.active_connections[user_id]) == 0:
                 del self.active_connections[user_id]
-        logger.info(f"User {user_id} disconnected from WebSocket.")
+                logger.info(f"User {user_id} completely disconnected from WebSocket.")
+                # Broadcast offline presence
+                asyncio.create_task(self._notify_presence_change(user_id, is_online=False))
+
+    async def _notify_presence_change(self, user_id: str, is_online: bool):
+        try:
+            from app.services.location_service import location_service
+            receivers = await location_service.get_authorized_receivers(user_id)
+            if not receivers:
+                return
+
+            now_iso = datetime.utcnow().isoformat()
+            presence_msg = {
+                "type": "user_status",
+                "user_id": user_id,
+                "is_online": is_online,
+                "last_seen": now_iso,
+                "timestamp": now_iso
+            }
+            for r_id in receivers:
+                await self.send_personal_message(r_id, presence_msg)
+        except Exception as e:
+            logger.debug(f"Presence notification skipped/failed: {e}")
 
     async def send_personal_message(self, user_id: str, message: dict):
         if user_id in self.active_connections:
@@ -85,28 +114,42 @@ class RealtimeService:
 
                 await self.send_personal_message(receiver_id, message)
                 await self.send_personal_message(user_id, {"type": "chat_status", "msg_id": message.get("id"), "status": "sent"})
+
         elif msg_type == "location":
             lat = message.get("latitude")
             lng = message.get("longitude")
+            battery = message.get("battery", 100)
+            speed = message.get("speed")
+            accuracy = message.get("accuracy")
             
             if lat is not None and lng is not None:
                 from app.services.location_service import location_service
-                import asyncio
-                asyncio.create_task(location_service.update_live_location(user_id, lat, lng, 100))
-                
-            receivers = message.get("allowed_receivers", [])
-            guardian_ids = []
-            
-            async with get_db_context() as session:
-                stmt = select(Guardian).where(or_(Guardian.guardian_id == user_id, Guardian.child_id == user_id))
-                res = await session.execute(stmt)
-                guardians = res.scalars().all()
-                guardian_ids = [g.child_id if g.guardian_id == user_id else g.guardian_id for g in guardians]
-            
-            all_receivers = list(set(receivers + guardian_ids))
-            message["sender_id"] = user_id
-            for r_id in all_receivers:
-                await self.send_personal_message(r_id, message)
+                asyncio.create_task(
+                    location_service.update_live_location(
+                        user_id=user_id,
+                        lat=float(lat),
+                        lng=float(lng),
+                        battery=int(battery) if battery is not None else 100,
+                        speed=float(speed) if speed is not None else None,
+                        accuracy=float(accuracy) if accuracy is not None else None,
+                    )
+                )
+
+        elif msg_type == "subscribe_location":
+            target_user_id = message.get("target_user_id")
+            if target_user_id:
+                try:
+                    from app.services.location_service import location_service
+                    loc = await location_service.get_user_live_location(target_user_id, user_id)
+                    if loc:
+                        loc_payload = {
+                            "type": "location",
+                            **loc,
+                        }
+                        await self.send_personal_message(user_id, loc_payload)
+                except Exception as e:
+                    logger.debug(f"Subscribe location error: {e}")
+
         elif msg_type == "ping":
             await self.send_personal_message(user_id, {"type": "pong"})
 

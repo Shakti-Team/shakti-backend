@@ -51,9 +51,11 @@ class User(Base):
 
     def to_dict(self) -> Dict[str, Any]:
         contacts = self.emergency_contacts or []
+        canonical_id = self.firebase_uid or self.id
         return {
-            "_id": self.id,
-            "id": self.id,
+            "_id": canonical_id,
+            "id": canonical_id,
+            "user_id": canonical_id,
             "firebase_uid": self.firebase_uid,
             "email": self.email or "",
             "username": self.username or "",
@@ -70,7 +72,6 @@ class User(Base):
             "city_id": self.city_id or "",
             "city_name": self.city_name or "",
             "preferred_language": self.preferred_language or "en",
-            "parent_code": self.parent_code or "",
             "status": self.status or "active",
             "last_login_at": self.last_login_at.isoformat() if self.last_login_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
@@ -104,7 +105,6 @@ class ConnectionRequest(Base):
     to_user_id = Column(String(128), index=True, nullable=False)
     connection_type = Column(String(32), default="friend")
     status = Column(String(32), default="pending")  # 'pending', 'accepted', 'rejected'
-    pairing_code = Column(String(32), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -116,7 +116,6 @@ class ConnectionRequest(Base):
             "to_user_id": self.to_user_id,
             "connection_type": self.connection_type,
             "status": self.status,
-            "pairing_code": self.pairing_code,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -293,6 +292,7 @@ class LiveLocation(Base):
     accuracy = Column(Float, nullable=True)
     is_live = Column(Boolean, default=True)
     expires_at = Column(DateTime, nullable=True)
+    last_seen = Column(DateTime, default=datetime.utcnow, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -305,8 +305,9 @@ class LiveLocation(Base):
             "battery": self.battery,
             "speed": self.speed,
             "accuracy": self.accuracy,
-            "is_live": self.is_live,
+            "is_live": bool(self.is_live),
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "last_seen": (self.last_seen or self.updated_at).isoformat() if (self.last_seen or self.updated_at) else None,
             "timestamp": self.updated_at.isoformat() if self.updated_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
