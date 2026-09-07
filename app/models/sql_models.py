@@ -28,6 +28,7 @@ class User(Base):
 
     id = Column(String(64), primary_key=True, default=generate_uuid)
     firebase_uid = Column(String(128), unique=True, index=True, nullable=True)
+    email = Column(String(255), index=True, nullable=True)
     username = Column(String(128), unique=True, index=True, nullable=True)
     name = Column(String(255), default="")
     first_name = Column(String(128), default="")
@@ -35,27 +36,43 @@ class User(Base):
     gender = Column(String(32), default="Prefer not to say")
     profile_picture_url = Column(Text, default="")
     is_profile_complete = Column(Boolean, default=False)
+    profile_completed_at = Column(DateTime, nullable=True)
+    is_voice_setup_complete = Column(Boolean, default=False)
+    city_id = Column(String(64), nullable=True)
+    city_name = Column(String(128), default="")
+    preferred_language = Column(String(32), default="en")
     parent_code = Column(String(32), index=True, nullable=True)
+    status = Column(String(32), default="active")
     fcm_tokens = Column(JSON, default=list)
     emergency_contacts = Column(JSON, default=list)
+    last_login_at = Column(DateTime, default=datetime.utcnow)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     def to_dict(self) -> Dict[str, Any]:
+        contacts = self.emergency_contacts or []
         return {
             "_id": self.id,
             "id": self.id,
             "firebase_uid": self.firebase_uid,
-            "username": self.username,
+            "email": self.email or "",
+            "username": self.username or "",
             "name": self.name or f"{self.first_name} {self.last_name}".strip(),
-            "first_name": self.first_name,
-            "last_name": self.last_name,
-            "gender": self.gender,
-            "profile_picture_url": self.profile_picture_url,
-            "is_profile_complete": self.is_profile_complete,
-            "parent_code": self.parent_code,
-            "fcm_tokens": self.fcm_tokens or [],
-            "emergency_contacts": self.emergency_contacts or [],
+            "first_name": self.first_name or "",
+            "last_name": self.last_name or "",
+            "gender": self.gender or "Prefer not to say",
+            "profile_picture_url": self.profile_picture_url or "",
+            "is_profile_complete": bool(self.is_profile_complete),
+            "profile_completed_at": self.profile_completed_at.isoformat() if self.profile_completed_at else None,
+            "is_voice_setup_complete": bool(self.is_voice_setup_complete),
+            "has_emergency_contacts": len(contacts) >= 2,
+            "emergency_contacts": contacts,
+            "city_id": self.city_id or "",
+            "city_name": self.city_name or "",
+            "preferred_language": self.preferred_language or "en",
+            "parent_code": self.parent_code or "",
+            "status": self.status or "active",
+            "last_login_at": self.last_login_at.isoformat() if self.last_login_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -447,34 +464,116 @@ class Evidence(Base):
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
+class City(Base):
+    __tablename__ = "cities"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    name = Column(String(128), unique=True, index=True, nullable=False)
+    state = Column(String(128), default="Maharashtra")
+    country = Column(String(64), default="India")
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "state": self.state,
+            "country": self.country,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "is_active": self.is_active,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
 class CommunityPost(Base):
     __tablename__ = "community_posts"
 
     id = Column(String(64), primary_key=True, default=generate_uuid)
     user_id = Column(String(128), index=True, nullable=False)
+    city_id = Column(String(64), index=True, nullable=True)
+    city_name = Column(String(128), index=True, default="Nanded")
     author_name = Column(String(255), default="")
     author_avatar = Column(Text, nullable=True)
+    author_role = Column(String(128), nullable=True)
+    approximate_area = Column(String(128), default="")
     content = Column(Text, nullable=False)
-    post_type = Column(String(64), default="general")
+    post_type = Column(String(64), default="Safe Spots & Cafes")  # category
+    media_url = Column(Text, nullable=True)
+    media_type = Column(String(32), default="image")
+    image_urls = Column(JSON, default=list)
+    tags = Column(JSON, default=list)
+    is_anonymous = Column(Boolean, default=False)
+    duration_hours = Column(Integer, default=24)
+    expires_at = Column(DateTime, index=True, nullable=True)
     likes = Column(Integer, default=0)
-    liked_by = Column(JSON, default=list)
     comments_count = Column(Integer, default=0)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    shares_count = Column(Integer, default=0)
+    saves_count = Column(Integer, default=0)
+    status = Column(String(32), default="active")  # 'active', 'under_review', 'hidden', 'removed'
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, current_user_id: Optional[str] = None) -> Dict[str, Any]:
+        is_anon = bool(self.is_anonymous)
         return {
             "_id": self.id,
             "id": self.id,
-            "user_id": self.user_id,
-            "author_name": self.author_name,
-            "author_avatar": self.author_avatar,
+            "user_id": "anonymous_sister" if is_anon else self.user_id,
+            "author_id": "anonymous_sister" if is_anon else self.user_id,
+            "author_name": "Anonymous Sister" if is_anon else (self.author_name or "Sister"),
+            "author_avatar": "" if is_anon else (self.author_avatar or ""),
+            "author_role": "Protected Sister" if is_anon else (self.author_role or "Verified Sister"),
+            "approximate_area": self.approximate_area or self.city_name or "Nearby",
+            "city": self.city_name or "Nanded",
+            "city_id": self.city_id,
+            "category": self.post_type,
             "content": self.content,
-            "post_type": self.post_type,
-            "likes": self.likes,
-            "liked_by": self.liked_by or [],
-            "comments_count": self.comments_count,
+            "media_url": self.media_url,
+            "media_type": self.media_type,
+            "image_url": self.media_url,
+            "image_urls": self.image_urls or ([self.media_url] if self.media_url else []),
+            "tags": self.tags or [],
+            "anonymous": is_anon,
+            "is_anonymous": is_anon,
+            "duration_hours": self.duration_hours,
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "likes": self.likes or 0,
+            "comments": self.comments_count or 0,
+            "comments_count": self.comments_count or 0,
+            "shares_count": self.shares_count or 0,
+            "saves_count": self.saves_count or 0,
+            "status": self.status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+
+class PostLike(Base):
+    __tablename__ = "post_likes"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    post_id = Column(String(64), index=True, nullable=False)
+    user_id = Column(String(128), index=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class SavedPost(Base):
+    __tablename__ = "saved_posts"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    post_id = Column(String(64), index=True, nullable=False)
+    user_id = Column(String(128), index=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class CommunityRepost(Base):
+    __tablename__ = "community_reposts"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    post_id = Column(String(64), index=True, nullable=False)
+    user_id = Column(String(128), index=True, nullable=False)
+    city_id = Column(String(64), index=True, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 class CommunityComment(Base):
     __tablename__ = "community_comments"
@@ -482,22 +581,161 @@ class CommunityComment(Base):
     id = Column(String(64), primary_key=True, default=generate_uuid)
     post_id = Column(String(64), index=True, nullable=False)
     user_id = Column(String(128), index=True, nullable=False)
+    parent_comment_id = Column(String(64), index=True, nullable=True)
     author_name = Column(String(255), default="")
     author_avatar = Column(Text, nullable=True)
     content = Column(Text, nullable=False)
+    is_anonymous = Column(Boolean, default=False)
+    status = Column(String(32), default="active")  # 'active', 'hidden', 'deleted'
     created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     def to_dict(self) -> Dict[str, Any]:
+        is_anon = bool(self.is_anonymous)
         return {
             "_id": self.id,
             "id": self.id,
             "post_id": self.post_id,
-            "user_id": self.user_id,
-            "author_name": self.author_name,
-            "author_avatar": self.author_avatar,
+            "parent_comment_id": self.parent_comment_id,
+            "user_id": "anonymous_sister" if is_anon else self.user_id,
+            "author_id": "anonymous_sister" if is_anon else self.user_id,
+            "author_name": "Anonymous Sister" if is_anon else (self.author_name or "Sister"),
+            "author": "Anonymous Sister" if is_anon else (self.author_name or "Sister"),
+            "author_avatar": "" if is_anon else (self.author_avatar or ""),
             "content": self.content,
+            "text": self.content,
+            "is_anonymous": is_anon,
+            "status": self.status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+class CommunityJob(Base):
+    __tablename__ = "community_jobs"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    title = Column(String(255), nullable=False)
+    company = Column(String(255), nullable=False)
+    salary = Column(String(128), default="Negotiable")
+    description = Column(Text, default="")
+    location = Column(String(255), default="")
+    city_name = Column(String(128), index=True, default="Nanded")
+    category = Column(String(64), default="Gigs & Jobs")
+    apply_url = Column(Text, nullable=True)
+    contact_email = Column(String(128), nullable=True)
+    status = Column(String(32), default="active")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "company": self.company,
+            "salary": self.salary,
+            "description": self.description,
+            "distance": self.location or f"{self.city_name}, Nearby",
+            "location": self.location,
+            "city": self.city_name,
+            "category": self.category,
+            "apply_url": self.apply_url,
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class CommunityEvent(Base):
+    __tablename__ = "community_events"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    title = Column(String(255), nullable=False)
+    description = Column(Text, default="")
+    organizer = Column(String(255), default="Shakti Community")
+    location = Column(String(255), default="")
+    city_name = Column(String(128), index=True, default="Nanded")
+    date_str = Column(String(64), default="Upcoming")
+    time_str = Column(String(64), default="10:00 AM")
+    registration_url = Column(Text, nullable=True)
+    category = Column(String(64), default="Events & Meetups")
+    status = Column(String(32), default="active")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "description": self.description,
+            "organizer": self.organizer,
+            "location": self.location or self.city_name,
+            "city": self.city_name,
+            "date": self.date_str,
+            "time": self.time_str,
+            "registration_url": self.registration_url,
+            "category": self.category,
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class CommunityPromo(Base):
+    __tablename__ = "community_promos"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    tag = Column(String(64), default="COMMUNITY SPOTLIGHT")
+    title = Column(String(255), nullable=False)
+    subtitle = Column(Text, default="")
+    cta_text = Column(String(64), default="Explore")
+    badge_color = Column(String(32), default="#E11D48")
+    gradient_colors = Column(JSON, default=lambda: ["#FFF1F5", "#FFE4EC"])
+    action_type = Column(String(64), default="internal")
+    action_value = Column(String(255), default="")
+    image_url = Column(Text, nullable=True)
+    company_name = Column(String(255), nullable=True)
+    city_name = Column(String(128), index=True, nullable=True)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "tag": self.tag,
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "cta_text": self.cta_text,
+            "badge_color": self.badge_color,
+            "gradient_colors": self.gradient_colors or ["#FFF1F5", "#FFE4EC"],
+            "action_type": self.action_type,
+            "action_value": self.action_value,
+            "image_url": self.image_url,
+            "company_name": self.company_name,
+            "city": self.city_name,
+            "is_active": self.is_active,
+        }
+
+class PostReport(Base):
+    __tablename__ = "post_reports"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    post_id = Column(String(64), index=True, nullable=False)
+    reporter_user_id = Column(String(128), index=True, nullable=False)
+    reason = Column(String(255), default="inappropriate_content")
+    notes = Column(Text, default="")
+    status = Column(String(32), default="pending")  # 'pending', 'reviewed', 'dismissed', 'action_taken'
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class CommentReport(Base):
+    __tablename__ = "comment_reports"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    comment_id = Column(String(64), index=True, nullable=False)
+    reporter_user_id = Column(String(128), index=True, nullable=False)
+    reason = Column(String(255), default="inappropriate_content")
+    status = Column(String(32), default="pending")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class BlockedUser(Base):
+    __tablename__ = "blocked_users"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), index=True, nullable=False)
+    blocked_user_id = Column(String(128), index=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 class TravelTogether(Base):
     __tablename__ = "travel_together"

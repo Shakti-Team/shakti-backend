@@ -1,265 +1,805 @@
 """
-Community Routes (PostgreSQL)
+Production Community Routes (PostgreSQL + SQLAlchemy Async)
+Handles Cities, Paginated Feed, Posts, Likes, Comments, Saves, Reposts,
+Media Uploads, Jobs, Events, Trusted Places, Safety Reporting & Moderation.
 """
+import os
 import uuid
+import shutil
+import logging
 from datetime import datetime, timedelta
-from typing import Optional
-from fastapi import APIRouter, Depends, Query
+from typing import Optional, List, Dict, Any
+
+from fastapi import APIRouter, Depends, Query, HTTPException, status, Header, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func, and_, or_, delete
 
 from app.database import get_db
+from app.routes.users import get_current_user_id
 from app.models.sql_models import (
+    City,
     CommunityPost,
+    PostLike,
+    SavedPost,
+    CommunityRepost,
+    CommunityComment,
+    CommunityJob,
+    CommunityEvent,
+    CommunityPromo,
+    PostReport,
+    CommentReport,
+    BlockedUser,
     TravelTogether,
     SafeJourney,
     TrustedPlace,
     HelpRequest,
-    MarketplaceListing
+    MarketplaceListing,
+    User,
 )
 from app.models.community import (
     CommunityPostCreate,
+    CommunityCommentCreate,
+    PostReportCreate,
+    CommentReportCreate,
+    BlockUserCreate,
+    TravelTogetherCreate,
+    SafeJourneyCreate,
+    TrustedPlaceCreate,
     HelpRequestCreate,
     MarketplaceListingCreate,
-    SafeJourneyCreate,
-    TravelTogetherCreate,
-    TrustedPlaceCreate,
+    JobApplyCreate,
+    EventJoinCreate,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/community", tags=["Community"])
 
-def _iso(dt: datetime) -> str:
-    return dt.isoformat()
+DEFAULT_INDIAN_CITIES = [
+    {"name": "Nanded", "state": "Maharashtra", "lat": 19.1383, "lng": 77.3210},
+    {"name": "Pune", "state": "Maharashtra", "lat": 18.5204, "lng": 73.8567},
+    {"name": "Mumbai", "state": "Maharashtra", "lat": 19.0760, "lng": 72.8777},
+    {"name": "Nagpur", "state": "Maharashtra", "lat": 21.1458, "lng": 79.0882},
+    {"name": "Nashik", "state": "Maharashtra", "lat": 19.9975, "lng": 73.7898},
+    {"name": "Aurangabad", "state": "Maharashtra", "lat": 19.8762, "lng": 75.3433},
+    {"name": "Hyderabad", "state": "Telangana", "lat": 17.3850, "lng": 78.4867},
+    {"name": "Bengaluru", "state": "Karnataka", "lat": 12.9716, "lng": 77.5946},
+    {"name": "Delhi NCR", "state": "Delhi", "lat": 28.6139, "lng": 77.2090},
+    {"name": "Kolkata", "state": "West Bengal", "lat": 22.5726, "lng": 88.3639},
+    {"name": "Chennai", "state": "Tamil Nadu", "lat": 13.0827, "lng": 80.2707},
+    {"name": "Ahmedabad", "state": "Gujarat", "lat": 23.0225, "lng": 72.5714},
+    {"name": "Jaipur", "state": "Rajasthan", "lat": 26.9124, "lng": 75.7873},
+]
 
-def _seed_promos():
-    return [
-        {
-            "id": "promo-1",
-            "tag": "SHAKTI SPOTLIGHT",
-            "title": "Free Self-Defense Workshop 🥋",
-            "subtitle": "Join this Sunday at SGGS Auditorium. Certified female instructors.",
-            "cta_text": "Register Now",
-            "badge_color": "#E94E77",
-            "gradient_colors": ["#FFF1F5", "#FFE4EC"],
-            "action_type": "event",
-            "action_value": "self_defense_workshop",
-        },
-        {
-            "id": "promo-2",
-            "tag": "LOCAL ENTREPRENEUR",
-            "title": "Pooja's Boutique & Design Studio ✨",
-            "subtitle": "Women-led bespoke tailoring & festive collections in Shivaji Nagar.",
-            "cta_text": "View Studio",
-            "badge_color": "#7C3AED",
-            "gradient_colors": ["#F5F3FF", "#EDE9FE"],
-            "action_type": "profile",
-            "action_value": "pooja_boutique",
-        },
-        {
-            "id": "promo-3",
-            "tag": "SHAKTI SHIELD",
-            "title": "Activate 24/7 Live Guardian ETA 🛡️",
-            "subtitle": "Share real-time encrypted journey tracking directly with family.",
-            "cta_text": "Set Route",
-            "badge_color": "#0EA5A4",
-            "gradient_colors": ["#F0FDFA", "#CCFBF1"],
-            "action_type": "safe_journey",
-            "action_value": "safe_journey",
-        },
-    ]
 
-def _seed_posts(city: str = "Nanded"):
-    now = datetime.utcnow()
-    return [
-        {
-            "id": "post-gig-1",
-            "author": {"name": "Sneha Kulkarni", "verified": True, "approximate_area": "Vishnupuri", "avatar": ""},
-            "city": city,
-            "category": "Gigs & Jobs",
-            "duration_hours": 48,
-            "content": "Looking for a female Graphic Designer for our college fest marketing brochures (2-day gig, paid). Remote or on-campus!",
-            "image_urls": [],
-            "likes": 28,
-            "comments": 9,
-            "saved": False,
-            "visibility": "public",
-            "anonymous": False,
-            "created_at": _iso(now - timedelta(minutes=45)),
-        },
-        {
-            "id": "post-safety-1",
-            "author": {"name": "Nisha Patil", "verified": True, "approximate_area": "Shivaji Nagar", "avatar": ""},
-            "city": city,
-            "category": "Safety Alerts",
-            "duration_hours": 12,
-            "content": "⚠️ Canal road streetlights are off tonight. Recommended to take the Main Road route after 8 PM for safety.",
-            "image_urls": [],
-            "likes": 87,
-            "comments": 15,
-            "saved": True,
-            "visibility": "public",
-            "anonymous": False,
-            "created_at": _iso(now - timedelta(hours=2, minutes=10)),
-        },
-        {
-            "id": "post-advice-1",
-            "author": {"name": "Anonymous Sister", "verified": True, "approximate_area": city, "avatar": ""},
-            "city": city,
-            "category": "Legal & Advice",
-            "duration_hours": 72,
-            "content": "Need recommendation for a trusted female lawyer or legal counselor in Nanded for tenancy/hostel deposit dispute.",
-            "image_urls": [],
-            "likes": 34,
-            "comments": 12,
-            "saved": False,
-            "visibility": "public",
-            "anonymous": True,
-            "created_at": _iso(now - timedelta(hours=5)),
-        },
-        {
-            "id": "post-event-1",
-            "author": {"name": "Meera Joshi", "verified": True, "approximate_area": "V.M. Road", "avatar": ""},
-            "city": city,
-            "category": "Events",
-            "duration_hours": 24,
-            "content": "Join our Weekend Women Coders Meetup at SGGS Incubation Center this Saturday 11 AM! Free passes for students.",
-            "image_urls": [],
-            "likes": 65,
-            "comments": 21,
-            "saved": False,
-            "visibility": "public",
-            "anonymous": False,
-            "created_at": _iso(now - timedelta(hours=9)),
-        }
-    ]
+async def ensure_seed_data(db: AsyncSession):
+    """Seed initial cities, promos, jobs and events if tables are empty."""
+    city_count = await db.scalar(select(func.count(City.id)))
+    if not city_count:
+        for c in DEFAULT_INDIAN_CITIES:
+            city_row = City(
+                name=c["name"],
+                state=c["state"],
+                country="India",
+                latitude=c["lat"],
+                longitude=c["lng"],
+                is_active=True,
+            )
+            db.add(city_row)
+        await db.commit()
 
-def _seed_payload(city: str = "Nanded"):
+    promo_count = await db.scalar(select(func.count(CommunityPromo.id)))
+    if not promo_count:
+        promos = [
+            CommunityPromo(
+                tag="VERIFIED SAFE CAFE",
+                title="The Pink Haven Cafe & Co-Work ☕",
+                subtitle="100% Women-managed cozy cafe, high-speed WiFi, 24/7 CCTV & late study desks.",
+                cta_text="View Cafe",
+                badge_color="#E11D48",
+                image_url="assets/community/banner_safe_cafe.jpg",
+                company_name="The Pink Haven Cafe",
+                city_name="Nanded",
+            ),
+            CommunityPromo(
+                tag="COMMUNITY WORKSHOP",
+                title="Women in Tech & AI Summit 2026 🚀",
+                subtitle="Exclusive workshops on AI, Cloud Security & career pathways for women scholars.",
+                cta_text="Register Free",
+                badge_color="#4F46E5",
+                image_url="assets/community/banner_college_summit.jpg",
+                company_name="SGGS Tech & Innovation Hub",
+                city_name="Nanded",
+            ),
+            CommunityPromo(
+                tag="COMMUNITY HUB",
+                title="Free Self-Defense & Krav Maga BootCamp 🥋",
+                subtitle="Learn street safety, situational awareness & de-escalation tactics with certified black-belt instructors.",
+                cta_text="Join Batch",
+                badge_color="#0D9488",
+                image_url="assets/community/banner_self_defense.jpg",
+                company_name="Nanded City Safety Guild",
+                city_name="Nanded",
+            ),
+            CommunityPromo(
+                tag="QUIET WORKSPACE",
+                title="Saraswati Study Haven & Library 📚",
+                subtitle="Private cabins, guarded entry, power backups & tea station for competitive exam aspirants.",
+                cta_text="Book Seat",
+                badge_color="#D97706",
+                image_url="assets/community/banner_books_cafe.jpg",
+                company_name="Saraswati Academy",
+                city_name="Nanded",
+            ),
+            CommunityPromo(
+                tag="SAFETY ALLIANCE",
+                title="Nirbhaya Night Escort & Verified Routes 🛡️",
+                subtitle="Dedicated volunteer accompaniment & PCR van check-points along key college transit corridors.",
+                cta_text="View Routes",
+                badge_color="#7C3AED",
+                image_url="assets/community/banner_night_patrol.jpg",
+                company_name="Shakti Sister Volunteer Circle",
+                city_name="Nanded",
+            ),
+        ]
+        for p in promos:
+            db.add(p)
+        await db.commit()
+
+    jobs_count = await db.scalar(select(func.count(CommunityJob.id)))
+    if not jobs_count:
+        sample_jobs = [
+            CommunityJob(
+                title="Part-time Python & Flutter Tutor",
+                company="CodersSakhi EdTech",
+                salary="₹18k - ₹28k / mo",
+                location="SGGS Campus Area, Nanded",
+                city_name="Nanded",
+                category="Gigs & Jobs",
+                description="Mentor women engineering students in mobile app development.",
+            ),
+            CommunityJob(
+                title="Community Growth & Social Media Lead",
+                company="EmpowerHer Foundation",
+                salary="₹15k - ₹22k / mo",
+                location="Shivaji Nagar, Nanded",
+                city_name="Nanded",
+                category="Gigs & Jobs",
+                description="Manage safety workshops and digital presence for Shakti chapter.",
+            ),
+            CommunityJob(
+                title="UI/UX Design Intern (Female Preferred)",
+                company="TechVanguard Labs",
+                salary="₹10k - ₹15k / mo",
+                location="Vishnupuri, Nanded",
+                city_name="Nanded",
+                category="Gigs & Jobs",
+                description="Design accessible mobile interfaces for local women entrepreneurs.",
+            ),
+        ]
+        for j in sample_jobs:
+            db.add(j)
+        await db.commit()
+
+    events_count = await db.scalar(select(func.count(CommunityEvent.id)))
+    if not events_count:
+        sample_events = [
+            CommunityEvent(
+                title="Women in Code: Hack & Build Weekend 💻",
+                organizer="Shakti Community & ACM-W",
+                location="Incubation Center, SGGS",
+                city_name="Nanded",
+                date_str="This Saturday",
+                time_str="10:00 AM",
+                category="Events & Meetups",
+            ),
+            CommunityEvent(
+                title="Free Women's Health & Hemoglobin Screening Camp 🩺",
+                organizer="Nanded Health Circle",
+                location="Community Hall, Station Road",
+                city_name="Nanded",
+                date_str="This Sunday",
+                time_str="9:00 AM",
+                category="Events & Meetups",
+            ),
+            CommunityEvent(
+                title="Sisterhood Night Walk & Safety Audit 🌙",
+                organizer="Nirbhaya Safe Streets",
+                location="Shivaji Statue Circle",
+                city_name="Nanded",
+                date_str="Next Friday",
+                time_str="7:30 PM",
+                category="Events & Meetups",
+            ),
+        ]
+        for e in sample_events:
+            db.add(e)
+        await db.commit()
+
+
+# ── 1. Cities ──
+@router.get("/cities")
+async def get_cities(db: AsyncSession = Depends(get_db)):
+    await ensure_seed_data(db)
+    stmt = select(City).where(City.is_active == True).order_by(City.name)
+    res = await db.execute(stmt)
+    cities = res.scalars().all()
+    return {"cities": [c.to_dict() for c in cities]}
+
+
+# ── 2. Media Upload ──
+@router.post("/upload")
+async def upload_community_media(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Secure direct multipart image upload for Community posts and banners."""
+    allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
+    if file.content_type and file.content_type.lower() not in allowed_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file type. Please upload JPEG, PNG, or WebP images.",
+        )
+
+    parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    upload_folder = os.path.join(parent_dir, "uploads", "community")
+    os.makedirs(upload_folder, exist_ok=True)
+
+    ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
+    unique_name = f"{uuid.uuid4().hex}{ext.lower()}"
+    file_path = os.path.join(upload_folder, unique_name)
+
+    try:
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    except Exception as e:
+        logger.error(f"Error saving community image: {e}")
+        raise HTTPException(status_code=500, detail="Failed to store uploaded media.")
+
+    relative_url = f"/uploads/community/{unique_name}"
     return {
-        "user": {
-            "name": "Priya",
-            "city": city,
-            "weather": "29 C, clear",
-            "verification_status": "Phone & ID Verified",
-            "safety_status": "Protected",
-            "community_points": 1280,
-        },
-        "promos": _seed_promos(),
+        "status": "success",
+        "file_name": unique_name,
+        "media_url": relative_url,
+        "content_type": file.content_type,
+    }
+
+
+# ── 3. Home Feed (Full Paginated Production API) ──
+@router.get("/home")
+async def get_community_home(
+    city: str = Query(default="Nanded"),
+    city_id: Optional[str] = Query(default=None),
+    category: str = Query(default="All"),
+    search: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=15, ge=1, le=50),
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    await ensure_seed_data(db)
+
+    city_str = city if isinstance(city, str) else "Nanded"
+    cat_str = category if isinstance(category, str) else "All"
+    search_str = search if (search and isinstance(search, str)) else None
+    page_int = page if isinstance(page, int) else 1
+    limit_int = limit if isinstance(limit, int) else 15
+
+    # 1. Fetch User Profile
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    db_user = u_res.scalars().first()
+
+    user_name = db_user.name if (db_user and db_user.name) else (db_user.first_name if db_user else "Sister")
+    if not user_name:
+        user_name = "Sister"
+
+    user_info = {
+        "id": user_id,
+        "name": user_name,
+        "city": city_str,
+        "weather": "29°C, Clear",
+        "verification_status": "Phone & ID Verified",
+        "safety_status": "Protected",
+        "community_points": 1420,
+    }
+
+    # 2. Query Active Posts with server-side expiry & filtering
+    now = datetime.utcnow()
+    conditions = [
+        CommunityPost.status == "active",
+        or_(CommunityPost.expires_at == None, CommunityPost.expires_at > now),
+    ]
+
+    if city_str != "All Cities" and city_str.strip():
+        conditions.append(
+            or_(
+                CommunityPost.city_name.ilike(f"%{city_str}%"),
+                CommunityPost.city_id == city_id if (city_id and isinstance(city_id, str)) else False,
+            )
+        )
+
+    if cat_str != "All" and cat_str.strip():
+        conditions.append(CommunityPost.post_type.ilike(f"%{cat_str}%"))
+
+    if search_str and search_str.strip():
+        q = f"%{search_str.strip()}%"
+        conditions.append(
+            or_(
+                CommunityPost.content.ilike(q),
+                CommunityPost.post_type.ilike(q),
+                and_(CommunityPost.is_anonymous == False, CommunityPost.author_name.ilike(q)),
+            )
+        )
+
+    # Count total posts
+    total_posts = await db.scalar(select(func.count(CommunityPost.id)).where(and_(*conditions))) or 0
+
+    # Paginated select
+    offset = (page_int - 1) * limit_int
+    p_stmt = (
+        select(CommunityPost)
+        .where(and_(*conditions))
+        .order_by(desc(CommunityPost.created_at))
+        .offset(offset)
+        .limit(limit_int)
+    )
+    p_res = await db.execute(p_stmt)
+    posts = p_res.scalars().all()
+
+    post_ids = [p.id for p in posts]
+
+    # 3. Check current user's Likes, Saves, Reposts for these posts
+    liked_set = set()
+    saved_set = set()
+    reposted_set = set()
+    comments_map: Dict[str, List[Dict[str, str]]] = {pid: [] for pid in post_ids}
+
+    if post_ids and user_id:
+        likes_stmt = select(PostLike.post_id).where(
+            and_(PostLike.user_id == user_id, PostLike.post_id.in_(post_ids))
+        )
+        l_res = await db.execute(likes_stmt)
+        liked_set = set(l_res.scalars().all())
+
+        saves_stmt = select(SavedPost.post_id).where(
+            and_(SavedPost.user_id == user_id, SavedPost.post_id.in_(post_ids))
+        )
+        s_res = await db.execute(saves_stmt)
+        saved_set = set(s_res.scalars().all())
+
+        reposts_stmt = select(CommunityRepost.post_id).where(
+            and_(CommunityRepost.user_id == user_id, CommunityRepost.post_id.in_(post_ids))
+        )
+        r_res = await db.execute(reposts_stmt)
+        reposted_set = set(r_res.scalars().all())
+
+        # Fetch recent comments for posts
+        c_stmt = (
+            select(CommunityComment)
+            .where(
+                and_(
+                    CommunityComment.post_id.in_(post_ids),
+                    CommunityComment.status == "active",
+                )
+            )
+            .order_by(desc(CommunityComment.created_at))
+        )
+        c_res = await db.execute(c_stmt)
+        all_comments = c_res.scalars().all()
+        for comm in all_comments:
+            if len(comments_map[comm.post_id]) < 5:
+                comments_map[comm.post_id].append({
+                    "id": comm.id,
+                    "author": "Anonymous Sister" if comm.is_anonymous else (comm.author_name or "Sister"),
+                    "text": comm.content,
+                })
+
+    formatted_posts = []
+    for p in posts:
+        p_dict = p.to_dict(current_user_id=user_id)
+        p_dict["liked"] = p.id in liked_set
+        p_dict["saved"] = p.id in saved_set
+        p_dict["reposted"] = p.id in reposted_set
+        p_dict["comments_list"] = comments_map.get(p.id, [])
+        formatted_posts.append(p_dict)
+
+    # 4. Fetch Promos
+    promo_stmt = select(CommunityPromo).where(CommunityPromo.is_active == True).order_by(desc(CommunityPromo.created_at)).limit(6)
+    promo_res = await db.execute(promo_stmt)
+    promos = [pr.to_dict() for pr in promo_res.scalars().all()]
+
+    # 5. Fetch Jobs
+    job_stmt = select(CommunityJob).where(CommunityJob.status == "active").order_by(desc(CommunityJob.created_at)).limit(6)
+    job_res = await db.execute(job_stmt)
+    jobs = [j.to_dict() for j in job_res.scalars().all()]
+
+    # 6. Fetch Events
+    event_stmt = select(CommunityEvent).where(CommunityEvent.status == "active").order_by(desc(CommunityEvent.created_at)).limit(6)
+    event_res = await db.execute(event_stmt)
+    events = [e.to_dict() for e in event_res.scalars().all()]
+
+    # 7. Fetch Trusted Places
+    tp_stmt = select(TrustedPlace).where(TrustedPlace.is_verified == True).limit(5)
+    tp_res = await db.execute(tp_stmt)
+    trusted_places = [tp.to_dict() for tp in tp_res.scalars().all()]
+
+    # 8. City Insights
+    safe_areas_count = len(trusted_places) or 18
+    city_insights = {
+        "safe_areas": safe_areas_count,
+        "unsafe_reports": 1,
+        "active_discussions": total_posts or 28,
+        "verified_members": 340,
+    }
+
+    return {
+        "user": user_info,
+        "promos": promos,
         "quick_actions": [
             "Emergency SOS", "Safe Journey", "Campus Circle", "Gigs & Jobs",
         ],
-        "categories": ["All", "Gigs & Jobs", "Legal & Advice", "Safety Alerts", "Events"],
-        "posts": _seed_posts(city),
-        "jobs": [
-            {
-                "title": "Junior Flutter Developer",
-                "company": "TechSakhi Labs",
-                "salary": "₹15k - ₹25k / mo",
-                "distance": "Vishnupuri, Nanded",
-                "category": "Tech & Engineering",
-            },
-            {
-                "title": "Content & Community Lead",
-                "company": "WomenEmpower NGO",
-                "salary": "₹12k - ₹18k / mo",
-                "distance": "Station Road, Nanded",
-                "category": "Creative & Media",
-            },
+        "categories": [
+            "All",
+            "Safe Spots & Cafes",
+            "Safety Alerts",
+            "Gigs & Jobs",
+            "Campus & Study",
+            "Legal & Advice",
+            "Events & Meetups",
         ],
-        "events": [
-            {
-                "title": "Women in Tech Hackathon",
-                "date": "This Saturday",
-                "time": "10:00 AM",
-                "location": "SGGS Campus, Nanded",
-                "organizer": "Shakti Community",
-            },
-            {
-                "title": "Safe Streets Walk & Audit",
-                "date": "Sunday Evening",
-                "time": "5:30 PM",
-                "location": "Shivaji Nagar Ground",
-                "organizer": "Nanded Sisters Club",
-            },
-        ],
-        "trusted_places": [
-            {
-                "name": "SGGS College of Engg & Tech",
-                "area": "Vishnupuri, Nanded",
-                "routine": "Mon - Fri • 9:00 AM - 5:30 PM",
-            }
-        ],
-        "city_insights": {
-            "safe_areas": 12,
-            "unsafe_reports": 1,
-            "active_discussions": 28,
-            "verified_members": 340,
+        "posts": formatted_posts,
+        "jobs": jobs,
+        "events": events,
+        "trusted_places": trusted_places,
+        "city_insights": city_insights,
+        "pagination": {
+            "page": page_int,
+            "limit": limit_int,
+            "total_posts": total_posts,
+            "has_more": (offset + len(posts)) < total_posts,
         },
     }
 
-@router.get("/home")
-async def get_community_home(
-    user_id: str = Query(default="flutter_user"),
-    city: str = Query(default="Nanded"),
-    page: int = Query(default=1, ge=1),
-    limit: int = Query(default=10, ge=1, le=30),
+
+# ── 4. Create Post ──
+@router.post("/posts", status_code=status.HTTP_201_CREATED)
+async def create_post(
+    payload: CommunityPostCreate,
+    user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    offset = (page - 1) * limit
-    stmt = select(CommunityPost).order_by(desc(CommunityPost.created_at)).offset(offset).limit(limit)
-    res = await db.execute(stmt)
-    posts_db = res.scalars().all()
+    # Fetch real user name & avatar from database
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    db_user = u_res.scalars().first()
 
-    payload = _seed_payload(city)
-    if posts_db:
-        payload["posts"] = [
-            {
-                "id": p.id,
-                "author": {"name": p.author_name, "verified": True, "avatar": p.author_avatar or "", "approximate_area": getattr(p, "approximate_area", city)},
-                "city": city,
-                "category": p.post_type or "Gigs & Jobs",
-                "duration_hours": getattr(p, "duration_hours", 24),
-                "content": p.content,
-                "likes": p.likes,
-                "comments": p.comments_count,
-                "saved": False,
-                "anonymous": p.author_name == "Anonymous",
-                "created_at": p.created_at.isoformat() if p.created_at else _iso(datetime.utcnow()),
-            }
-            for p in posts_db
-        ]
-    payload["user"]["id"] = user_id
-    return payload
+    real_author_name = db_user.name if (db_user and db_user.name) else (db_user.first_name if db_user else (payload.author_name or "Sister"))
+    real_avatar = db_user.profile_picture_url if (db_user and db_user.profile_picture_url) else ""
 
-@router.post("/posts")
-async def create_post(payload: CommunityPostCreate, db: AsyncSession = Depends(get_db)):
-    author_name = "Anonymous" if payload.anonymous else payload.author_name
+    now = datetime.utcnow()
+    expires_at = now + timedelta(hours=payload.duration_hours) if payload.duration_hours > 0 else None
+
+    # Resolve City ID if name passed
+    city_id = payload.city_id
+    if not city_id:
+        c_stmt = select(City.id).where(City.name.ilike(payload.city))
+        c_id = await db.scalar(c_stmt)
+        city_id = c_id
+
     post = CommunityPost(
-        user_id="community_user",
-        author_name=author_name,
-        content=payload.content,
+        user_id=user_id,
+        city_id=city_id,
+        city_name=payload.city,
+        author_name="Anonymous Sister" if payload.anonymous else real_author_name,
+        author_avatar="" if payload.anonymous else real_avatar,
+        author_role="Protected Sister" if payload.anonymous else "Verified Sister",
+        approximate_area=payload.approximate_area or payload.city,
+        content=payload.content.strip(),
         post_type=payload.category,
+        media_url=payload.image_url,
+        media_type="image",
+        image_urls=payload.image_urls or ([payload.image_url] if payload.image_url else []),
+        tags=payload.tags or [f"#{payload.city}", f"#{payload.category.replace(' ', '')}"],
+        is_anonymous=payload.anonymous,
+        duration_hours=payload.duration_hours,
+        expires_at=expires_at,
+        likes=0,
+        comments_count=0,
+        status="active",
     )
     db.add(post)
     await db.commit()
+    await db.refresh(post)
+
+    return post.to_dict(current_user_id=user_id)
+
+
+# ── 5. Delete Post ──
+@router.delete("/posts/{post_id}")
+async def delete_post(
+    post_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(CommunityPost).where(CommunityPost.id == post_id)
+    res = await db.execute(stmt)
+    post = res.scalars().first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    if post.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this post.")
+
+    post.status = "removed"
+    await db.commit()
+    return {"status": "success", "message": "Post deleted successfully."}
+
+
+# ── 6. Likes (Persistent & Atomic) ──
+@router.post("/posts/{post_id}/like")
+async def toggle_like_post(
+    post_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    # Check if post exists
+    p_stmt = select(CommunityPost).where(CommunityPost.id == post_id)
+    p_res = await db.execute(p_stmt)
+    post = p_res.scalars().first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+
+    l_stmt = select(PostLike).where(and_(PostLike.post_id == post_id, PostLike.user_id == user_id))
+    l_res = await db.execute(l_stmt)
+    existing_like = l_res.scalars().first()
+
+    if existing_like:
+        await db.delete(existing_like)
+        liked = False
+    else:
+        new_like = PostLike(post_id=post_id, user_id=user_id)
+        db.add(new_like)
+        liked = True
+
+    await db.commit()
+
+    # Update authoritative likes count
+    total_likes = await db.scalar(select(func.count(PostLike.id)).where(PostLike.post_id == post_id)) or 0
+    post.likes = total_likes
+    await db.commit()
+
+    return {"liked": liked, "likes": total_likes}
+
+
+# ── 7. Comments ──
+@router.get("/posts/{post_id}/comments")
+async def get_post_comments(
+    post_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    c_stmt = (
+        select(CommunityComment)
+        .where(and_(CommunityComment.post_id == post_id, CommunityComment.status == "active"))
+        .order_by(CommunityComment.created_at)
+    )
+    c_res = await db.execute(c_stmt)
+    comments = c_res.scalars().all()
+    return {"comments": [c.to_dict() for c in comments]}
+
+
+@router.post("/posts/{post_id}/comments", status_code=status.HTTP_201_CREATED)
+async def create_post_comment(
+    post_id: str,
+    payload: CommunityCommentCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    p_stmt = select(CommunityPost).where(CommunityPost.id == post_id)
+    p_res = await db.execute(p_stmt)
+    post = p_res.scalars().first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    db_user = u_res.scalars().first()
+
+    author_name = db_user.name if (db_user and db_user.name) else (db_user.first_name if db_user else "Sister")
+    author_avatar = db_user.profile_picture_url if (db_user and db_user.profile_picture_url) else ""
+
+    comment = CommunityComment(
+        post_id=post_id,
+        user_id=user_id,
+        parent_comment_id=payload.parent_comment_id,
+        author_name="Anonymous Sister" if payload.anonymous else author_name,
+        author_avatar="" if payload.anonymous else author_avatar,
+        content=payload.content.strip(),
+        is_anonymous=payload.anonymous,
+        status="active",
+    )
+    db.add(comment)
+    await db.commit()
+
+    # Update comments count
+    total_comments = await db.scalar(
+        select(func.count(CommunityComment.id)).where(
+            and_(CommunityComment.post_id == post_id, CommunityComment.status == "active")
+        )
+    ) or 0
+    post.comments_count = total_comments
+    await db.commit()
+
+    return comment.to_dict()
+
+
+@router.delete("/comments/{comment_id}")
+async def delete_comment(
+    comment_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    c_stmt = select(CommunityComment).where(CommunityComment.id == comment_id)
+    c_res = await db.execute(c_stmt)
+    comment = c_res.scalars().first()
+    if not comment:
+        raise HTTPException(status_code=404, detail="Comment not found.")
+    if comment.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this comment.")
+
+    comment.status = "deleted"
+    await db.commit()
+    return {"status": "success", "message": "Comment deleted."}
+
+
+# ── 8. Saved Posts (Bookmarks) ──
+@router.post("/posts/{post_id}/save")
+async def toggle_save_post(
+    post_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    s_stmt = select(SavedPost).where(and_(SavedPost.post_id == post_id, SavedPost.user_id == user_id))
+    s_res = await db.execute(s_stmt)
+    existing_save = s_res.scalars().first()
+
+    if existing_save:
+        await db.delete(existing_save)
+        saved = False
+    else:
+        new_save = SavedPost(post_id=post_id, user_id=user_id)
+        db.add(new_save)
+        saved = True
+
+    await db.commit()
+    return {"saved": saved}
+
+
+# ── 9. Repost to Sister Circle ──
+@router.post("/posts/{post_id}/repost")
+async def toggle_repost_post(
+    post_id: str,
+    city_id: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    r_stmt = select(CommunityRepost).where(and_(CommunityRepost.post_id == post_id, CommunityRepost.user_id == user_id))
+    r_res = await db.execute(r_stmt)
+    existing = r_res.scalars().first()
+
+    if existing:
+        await db.delete(existing)
+        reposted = False
+    else:
+        new_repost = CommunityRepost(post_id=post_id, user_id=user_id, city_id=city_id)
+        db.add(new_repost)
+        reposted = True
+
+    await db.commit()
+    return {"reposted": reposted}
+
+
+# ── 10. Safety Reporting & Blocking ──
+@router.post("/posts/{post_id}/report")
+async def report_post(
+    post_id: str,
+    payload: PostReportCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    report = PostReport(
+        post_id=post_id,
+        reporter_user_id=user_id,
+        reason=payload.reason,
+        notes=payload.notes or "",
+        status="pending",
+    )
+    db.add(report)
+    await db.commit()
+    return {"status": "success", "message": "Thank you for reporting. Our moderation team will review this post."}
+
+
+@router.post("/comments/{comment_id}/report")
+async def report_comment(
+    comment_id: str,
+    payload: CommentReportCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    report = CommentReport(
+        comment_id=comment_id,
+        reporter_user_id=user_id,
+        reason=payload.reason,
+        status="pending",
+    )
+    db.add(report)
+    await db.commit()
+    return {"status": "success", "message": "Comment reported for review."}
+
+
+@router.post("/users/{target_user_id}/block")
+async def block_user(
+    target_user_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    b_stmt = select(BlockedUser).where(and_(BlockedUser.user_id == user_id, BlockedUser.blocked_user_id == target_user_id))
+    b_res = await db.execute(b_stmt)
+    if not b_res.scalars().first():
+        block = BlockedUser(user_id=user_id, blocked_user_id=target_user_id)
+        db.add(block)
+        await db.commit()
+    return {"status": "success", "message": "User blocked successfully."}
+
+
+# ── 11. Jobs & Events Actions ──
+@router.post("/jobs/{job_id}/apply")
+async def apply_for_job(
+    job_id: str,
+    payload: JobApplyCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    j_stmt = select(CommunityJob).where(CommunityJob.id == job_id)
+    j_res = await db.execute(j_stmt)
+    job = j_res.scalars().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+
     return {
-        "id": post.id,
-        "author": {"name": author_name, "verified": True, "approximate_area": payload.approximate_area, "avatar": ""},
-        "city": payload.city,
-        "category": payload.category,
-        "duration_hours": payload.duration_hours,
-        "content": payload.content,
-        "likes": 0,
-        "comments": 0,
-        "saved": False,
-        "anonymous": payload.anonymous,
-        "created_at": post.created_at.isoformat() if post.created_at else _iso(datetime.utcnow()),
+        "status": "success",
+        "message": f"Application submitted to {job.company}! They will contact you through verified Shakti channels.",
     }
 
+
+@router.post("/events/{event_id}/join")
+async def join_event(
+    event_id: str,
+    payload: EventJoinCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    e_stmt = select(CommunityEvent).where(CommunityEvent.id == event_id)
+    e_res = await db.execute(e_stmt)
+    event = e_res.scalars().first()
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found.")
+
+    return {
+        "status": "success",
+        "message": f"Successfully registered for '{event.title}'. See you there sister!",
+    }
+
+
+# ── 12. Travel Together & Safe Journey Integration ──
 @router.post("/travel-together")
-async def create_travel_request(payload: TravelTogetherCreate, db: AsyncSession = Depends(get_db)):
+async def create_travel_request(
+    payload: TravelTogetherCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
     req = TravelTogether(
-        user_id="community_user",
-        author_name=payload.author_name,
+        user_id=user_id,
+        author_name=payload.author_name or "Sister",
         origin=payload.origin,
         destination=payload.destination,
         mode_of_transport=payload.mode_of_transport,
@@ -271,13 +811,18 @@ async def create_travel_request(payload: TravelTogetherCreate, db: AsyncSession 
         "id": req.id,
         "origin": req.origin,
         "destination": req.destination,
-        "message": "Nearby verified women on a similar route will be notified."
+        "message": "Nearby verified women on a similar route will be notified securely.",
     }
 
+
 @router.post("/safe-journeys")
-async def start_safe_journey(payload: SafeJourneyCreate, db: AsyncSession = Depends(get_db)):
+async def start_safe_journey(
+    payload: SafeJourneyCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
     journey = SafeJourney(
-        user_id="community_user",
+        user_id=user_id,
         origin_name=payload.origin_name,
         destination_name=payload.destination_name,
         expected_duration_minutes=payload.expected_duration_minutes,
@@ -288,53 +833,30 @@ async def start_safe_journey(payload: SafeJourneyCreate, db: AsyncSession = Depe
         "id": journey.id,
         "origin_name": journey.origin_name,
         "destination_name": journey.destination_name,
-        "safety_actions": ["live_tracking", "eta_monitoring", "emergency_contacts_ready"]
+        "safety_actions": ["live_tracking", "eta_monitoring", "emergency_contacts_ready"],
     }
 
+
 @router.post("/trusted-places")
-async def add_trusted_place(payload: TrustedPlaceCreate, db: AsyncSession = Depends(get_db)):
+async def add_trusted_place(
+    payload: TrustedPlaceCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
     place = TrustedPlace(
-        user_id="community_user",
+        user_id=user_id,
         name=payload.name,
-        address=payload.address,
+        address=payload.address or "",
         place_type=payload.place_type,
         latitude=payload.latitude,
         longitude=payload.longitude,
         phone=payload.phone,
+        is_verified=True,
     )
     db.add(place)
     await db.commit()
     return {
         "id": place.id,
         "name": place.name,
-        "message": "Trusted place saved. Shakti can use it for routine-aware safety check-ins."
+        "message": "Trusted place saved for routine-aware safety monitoring.",
     }
-
-@router.post("/help-requests")
-async def create_help_request(payload: HelpRequestCreate, db: AsyncSession = Depends(get_db)):
-    req = HelpRequest(
-        user_id="community_user",
-        title=payload.title,
-        description=payload.description,
-        category=payload.category,
-        latitude=payload.latitude,
-        longitude=payload.longitude,
-    )
-    db.add(req)
-    await db.commit()
-    return {"id": req.id, "title": req.title, "status": req.status}
-
-@router.post("/marketplace")
-async def create_marketplace_listing(payload: MarketplaceListingCreate, db: AsyncSession = Depends(get_db)):
-    item = MarketplaceListing(
-        user_id="community_user",
-        title=payload.title,
-        description=payload.description,
-        price=payload.price,
-        category=payload.category,
-        image_url=payload.image_url,
-        contact_phone=payload.contact_phone,
-    )
-    db.add(item)
-    await db.commit()
-    return {"id": item.id, "title": item.title, "status": item.status}

@@ -61,6 +61,17 @@ class CustomNotificationRequest(BaseModel):
     data: Optional[Dict[str, Any]] = None
 
 
+class BroadcastNotificationRequest(BaseModel):
+    title: str
+    message: str
+    sender_name: Optional[str] = "🛡️ Shakti Safety Network"
+    type: Optional[str] = "campaign"  # 'campaign', 'sos', 'system', 'general'
+    priority: Optional[str] = "high"  # 'high', 'normal'
+    target_user_ids: Optional[List[str]] = None  # None or empty = all registered users
+    data: Optional[Dict[str, Any]] = None
+
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Helper Functions
 # ─────────────────────────────────────────────────────────────────────────────
@@ -524,6 +535,87 @@ async def send_custom_notification(
     await _send_fcm(payload.user_id, payload.title, payload.message, payload.data)
 
     return {"status": "success", "notification": notif.to_dict()}
+
+
+@router.post("/broadcast")
+async def broadcast_notification(
+    payload: BroadcastNotificationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Broadcast a safety campaign / announcement / system alert to:
+    - ALL registered users in the database (or a specified list of user_ids).
+    - Persists the Notification in PostgreSQL for each user.
+    - Emits real-time WebSocket & Socket.IO events to all active client devices.
+    - Sends FCM push notifications.
+    """
+    target_ids = payload.target_user_ids or []
+    if not target_ids:
+        # Fetch all registered users from DB
+        users_res = await db.execute(select(User))
+        all_users = users_res.scalars().all()
+        target_ids = [u.firebase_uid or u.id for u in all_users if (u.firebase_uid or u.id)]
+
+    if not target_ids:
+        return {"status": "error", "message": "No target users found in database."}
+
+    created_notifs = []
+    sender_name = payload.sender_name or "🛡️ Shakti Safety Network"
+    notif_data = payload.data or {}
+
+    for uid in target_ids:
+        notif = Notification(
+            user_id=uid,
+            sender_id="system_broadcast",
+            sender_name=sender_name,
+            title=payload.title,
+            message=payload.message,
+            type=payload.type or "campaign",
+            priority=payload.priority or "high",
+            data_json=notif_data,
+            is_read=False,
+        )
+        db.add(notif)
+        created_notifs.append((uid, notif))
+
+        # Real-time WebSocket personal message
+        try:
+            await realtime_service.send_personal_message(uid, {
+                "type": "custom_notification",
+                "title": payload.title,
+                "message": payload.message,
+                "sender_name": sender_name,
+                "data": notif_data,
+                "timestamp": datetime.utcnow().isoformat(),
+            })
+        except Exception as ws_err:
+            logger.warning(f"WebSocket broadcast error for {uid}: {ws_err}")
+
+        # Real-time Socket.IO emit
+        try:
+            sid = connected_users.get(uid)
+            if sid:
+                await sio.emit("chat_notification", {
+                    "type": "chat_notification",
+                    "sender_name": sender_name,
+                    "message": f"[{payload.title}] {payload.message}",
+                }, to=sid)
+        except Exception as sio_err:
+            logger.warning(f"Socket.IO broadcast error for {uid}: {sio_err}")
+
+        # FCM Push
+        await _send_fcm(uid, payload.title, payload.message, notif_data)
+
+    await db.commit()
+    logger.info(f"📢 Broadcasted '{payload.title}' to {len(target_ids)} users.")
+
+    return {
+        "status": "success",
+        "message": f"Broadcast successfully sent to {len(target_ids)} users.",
+        "recipients_count": len(target_ids),
+        "title": payload.title,
+    }
+
 
 
 @router.put("/{notification_id}/read")
