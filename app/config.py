@@ -77,8 +77,9 @@ class Settings(BaseSettings):
             elif not (raw_url.startswith("postgresql+asyncpg://") or raw_url.startswith("sqlite+aiosqlite://")):
                 raw_url = f"postgresql+asyncpg://{raw_url}"
 
-            # Strip ssl query parameter if POSTGRES_SSL is False (since VM doesn't use SSL)
-            if not self.POSTGRES_SSL:
+            # Strip ssl query parameter only if explicitly connecting to localhost and POSTGRES_SSL is False
+            is_local = any(h in raw_url.lower() for h in ["localhost", "127.0.0.1", "host.docker.internal"])
+            if not self.POSTGRES_SSL and is_local:
                 try:
                     url_parts = urllib.parse.urlparse(raw_url)
                     query_params = urllib.parse.parse_qs(url_parts.query)

@@ -136,7 +136,7 @@ if not os.path.exists(UPLOAD_DIR):
 
 api_app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
-@api_app.get("/", tags=["Root"])
+@api_app.api_route("/", methods=["GET", "HEAD"], tags=["Root"])
 async def root():
     return {
         "service": "Shakti Safety Backend API",
@@ -149,7 +149,7 @@ async def root():
         "timestamp": datetime.utcnow().isoformat()
     }
 
-@api_app.get("/health", tags=["Health"])
+@api_app.api_route("/health", methods=["GET", "HEAD"], tags=["Health"])
 async def health_check():
     health_status = {
         "status": "healthy",
