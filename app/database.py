@@ -21,12 +21,13 @@ logger.info(f"Configuring PostgreSQL database engine with URL: {database_url.spl
 
 import asyncio
 
-# Configure connection arguments (disable SSL negotiation if POSTGRES_SSL is False)
+# Configure connection arguments
 connect_args = {
-    "timeout": 5.0,
-    "command_timeout": 5.0,
+    "timeout": 10.0,
+    "command_timeout": 10.0,
 }
-if not settings.POSTGRES_SSL:
+is_localhost = any(h in database_url.lower() for h in ["localhost", "127.0.0.1", "host.docker.internal"])
+if not settings.POSTGRES_SSL and is_localhost:
     connect_args["ssl"] = False
 
 engine: AsyncEngine = create_async_engine(
