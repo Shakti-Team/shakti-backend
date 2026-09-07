@@ -1,14 +1,14 @@
 from datetime import datetime
-from typing import List, Literal, Optional
-
+from typing import List, Literal, Optional, Any, Dict
 from pydantic import BaseModel, Field
 
 
 class CommunityAuthor(BaseModel):
     name: str
     avatar: Optional[str] = None
+    role: Optional[str] = "Sister"
     verified: bool = True
-    approximate_area: str
+    approximate_area: str = "Nearby"
 
 
 class PromoBannerResponse(BaseModel):
@@ -17,85 +17,93 @@ class PromoBannerResponse(BaseModel):
     title: str
     subtitle: str
     cta_text: str
-    badge_color: str = "#E94E77"
+    badge_color: str = "#E11D48"
     gradient_colors: List[str] = Field(default_factory=lambda: ["#FFF1F5", "#FFE4EC"])
     action_type: str = "internal"
     action_value: str = ""
+    image_url: Optional[str] = None
+    company_name: Optional[str] = None
 
 
 class CommunityPostCreate(BaseModel):
-    user_id: str = "community_user"
-    author_name: str = "Priya"
-    approximate_area: str = "Nanded"
+    user_id: Optional[str] = None
+    author_name: Optional[str] = "Sister"
+    approximate_area: Optional[str] = "Nearby"
     city: str = "Nanded"
-    category: str = "Gigs"
+    city_id: Optional[str] = None
+    category: str = "Safe Spots & Cafes"
     duration_hours: int = 24
     content: str
+    image_url: Optional[str] = None
     image_urls: List[str] = Field(default_factory=list)
+    tags: List[str] = Field(default_factory=list)
     visibility: Literal["public", "friends_only", "trusted_circle"] = "public"
     anonymous: bool = False
 
 
-class CommunityPostResponse(BaseModel):
-    id: str
-    author: CommunityAuthor
-    city: str = "Nanded"
-    category: str
-    duration_hours: int = 24
+class CommunityCommentCreate(BaseModel):
     content: str
-    image_urls: List[str] = Field(default_factory=list)
-    likes: int = 0
-    comments: int = 0
-    saved: bool = False
-    visibility: str = "public"
+    parent_comment_id: Optional[str] = None
     anonymous: bool = False
-    created_at: datetime
+
+
+class PostReportCreate(BaseModel):
+    reason: str = "inappropriate_content"
+    notes: Optional[str] = ""
+
+
+class CommentReportCreate(BaseModel):
+    reason: str = "inappropriate_content"
+
+
+class BlockUserCreate(BaseModel):
+    blocked_user_id: str
 
 
 class TravelTogetherCreate(BaseModel):
-    user_id: str
-    starting_location: str
+    author_name: Optional[str] = "Sister"
+    origin: str
     destination: str
-    departure_time: datetime
-    expected_arrival: datetime
-    transport_type: Literal["auto", "bus", "train", "metro", "walking", "private_vehicle"]
-    seats_available: Optional[int] = None
-    visibility: Literal["public", "friends_only", "trusted_circle"] = "trusted_circle"
+    mode_of_transport: str = "Cab"
+    notes: Optional[str] = ""
 
 
 class SafeJourneyCreate(BaseModel):
-    user_id: str
-    starting_location: str
-    destination: str
-    start_time: datetime = Field(default_factory=datetime.utcnow)
-    expected_arrival: datetime
-    trusted_contacts: List[str] = Field(default_factory=list)
+    origin_name: str
+    destination_name: str
+    expected_duration_minutes: int = 30
 
 
 class TrustedPlaceCreate(BaseModel):
-    user_id: str
     name: str
-    place_type: Literal["college", "office", "home", "gym", "hostel", "other"] = "college"
-    approximate_area: str
-    usual_days: List[str] = Field(default_factory=list)
-    arrival_window: Optional[str] = None
-    departure_window: Optional[str] = None
-    notify_circle_ids: List[str] = Field(default_factory=list)
+    address: Optional[str] = ""
+    place_type: str = "safe_haven"
+    latitude: float
+    longitude: float
+    phone: Optional[str] = None
 
 
 class HelpRequestCreate(BaseModel):
-    user_id: str
-    need_type: str
-    approximate_area: str
+    title: str
     description: str
-    urgency: Literal["low", "normal", "urgent"] = "normal"
+    category: str = "emergency"
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
 
 
 class MarketplaceListingCreate(BaseModel):
-    user_id: str
     title: str
-    category: str
-    price: Optional[str] = None
-    approximate_area: str
-    listing_type: Literal["sell", "rent", "exchange", "wishlist"] = "sell"
+    description: str
+    price: float = 0.0
+    category: str = "safety_gear"
+    image_url: Optional[str] = None
+    contact_phone: Optional[str] = None
 
+
+class JobApplyCreate(BaseModel):
+    message: Optional[str] = "I am interested in this role"
+    resume_url: Optional[str] = None
+
+
+class EventJoinCreate(BaseModel):
+    notes: Optional[str] = None

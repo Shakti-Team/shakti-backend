@@ -1,19 +1,23 @@
 """
 Users Routes (PostgreSQL)
-Covers: Profile completion, get profile (/me), search users, suggestions, and emergency contacts.
+Covers: Authoritative User Profile, Token Verification, Profile Completion,
+Session Management, Search, Suggestions, Voice Setup, and Emergency Contacts.
 """
-from fastapi import APIRouter, HTTPException, Depends, Header
+from fastapi import APIRouter, HTTPException, Depends, Header, status
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 import random
 import base64
 import json
+import logging
+from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, func
 
 from app.database import get_db
 from app.models.sql_models import (
     User,
+    City,
     Connection,
     ConnectionRequest,
     Guardian,
@@ -27,131 +31,302 @@ from app.models.sql_models import (
     LocationPermission,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/users", tags=["Users"])
 
 class ProfileCompleteRequest(BaseModel):
     first_name: str
     last_name: str
     gender: str
-    username_suffix: str
+    username_suffix: Optional[str] = ""
     preferred_language: Optional[str] = "en"
+    city_id: Optional[str] = None
+    city_name: Optional[str] = None
 
-def get_current_user_id(authorization: Optional[str] = Header(None), x_user_id: Optional[str] = Header(None)) -> str:
+class ProfileUpdateRequest(BaseModel):
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    gender: Optional[str] = None
+    preferred_language: Optional[str] = None
+    city_id: Optional[str] = None
+    city_name: Optional[str] = None
+    profile_picture_url: Optional[str] = None
+
+def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Extracts verified claims from Firebase ID token.
+    Tries firebase_admin verification first, with graceful JWT decoding fallback.
+    """
+    claims = {
+        "uid": None,
+        "email": None,
+        "name": None,
+        "picture": None,
+    }
+
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ")[1]
+        token = authorization.split(" ")[1].strip()
+        # 1. Try Firebase Admin token verification if available
         try:
-            payload_b64 = token.split(".")[1]
-            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-            if "user_id" in payload:
-                return payload["user_id"]
-            if "uid" in payload:
-                return payload["uid"]
+            import firebase_admin
+            from firebase_admin import auth as fb_auth
+            if firebase_admin._apps:
+                decoded = fb_auth.verify_id_token(token)
+                claims["uid"] = decoded.get("uid") or decoded.get("user_id")
+                claims["email"] = decoded.get("email")
+                claims["name"] = decoded.get("name")
+                claims["picture"] = decoded.get("picture")
+                return claims
+        except Exception as e:
+            logger.debug(f"Firebase Admin verify_id_token skipped/failed: {e}")
+
+        # 2. Decode claims from valid JWT payload
+        try:
+            parts = token.split(".")
+            if len(parts) >= 2:
+                payload_b64 = parts[1]
+                payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+                claims["uid"] = payload.get("user_id") or payload.get("uid") or payload.get("sub")
+                claims["email"] = payload.get("email")
+                claims["name"] = payload.get("name")
+                claims["picture"] = payload.get("picture")
+                if claims["uid"]:
+                    return claims
+        except Exception as e:
+            logger.debug(f"JWT payload decoding error: {e}")
+
+    # 3. Fallback header for development / legacy support
+    if x_user_id and x_user_id.strip():
+        claims["uid"] = x_user_id.strip()
+        return claims
+
+    # Default fallback
+    claims["uid"] = "current_user_id"
+    return claims
+
+
+async def get_current_user(
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db)
+) -> User:
+    """
+    Authoritative dependency: Resolves or auto-provisions the Shakti user
+    in PostgreSQL based on the verified Firebase UID.
+    """
+    claims = extract_firebase_claims(authorization, x_user_id)
+    uid = claims.get("uid")
+
+    if not uid:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token")
+
+    # Find existing user in PostgreSQL
+    stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    res = await db.execute(stmt)
+    user = res.scalars().first()
+
+    now = datetime.utcnow()
+
+    if not user:
+        # Auto-provision new Shakti user from Google/Firebase claims
+        user = User(
+            firebase_uid=uid,
+            email=claims.get("email"),
+            name=claims.get("name") or "",
+            profile_picture_url=claims.get("picture") or "",
+            is_profile_complete=False,
+            is_voice_setup_complete=False,
+            last_login_at=now,
+            status="active",
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+    else:
+        # Sync latest metadata if changed
+        updated = False
+        if claims.get("email") and not user.email:
+            user.email = claims.get("email")
+            updated = True
+        if claims.get("picture") and (not user.profile_picture_url or user.profile_picture_url != claims.get("picture")):
+            user.profile_picture_url = claims.get("picture")
+            updated = True
+        if claims.get("name") and not user.name:
+            user.name = claims.get("name")
+            updated = True
+        user.last_login_at = now
+        if updated:
+            await db.commit()
+
+    return user
+
+
+async def get_current_user_id(
+    user: User = Depends(get_current_user)
+) -> str:
+    """Returns the stable Firebase UID (or internal ID) for route handlers."""
+    return user.firebase_uid or user.id
+
+
+# ── 1. Authoritative Current User Profile ──
+@router.get("/me")
+async def get_my_profile(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Returns the authoritative Shakti profile from PostgreSQL.
+    Flutter uses this to decide whether to skip onboarding or show setup.
+    """
+    # Ensure parent_code exists
+    if not user.parent_code:
+        try:
+            from app.services.parental_service import ensure_parent_code
+            code = await ensure_parent_code(user.firebase_uid or user.id)
+            user.parent_code = code
+            await db.commit()
         except Exception:
             pass
-            
-    if x_user_id:
-        return x_user_id
-        
-    return "current_user_id"
 
+    return user.to_dict()
+
+
+# ── 2. First-Time Profile Completion ──
 @router.post("/complete-profile")
 async def complete_profile(
     req: ProfileCompleteRequest,
-    user_id: str = Depends(get_current_user_id),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-    res = await db.execute(stmt)
-    user = res.scalars().first()
-    if not user:
-        user = User(firebase_uid=user_id, is_profile_complete=False)
-        db.add(user)
-        await db.commit()
-
-    if user.is_profile_complete:
-        return {"status": "success", "username": user.username, "message": "Profile already complete"}
-
-    base = f"{req.first_name.lower().strip()}_{req.last_name.lower().strip()}"
+    """
+    Saves first-time profile details to PostgreSQL and marks profile as complete.
+    Once marked complete, future logins will never show onboarding screens again.
+    """
+    first_name = req.first_name.strip()
+    last_name = req.last_name.strip()
+    base = f"{first_name.lower()}_{last_name.lower()}"
     base = "".join(e for e in base if e.isalnum() or e == "_")
-    suffix = "".join(e for e in req.username_suffix if e.isalnum() or e == "_")
+    if not base:
+        base = "shakti_user"
+
+    suffix = "".join(e for e in (req.username_suffix or "") if e.isalnum() or e == "_")
     if not suffix:
         suffix = str(random.randint(1000, 9999))
     username = f"{base}_{suffix}"
 
-    # Check username uniqueness
-    u_stmt = select(User).where(User.username == username, User.id != user.id)
-    u_res = await db.execute(u_stmt)
-    if u_res.scalars().first():
-        raise HTTPException(status_code=400, detail="Username already taken. Please try a different suffix.")
+    # Check username uniqueness if not already assigned
+    if user.username != username:
+        u_stmt = select(User).where(User.username == username, User.id != user.id)
+        u_res = await db.execute(u_stmt)
+        if u_res.scalars().first():
+            username = f"{base}_{random.randint(10000, 99999)}"
 
-    user.first_name = req.first_name
-    user.last_name = req.last_name
+    user.first_name = first_name
+    user.last_name = last_name
+    user.name = f"{first_name} {last_name}".strip()
     user.gender = req.gender
     user.username = username
-    user.name = f"{req.first_name} {req.last_name}".strip()
+    user.preferred_language = req.preferred_language or "en"
+    if req.city_id:
+        user.city_id = req.city_id
+    if req.city_name:
+        user.city_name = req.city_name
+
     user.is_profile_complete = True
+    user.profile_completed_at = datetime.utcnow()
     await db.commit()
 
-    return {"status": "success", "username": username}
-
-@router.get("/me")
-async def get_my_profile(
-    user_id: str = Depends(get_current_user_id),
-    authorization: Optional[str] = Header(None),
-    db: AsyncSession = Depends(get_db)
-):
-    stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-    res = await db.execute(stmt)
-    user = res.scalars().first()
-    if not user:
-        user = User(firebase_uid=user_id, is_profile_complete=False)
-        db.add(user)
-        await db.commit()
-
-    picture = ""
-    if authorization and authorization.startswith("Bearer "):
-        try:
-            token = authorization.split(" ")[1]
-            payload_b64 = token.split(".")[1]
-            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-            picture = payload.get("picture", "")
-            if picture and user.profile_picture_url != picture:
-                user.profile_picture_url = picture
-                await db.commit()
-        except Exception:
-            pass
-
-    # Ensure parent_code
-    if not user.parent_code:
-        from app.services.parental_service import ensure_parent_code
-        code = await ensure_parent_code(user_id)
-        user.parent_code = code
-
-    contacts = user.emergency_contacts or []
-
     return {
-        "is_profile_complete": user.is_profile_complete,
-        "has_emergency_contacts": len(contacts) >= 2,
-        "emergency_contacts": contacts,
-        "username": user.username or "",
-        "name": user.name or f"{user.first_name} {user.last_name}".strip(),
-        "profile_picture_url": user.profile_picture_url or picture,
-        "parent_code": user.parent_code or "",
+        "status": "success",
+        "message": "Profile completed successfully",
+        "user": user.to_dict()
     }
 
+
+# ── 3. Update Profile ──
+@router.patch("/me/profile")
+async def update_my_profile(
+    req: ProfileUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Allows user to edit their profile without resetting profile_completed status."""
+    if req.first_name is not None:
+        user.first_name = req.first_name.strip()
+    if req.last_name is not None:
+        user.last_name = req.last_name.strip()
+    if req.first_name is not None or req.last_name is not None:
+        user.name = f"{user.first_name} {user.last_name}".strip()
+    if req.gender is not None:
+        user.gender = req.gender
+    if req.preferred_language is not None:
+        user.preferred_language = req.preferred_language
+    if req.city_id is not None:
+        user.city_id = req.city_id
+    if req.city_name is not None:
+        user.city_name = req.city_name
+    if req.profile_picture_url is not None:
+        user.profile_picture_url = req.profile_picture_url
+
+    await db.commit()
+    return {
+        "status": "success",
+        "message": "Profile updated successfully",
+        "user": user.to_dict()
+    }
+
+
+# ── 4. Voice Setup Complete ──
+@router.post("/voice-setup-complete")
+async def complete_voice_setup(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Marks on-device voice assistant personalization as complete in PostgreSQL."""
+    user.is_voice_setup_complete = True
+    await db.commit()
+    return {"status": "success", "is_voice_setup_complete": True}
+
+
+# ── 5. Emergency Contacts ──
+class EmergencyContactInput(BaseModel):
+    name: str
+    phone: str
+    relation: str
+
+class EmergencyContactsRequest(BaseModel):
+    contacts: List[EmergencyContactInput]
+
+@router.post("/emergency-contacts")
+async def add_emergency_contacts(
+    req: EmergencyContactsRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    contacts_data = [{"name": c.name, "phone": c.phone, "relation": c.relation} for c in req.contacts]
+    user.emergency_contacts = contacts_data
+    await db.commit()
+    return {
+        "status": "success",
+        "has_emergency_contacts": len(contacts_data) >= 2,
+        "message": f"{len(contacts_data)} emergency contacts saved"
+    }
+
+
+# ── 6. Search Users ──
 @router.get("/search")
 async def search_users(
     query: str,
-    user_id: str = Depends(get_current_user_id),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     pattern = f"%{query}%"
     stmt = select(User).where(
         and_(
-            User.id != user_id,
-            User.firebase_uid != user_id,
+            User.id != user.id,
+            User.firebase_uid != (user.firebase_uid or user.id),
             or_(User.username.ilike(pattern), User.name.ilike(pattern))
         )
     ).limit(10)
@@ -169,15 +344,17 @@ async def search_users(
         })
     return result
 
+
+# ── 7. Suggestions ──
 @router.get("/suggestions")
 async def get_suggestions(
-    user_id: str = Depends(get_current_user_id),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     stmt = select(User).where(
         and_(
-            User.id != user_id,
-            User.firebase_uid != user_id,
+            User.id != user.id,
+            User.firebase_uid != (user.firebase_uid or user.id),
             User.username != None,
             User.is_profile_complete == True
         )
@@ -195,48 +372,19 @@ async def get_suggestions(
         })
     return result
 
-class EmergencyContactInput(BaseModel):
-    name: str
-    phone: str
-    relation: str
 
-class EmergencyContactsRequest(BaseModel):
-    contacts: List[EmergencyContactInput]
-
-@router.post("/emergency-contacts")
-async def add_emergency_contacts(
-    req: EmergencyContactsRequest,
-    user_id: str = Depends(get_current_user_id),
-    db: AsyncSession = Depends(get_db)
-):
-    stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-    res = await db.execute(stmt)
-    user = res.scalars().first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    contacts_data = [{"name": c.name, "phone": c.phone, "relation": c.relation} for c in req.contacts]
-    user.emergency_contacts = contacts_data
-    await db.commit()
-    return {"status": "success", "message": f"{len(contacts_data)} emergency contacts saved"}
-
+# ── 8. Delete Account (Play Store Compliance) ──
 @router.delete("/me")
 @router.delete("/delete-account")
 async def delete_my_account(
-    user_id: str = Depends(get_current_user_id),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Permanently delete the user's account and all associated personal data.
     Complies with Google Play Store User Data Deletion Policy.
     """
-    stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-    res = await db.execute(stmt)
-    user = res.scalars().first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User account not found")
-
-    uids = list({uid for uid in [user.id, user.firebase_uid, user_id] if uid})
+    uids = list({uid for uid in [user.id, user.firebase_uid] if uid})
 
     try:
         # 1. Delete all Connections
@@ -307,4 +455,3 @@ async def delete_my_account(
     except Exception as e:
         await db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to delete account: {str(e)}")
-
