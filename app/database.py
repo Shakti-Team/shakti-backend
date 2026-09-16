@@ -50,53 +50,68 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 async def init_db():
-    """Initializes tables on startup with safe timeout."""
+    """Initializes tables on startup with safe timeout and isolated migration steps."""
     logger.info("Connecting to PostgreSQL and verifying tables...")
     try:
         async def _do_init():
+            # 1. Base table creation
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-                # Ensure existing tables have all modern columns
-                migrations = [
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255)",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMP",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_voice_setup_complete BOOLEAN DEFAULT FALSE",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS city_id VARCHAR(64)",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS city_name VARCHAR(128) DEFAULT ''",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_language VARCHAR(32) DEFAULT 'en'",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP DEFAULT NOW()",
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid) WHERE firebase_uid IS NOT NULL",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS city_id VARCHAR(64)",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS city_name VARCHAR(128) DEFAULT 'Nanded'",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS author_role VARCHAR(128)",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS approximate_area VARCHAR(128) DEFAULT ''",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS media_url TEXT",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS media_type VARCHAR(32) DEFAULT 'image'",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS image_urls JSON DEFAULT '[]'::json",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS tags JSON DEFAULT '[]'::json",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS is_anonymous BOOLEAN DEFAULT FALSE",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS duration_hours INTEGER DEFAULT 24",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS shares_count INTEGER DEFAULT 0",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS saves_count INTEGER DEFAULT 0",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
-                    "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
-                    "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS parent_comment_id VARCHAR(64)",
-                    "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS is_anonymous BOOLEAN DEFAULT FALSE",
-                    "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
-                    "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
-                ]
-                for stmt in migrations:
-                    try:
+            
+            # 2. Ensure all tables have modern columns with isolated transactions
+            migrations = [
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255)",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(128) DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name VARCHAR(128) DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(32) DEFAULT 'Prefer not to say'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_url TEXT DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_profile_complete BOOLEAN DEFAULT FALSE",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMP",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_voice_setup_complete BOOLEAN DEFAULT FALSE",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS city_id VARCHAR(64)",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS city_name VARCHAR(128) DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_language VARCHAR(32) DEFAULT 'en'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_code VARCHAR(32)",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_tokens JSON DEFAULT '[]'::json",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contacts JSON DEFAULT '[]'::json",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP DEFAULT NOW()",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid) WHERE firebase_uid IS NOT NULL",
+                "ALTER TABLE connections ADD COLUMN IF NOT EXISTS connection_type VARCHAR(32) DEFAULT 'friend'",
+                "ALTER TABLE connection_requests ADD COLUMN IF NOT EXISTS connection_type VARCHAR(32) DEFAULT 'friend'",
+                "ALTER TABLE connection_requests ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'pending'",
+                "ALTER TABLE connection_requests ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS city_id VARCHAR(64)",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS city_name VARCHAR(128) DEFAULT 'Nanded'",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS author_role VARCHAR(128)",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS approximate_area VARCHAR(128) DEFAULT ''",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS media_url TEXT",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS media_type VARCHAR(32) DEFAULT 'image'",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS image_urls JSON DEFAULT '[]'::json",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS tags JSON DEFAULT '[]'::json",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS is_anonymous BOOLEAN DEFAULT FALSE",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS duration_hours INTEGER DEFAULT 24",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS shares_count INTEGER DEFAULT 0",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS saves_count INTEGER DEFAULT 0",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
+                "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+                "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS parent_comment_id VARCHAR(64)",
+                "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS is_anonymous BOOLEAN DEFAULT FALSE",
+                "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
+                "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+            ]
+            for stmt in migrations:
+                try:
+                    async with engine.begin() as m_conn:
                         from sqlalchemy import text
-                        await conn.execute(text(stmt))
-                    except Exception:
-                        pass
-        await asyncio.wait_for(_do_init(), timeout=8.0)
+                        await m_conn.execute(text(stmt))
+                except Exception as mex:
+                    logger.debug(f"Migration note: {mex}")
+        await asyncio.wait_for(_do_init(), timeout=15.0)
         logger.info("✅ Successfully connected to PostgreSQL and verified tables.")
     except asyncio.TimeoutError:
-        logger.warning("⚠️ PostgreSQL connection timed out (8s). Startup will proceed with on-demand connection retry.")
+        logger.warning("⚠️ PostgreSQL connection timed out (15s). Startup will proceed with on-demand connection retry.")
     except Exception as e:
         logger.warning(f"⚠️ PostgreSQL connection warning: {e}. Startup continuing.")
 
