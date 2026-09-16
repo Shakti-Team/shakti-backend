@@ -115,6 +115,18 @@ async def init_db():
     except Exception as e:
         logger.warning(f"⚠️ PostgreSQL connection warning: {e}. Startup continuing.")
 
+_db_initialized = False
+_db_init_lock = asyncio.Lock()
+
+async def ensure_db_initialized():
+    """Guarantees tables and migrations are initialized on first database access."""
+    global _db_initialized
+    if not _db_initialized:
+        async with _db_init_lock:
+            if not _db_initialized:
+                await init_db()
+                _db_initialized = True
+
 async def close_db():
     """Disposes engine on shutdown."""
     logger.info("Closing PostgreSQL connection pool...")
@@ -123,6 +135,8 @@ async def close_db():
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI Dependency for getting an async database session."""
+    if not _db_initialized:
+        await ensure_db_initialized()
     async with AsyncSessionLocal() as session:
         try:
             yield session
@@ -136,6 +150,8 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 @asynccontextmanager
 async def get_db_context() -> AsyncGenerator[AsyncSession, None]:
     """Context manager for services/WebSockets outside of FastAPI route dependencies."""
+    if not _db_initialized:
+        await ensure_db_initialized()
     async with AsyncSessionLocal() as session:
         try:
             yield session

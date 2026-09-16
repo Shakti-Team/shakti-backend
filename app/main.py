@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.config import settings
-from app.database import init_db, close_db, engine
+from app.database import init_db, close_db, engine, ensure_db_initialized
 from app.routes import (
     chatbot,
     voice,
@@ -84,6 +84,7 @@ api_app.add_middleware(
 # Performance Monitoring Middleware
 @api_app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
+    await ensure_db_initialized()
     start_time = time.time()
     response = await call_next(request)
     process_time = time.time() - start_time
