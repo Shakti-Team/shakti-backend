@@ -35,16 +35,39 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────────────
 _fcm_ready = False
 try:
-    # pyrefly: ignore [missing-import]
     import firebase_admin
-    # pyrefly: ignore [missing-import]
     from firebase_admin import credentials as fb_creds, messaging
+    import json
+    import base64
 
-    if getattr(settings, "FIREBASE_ADMIN_CREDENTIALS", None) and not firebase_admin._apps:
-        cred = fb_creds.Certificate(settings.FIREBASE_ADMIN_CREDENTIALS)
-        firebase_admin.initialize_app(cred)
-        _fcm_ready = True
-        logger.info("Firebase Admin SDK initialised for FCM.")
+    def _get_firebase_cert():
+        raw = (getattr(settings, "FIREBASE_ADMIN_CREDENTIALS", None) or "").strip()
+        if not raw:
+            for fallback in ["credentials/google-tts-key.json", "credentials/firebase-key.json"]:
+                if os.path.exists(fallback):
+                    return fb_creds.Certificate(fallback)
+            return None
+        if os.path.exists(raw):
+            return fb_creds.Certificate(raw)
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                return fb_creds.Certificate(json.loads(raw))
+            except Exception:
+                pass
+        try:
+            decoded = base64.b64decode(raw).decode("utf-8")
+            if decoded.startswith("{"):
+                return fb_creds.Certificate(json.loads(decoded))
+        except Exception:
+            pass
+        return fb_creds.Certificate(raw)
+
+    if not firebase_admin._apps:
+        cert = _get_firebase_cert()
+        if cert:
+            firebase_admin.initialize_app(cert)
+            _fcm_ready = True
+            logger.info("Firebase Admin SDK initialised for FCM.")
     elif firebase_admin._apps:
         _fcm_ready = True
 except Exception as exc:

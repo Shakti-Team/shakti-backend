@@ -63,6 +63,27 @@ class StorageService:
             logger.error(f"Failed to generate pre-signed upload URL: {e}")
             return f"http://localhost:8000/mock-upload/{file_key}"
 
+    def upload_bytes(self, file_bytes: bytes, file_key: str, content_type: str = "image/jpeg") -> str:
+        """
+        Uploads raw bytes directly to Cloudflare R2 bucket.
+        Returns the public/download URL or relative fallback URL.
+        """
+        if self.initialized:
+            try:
+                self.s3_client.put_object(
+                    Bucket=self.bucket_name,
+                    Key=file_key,
+                    Body=file_bytes,
+                    ContentType=content_type,
+                )
+                logger.info(f"✅ Uploaded {len(file_bytes)} bytes to Cloudflare R2 key: {file_key}")
+                # If R2 public custom domain or presigned URL is desired
+                if settings.R2_ENDPOINT_URL:
+                    return f"{settings.R2_ENDPOINT_URL.rstrip('/')}/{self.bucket_name}/{file_key}"
+            except Exception as e:
+                logger.error(f"Failed to upload bytes to Cloudflare R2: {e}")
+        return ""
+
     def generate_presigned_download_url(self, file_key: str, expires_in: int = 86400) -> str:
         """
         Generates a pre-signed URL for downloading/viewing a file.

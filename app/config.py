@@ -19,11 +19,11 @@ class Settings(BaseSettings):
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
     GROQ_API_KEY: str = Field(default="")
-    GROQ_CHAT_MODEL: str = Field(default="llama-3.3-70b-versatile")
+    GROQ_CHAT_MODEL: str = Field(default="openai/gpt-oss-120b")
     GROQ_TTS_MODEL: str = Field(default="canopylabs/orpheus-v1-english")
     GROQ_TTS_VOICE_FEMALE: str = Field(default="hannah")
     GROQ_TTS_VOICE_MALE: str = Field(default="austin")
-    GROQ_STT_MODEL: str = Field(default="whisper-large-v3")
+    GROQ_STT_MODEL: str = Field(default="whisper-large-v3-turbo")
     ELEVENLABS_API_KEY: str = Field(default="")
     ELEVENLABS_VOICE_ID: str = Field(default="21m00Tcm4TlvDq8ikWAM")  # Default to Rachel
     GOOGLE_APPLICATION_CREDENTIALS: str = Field(default="")

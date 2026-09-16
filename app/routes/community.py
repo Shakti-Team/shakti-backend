@@ -216,6 +216,170 @@ async def ensure_seed_data(db: AsyncSession):
             db.add(e)
         await db.commit()
 
+    # Seed demo community posts (one-time, only if posts table is empty)
+    posts_count = await db.scalar(select(func.count(CommunityPost.id)))
+    if not posts_count:
+        from datetime import timedelta
+        now = datetime.utcnow()
+        demo_posts = [
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Nanded",
+                author_name="Pooja Deshmukh",
+                author_avatar="",
+                author_role="Community Safety Lead",
+                approximate_area="Shivaji Nagar",
+                content="✨ The new Pink Haven Cafe near Shivaji Circle is 100% verified women-safe! Guarded parking, well-lit study booths, female barista staff, and Shakti emergency SOS beacon at the counter. Open till 11 PM. Highly recommended for late-night study sessions! 📚",
+                post_type="Safe Spots & Cafes",
+                media_url="assets/community/banner_safe_cafe.jpg",
+                tags=["#Nanded", "#SafeCafe", "#StudySpace", "#WomenSafe"],
+                is_anonymous=False,
+                likes=142,
+                comments_count=19,
+                duration_hours=0,
+                expires_at=None,
+                status="active",
+                created_at=now - timedelta(hours=2),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Nanded",
+                author_name="Anonymous Sister",
+                author_avatar="",
+                author_role="Protected Sister",
+                approximate_area="Canal Road",
+                content="⚠️ Safety Alert: Streetlights between Canal Road and Old Bridge are completely dark tonight. Multiple sisters have reported feeling unsafe on this stretch. Taking the Bypass Main Road is highly recommended after 8 PM until municipality fixes the lights.",
+                post_type="Safety Alerts",
+                media_url="assets/community/banner_night_patrol.jpg",
+                tags=["#Nanded", "#SafetyAlert", "#NightPatrol", "#StreetSafety"],
+                is_anonymous=True,
+                likes=89,
+                comments_count=14,
+                duration_hours=24,
+                expires_at=now + timedelta(hours=22),
+                status="active",
+                created_at=now - timedelta(hours=5),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Nanded",
+                author_name="Sneha Kulkarni",
+                author_avatar="",
+                author_role="Student Lead",
+                approximate_area="Vishnupuri",
+                content="💼 Looking for 2 female graphic design / video editing interns for our upcoming Women Entrepreneurship Expo 2026. Paid stipend ₹8,000 + certificate. Remote friendly & flexible hours. DM for portfolio submission details! 🎨",
+                post_type="Gigs & Jobs",
+                media_url="assets/community/banner_college_summit.jpg",
+                tags=["#Nanded", "#StudentGig", "#DesignRoles", "#Internship"],
+                is_anonymous=False,
+                likes=67,
+                comments_count=8,
+                duration_hours=72,
+                expires_at=now + timedelta(hours=67),
+                status="active",
+                created_at=now - timedelta(hours=8),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Nanded",
+                author_name="Riya Sharma",
+                author_avatar="",
+                author_role="Self-Defense Trainer",
+                approximate_area="SGGS Campus",
+                content="🥋 FREE Krav Maga & Street Safety Workshop this Saturday at SGGS campus. Learn real-world self-defense, situational awareness, and how to use everyday items as protection. All skill levels welcome. Register by Friday! Limited to 30 sisters. 💪",
+                post_type="Campus & Study",
+                media_url="assets/community/banner_self_defense.jpg",
+                tags=["#Nanded", "#SelfDefense", "#KravMaga", "#Campus"],
+                is_anonymous=False,
+                likes=204,
+                comments_count=32,
+                duration_hours=0,
+                expires_at=None,
+                status="active",
+                created_at=now - timedelta(hours=12),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Nanded",
+                author_name="Adv. Meera Patil",
+                author_avatar="",
+                author_role="Legal Aid Volunteer",
+                approximate_area="District Court Area",
+                content="⚖️ FREE LEGAL AID SESSION: Know your rights as a woman! Domestic violence law, cybercrime FIR process, workplace harassment (POSH Act), and how to file an anonymous complaint. This Thursday 4 PM at Shakti Legal Aid Center. No registration needed. 🇮🇳",
+                post_type="Legal & Advice",
+                media_url="",
+                tags=["#Nanded", "#LegalAid", "#WomensRights", "#POSHAct"],
+                is_anonymous=False,
+                likes=156,
+                comments_count=22,
+                duration_hours=0,
+                expires_at=None,
+                status="active",
+                created_at=now - timedelta(hours=18),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Pune",
+                author_name="Priya Joshi",
+                author_avatar="",
+                author_role="Community Volunteer",
+                approximate_area="Koregaon Park",
+                content="🌙 Nirbhaya Night Patrol is active in Koregaon Park area every night 8 PM - 1 AM. If you're traveling late, ping us your location on Shakti and we'll coordinate a safe escort or PCR van check-in. Sisters watching over sisters! 💜",
+                post_type="Safety Alerts",
+                media_url="assets/community/banner_night_patrol.jpg",
+                tags=["#Pune", "#NirbhayaPatrol", "#NightSafety", "#Sisters"],
+                is_anonymous=False,
+                likes=312,
+                comments_count=45,
+                duration_hours=0,
+                expires_at=None,
+                status="active",
+                created_at=now - timedelta(hours=3),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Mumbai",
+                author_name="Divya Nair",
+                author_avatar="",
+                author_role="Verified Sister",
+                approximate_area="Andheri East",
+                content="📚 Saraswati Study Haven is now open 24/7 for competitive exam aspirants! Private locked cabins, biometric entry, female security, power backup, and a chai corner. Monthly pass ₹1500 only. Best for UPSC / MPSC / NEET prep without safety worries. ✨",
+                post_type="Safe Spots & Cafes",
+                media_url="assets/community/banner_books_cafe.jpg",
+                tags=["#Mumbai", "#StudySpace", "#SafeStudy", "#UPSC"],
+                is_anonymous=False,
+                likes=178,
+                comments_count=29,
+                duration_hours=0,
+                expires_at=None,
+                status="active",
+                created_at=now - timedelta(hours=6),
+            ),
+            CommunityPost(
+                user_id="shakti_system",
+                city_name="Nanded",
+                author_name="Anjali More",
+                author_avatar="",
+                author_role="Shakti Campus Ambassador",
+                approximate_area="SGGS Tech Hub",
+                content="🚀 Shakti Women in Tech Summit 2026 registrations are NOW OPEN! Day 1: AI, Cloud & Career. Day 2: Startup pitching for women founders. Scholarships available for girls from rural Maharashtra. Apply with Shakti ID before October 1st! 💻",
+                post_type="Events & Meetups",
+                media_url="assets/community/banner_college_summit.jpg",
+                tags=["#Nanded", "#WomenInTech", "#SGGS", "#Shakti2026"],
+                is_anonymous=False,
+                likes=289,
+                comments_count=54,
+                duration_hours=0,
+                expires_at=None,
+                status="active",
+                created_at=now - timedelta(minutes=45),
+            ),
+        ]
+        for p in demo_posts:
+            db.add(p)
+        await db.commit()
+        logger.info(f"✅ Seeded {len(demo_posts)} demo community posts to database.")
+
 
 # ── 1. Cities ──
 @router.get("/cities")
@@ -227,13 +391,12 @@ async def get_cities(db: AsyncSession = Depends(get_db)):
     return {"cities": [c.to_dict() for c in cities]}
 
 
-# ── 2. Media Upload ──
 @router.post("/upload")
 async def upload_community_media(
     file: UploadFile = File(...),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Secure direct multipart image upload for Community posts and banners."""
+    """Secure direct multipart image upload for Community posts and banners (Cloudflare R2 + Local Fallback)."""
     allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
     if file.content_type and file.content_type.lower() not in allowed_types:
         raise HTTPException(
@@ -241,17 +404,33 @@ async def upload_community_media(
             detail="Unsupported file type. Please upload JPEG, PNG, or WebP images.",
         )
 
+    ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
+    unique_name = f"{uuid.uuid4().hex}{ext.lower()}"
+    file_bytes = await file.read()
+
+    # 1. Cloudflare R2 Upload
+    from app.services.storage_service import storage_service
+    if storage_service.initialized:
+        r2_key = f"community/{unique_name}"
+        r2_url = storage_service.upload_bytes(file_bytes, r2_key, file.content_type or "image/jpeg")
+        if r2_url:
+            return {
+                "status": "success",
+                "file_name": unique_name,
+                "media_url": r2_url,
+                "storage": "cloudflare_r2",
+                "content_type": file.content_type,
+            }
+
+    # 2. Local Fallback
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     upload_folder = os.path.join(parent_dir, "uploads", "community")
     os.makedirs(upload_folder, exist_ok=True)
-
-    ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
-    unique_name = f"{uuid.uuid4().hex}{ext.lower()}"
     file_path = os.path.join(upload_folder, unique_name)
 
     try:
         with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            buffer.write(file_bytes)
     except Exception as e:
         logger.error(f"Error saving community image: {e}")
         raise HTTPException(status_code=500, detail="Failed to store uploaded media.")
@@ -261,6 +440,7 @@ async def upload_community_media(
         "status": "success",
         "file_name": unique_name,
         "media_url": relative_url,
+        "storage": "local",
         "content_type": file.content_type,
     }
 
