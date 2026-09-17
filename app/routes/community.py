@@ -75,8 +75,15 @@ DEFAULT_INDIAN_CITIES = [
 ]
 
 
+_seed_data_done = False
+
+
 async def ensure_seed_data(db: AsyncSession):
-    """Seed initial cities, promos, jobs and events if tables are empty."""
+    """Seed initial cities, promos, jobs and events if tables are empty (cached per lifecycle)."""
+    global _seed_data_done
+    if _seed_data_done:
+        return
+
     city_count = await db.scalar(select(func.count(City.id)))
     if not city_count:
         for c in DEFAULT_INDIAN_CITIES:
@@ -219,7 +226,7 @@ async def ensure_seed_data(db: AsyncSession):
             db.add(e)
         await db.commit()
 
-    pass
+    _seed_data_done = True
 
 
 # ── 1. Cities ──
