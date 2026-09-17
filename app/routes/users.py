@@ -122,12 +122,22 @@ async def get_current_user(
     if not uid:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token")
 
-    # Find existing user in PostgreSQL
+    # Find existing user in PostgreSQL by UID or Email
     stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
     res = await db.execute(stmt)
     user = res.scalars().first()
 
     now = datetime.utcnow()
+
+    if not user and claims.get("email"):
+        e_stmt = select(User).where(and_(User.email != None, User.email.ilike(claims.get("email"))))
+        e_res = await db.execute(e_stmt)
+        user = e_res.scalars().first()
+        if user:
+            user.firebase_uid = uid
+            user.last_login_at = now
+            await db.commit()
+            await db.refresh(user)
 
     if not user:
         # Auto-provision new Shakti user from Google/Firebase claims
@@ -147,6 +157,9 @@ async def get_current_user(
     else:
         # Sync latest metadata if changed
         updated = False
+        if not user.firebase_uid:
+            user.firebase_uid = uid
+            updated = True
         if claims.get("email") and not user.email:
             user.email = claims.get("email")
             updated = True
@@ -196,28 +209,29 @@ async def complete_profile(
     """
     first_name = req.first_name.strip()
     last_name = req.last_name.strip()
-    base = f"{first_name.lower()}_{last_name.lower()}"
-    base = "".join(e for e in base if e.isalnum() or e == "_")
-    if not base:
-        base = "shakti_user"
 
-    suffix = "".join(e for e in (req.username_suffix or "") if e.isalnum() or e == "_")
-    if not suffix:
-        suffix = str(random.randint(1000, 9999))
-    username = f"{base}_{suffix}"
+    if not user.username:
+        base = f"{first_name.lower()}_{last_name.lower()}"
+        base = "".join(e for e in base if e.isalnum() or e == "_")
+        if not base:
+            base = "shakti_user"
 
-    # Check username uniqueness if not already assigned
-    if user.username != username:
+        suffix = "".join(e for e in (req.username_suffix or "") if e.isalnum() or e == "_")
+        if not suffix:
+            suffix = str(random.randint(1000, 9999))
+        username = f"{base}_{suffix}"
+
         u_stmt = select(User).where(User.username == username, User.id != user.id)
         u_res = await db.execute(u_stmt)
         if u_res.scalars().first():
             username = f"{base}_{random.randint(10000, 99999)}"
 
+        user.username = username
+
     user.first_name = first_name
     user.last_name = last_name
     user.name = f"{first_name} {last_name}".strip()
     user.gender = req.gender
-    user.username = username
     user.preferred_language = req.preferred_language or "en"
     if req.city_id:
         user.city_id = req.city_id
