@@ -53,12 +53,43 @@ async def init_db() -> bool:
     """Initializes tables on startup with safe timeout and isolated migration steps."""
     logger.info("Connecting to PostgreSQL and verifying tables...")
     try:
+        # Run lightweight migrations for any new columns
+        migrations = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(64)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(128) DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name VARCHAR(128) DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(32) DEFAULT 'Prefer not to say'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_url TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_profile_complete BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMP",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_voice_setup_complete BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS city_id VARCHAR(64)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS city_name VARCHAR(128) DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS preferred_language VARCHAR(32) DEFAULT 'en'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_code VARCHAR(32)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_tokens JSON DEFAULT '[]'::json",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contacts JSON DEFAULT '[]'::json",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP DEFAULT NOW()",
+        ]
+        try:
+            async with engine.begin() as m_conn:
+                from sqlalchemy import text
+                for stmt in migrations:
+                    try:
+                        await m_conn.execute(text(stmt))
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.debug(f"Migration check: {e}")
+
         # Fast check if tables already exist
         try:
             async with engine.connect() as check_conn:
                 from sqlalchemy import text
                 await check_conn.execute(text("SELECT 1 FROM users LIMIT 1"))
-                logger.info("✅ PostgreSQL database tables verified (fast check).")
+                logger.info("✅ PostgreSQL database tables verified.")
                 return True
         except Exception:
             logger.info("Tables not found. Proceeding with schema creation...")
