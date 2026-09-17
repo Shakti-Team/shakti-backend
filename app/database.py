@@ -53,6 +53,16 @@ async def init_db() -> bool:
     """Initializes tables on startup with safe timeout and isolated migration steps."""
     logger.info("Connecting to PostgreSQL and verifying tables...")
     try:
+        # Fast check if tables already exist
+        try:
+            async with engine.connect() as check_conn:
+                from sqlalchemy import text
+                await check_conn.execute(text("SELECT 1 FROM users LIMIT 1"))
+                logger.info("✅ PostgreSQL database tables verified (fast check).")
+                return True
+        except Exception:
+            logger.info("Tables not found. Proceeding with schema creation...")
+
         async def _do_init():
             # 1. Base table creation
             async with engine.begin() as conn:
