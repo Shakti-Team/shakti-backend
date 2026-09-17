@@ -49,7 +49,7 @@ AsyncSessionLocal = async_sessionmaker(
     autoflush=False,
 )
 
-async def init_db():
+async def init_db() -> bool:
     """Initializes tables on startup with safe timeout and isolated migration steps."""
     logger.info("Connecting to PostgreSQL and verifying tables...")
     try:
@@ -101,19 +101,22 @@ async def init_db():
                 "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
                 "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
             ]
-            for stmt in migrations:
-                try:
-                    async with engine.begin() as m_conn:
-                        from sqlalchemy import text
+            async with engine.begin() as m_conn:
+                from sqlalchemy import text
+                for stmt in migrations:
+                    try:
                         await m_conn.execute(text(stmt))
-                except Exception as mex:
-                    logger.debug(f"Migration note: {mex}")
-        await asyncio.wait_for(_do_init(), timeout=15.0)
+                    except Exception as mex:
+                        logger.debug(f"Migration note: {mex}")
+        await asyncio.wait_for(_do_init(), timeout=45.0)
         logger.info("✅ Successfully connected to PostgreSQL and verified tables.")
+        return True
     except asyncio.TimeoutError:
-        logger.warning("⚠️ PostgreSQL connection timed out (15s). Startup will proceed with on-demand connection retry.")
+        logger.warning("⚠️ PostgreSQL connection timed out (45s). Table initialization will retry on next request.")
+        return False
     except Exception as e:
-        logger.warning(f"⚠️ PostgreSQL connection warning: {e}. Startup continuing.")
+        logger.warning(f"⚠️ PostgreSQL connection warning: {e}. Table initialization will retry on next request.")
+        return False
 
 _db_initialized = False
 _db_init_lock = asyncio.Lock()
@@ -124,8 +127,9 @@ async def ensure_db_initialized():
     if not _db_initialized:
         async with _db_init_lock:
             if not _db_initialized:
-                await init_db()
-                _db_initialized = True
+                success = await init_db()
+                if success:
+                    _db_initialized = True
 
 async def close_db():
     """Disposes engine on shutdown."""

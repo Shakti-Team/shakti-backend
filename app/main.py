@@ -51,8 +51,11 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting up Shakti Safety Backend (PostgreSQL)...")
     try:
-        await init_db()
-        logger.info("PostgreSQL Database initialized successfully.")
+        success = await init_db()
+        if success:
+            logger.info("PostgreSQL Database initialized successfully.")
+        else:
+            logger.warning("PostgreSQL DB initialization incomplete during startup; will retry on incoming requests.")
     except Exception as e:
         logger.error(f"Startup PostgreSQL connection error: {e}")
     yield
