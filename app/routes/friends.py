@@ -347,7 +347,7 @@ async def get_connections(
             "user_id": canonical_other_id,
             "id": canonical_other_id,
             "username": other_user.username if other_user and other_user.username else "Unknown",
-            "name": (other_user.name or f"{other_user.first_name} {other_user.last_name}".strip()) if other_user else "Unknown",
+            "name": (other_user.name or f"{(other_user.first_name or '')} {(other_user.last_name or '')}".strip() or "User") if other_user else "Unknown",
             "profile_picture_url": other_user.profile_picture_url if other_user else "",
             "connection_type": c.connection_type,
             "is_my_child": is_my_child,
@@ -397,7 +397,7 @@ async def get_incoming_requests(
             "from_user_id": canonical_from_id,
             "user_id": canonical_from_id,
             "username": from_user.username if from_user and from_user.username else "Unknown",
-            "name": (from_user.name or f"{from_user.first_name} {from_user.last_name}".strip()) if from_user else "Unknown",
+            "name": (from_user.name or f"{(from_user.first_name or '')} {(from_user.last_name or '')}".strip() or "User") if from_user else "Unknown",
             "profile_picture_url": from_user.profile_picture_url if from_user else "",
             "connection_type": r.connection_type,
             "created_at": r.created_at.isoformat() if r.created_at else None
@@ -435,7 +435,7 @@ async def get_sent_requests(
             "to_user_id": canonical_to_id,
             "user_id": canonical_to_id,
             "username": to_user.username if to_user and to_user.username else "Unknown",
-            "name": (to_user.name or f"{to_user.first_name} {to_user.last_name}".strip()) if to_user else "Unknown",
+            "name": (to_user.name or f"{(to_user.first_name or '')} {(to_user.last_name or '')}".strip() or "User") if to_user else "Unknown",
             "profile_picture_url": to_user.profile_picture_url if to_user else "",
             "connection_type": r.connection_type,
             "created_at": r.created_at.isoformat() if r.created_at else None
