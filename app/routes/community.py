@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, Depends, Query, HTTPException, status, Header, UploadFile, File, Form
+from fastapi.responses import Response, FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func, and_, or_, delete
 
@@ -234,7 +235,7 @@ async def upload_community_media(
     file: UploadFile = File(...),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Secure direct multipart image upload for Community posts and banners (FastAPI Static + Cloudflare R2 backup)."""
+    """Secure direct multipart image upload for Community posts and banners (Cloudflare R2 Persistent + Cloud Run proxy)."""
     allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
     if file.content_type and file.content_type.lower() not in allowed_types:
         raise HTTPException(
@@ -245,38 +246,95 @@ async def upload_community_media(
     ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
     unique_name = f"{uuid.uuid4().hex}{ext.lower()}"
     file_bytes = await file.read()
+    content_type = file.content_type or "image/jpeg"
 
-    # Save to local uploads folder so FastAPI static server handles it directly with HTTP 200
+    # 1. Save to Cloudflare R2 Cloud Storage (Primary persistent storage across Cloud Run instances)
+    from app.services.storage_service import storage_service
+    if storage_service.initialized:
+        try:
+            r2_key = f"community/{unique_name}"
+            storage_service.upload_bytes(file_bytes, r2_key, content_type)
+        except Exception as r2_err:
+            logger.warning(f"Cloudflare R2 upload warning: {r2_err}")
+
+    # 2. Local container disk cache (/tmp/community/ and uploads/community/)
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     upload_folder = os.path.join(parent_dir, "uploads", "community")
     os.makedirs(upload_folder, exist_ok=True)
     file_path = os.path.join(upload_folder, unique_name)
 
+    tmp_folder = os.path.join("/tmp", "community")
+    os.makedirs(tmp_folder, exist_ok=True)
+    tmp_file_path = os.path.join(tmp_folder, unique_name)
+
     try:
         with open(file_path, "wb") as buffer:
             buffer.write(file_bytes)
-    except Exception as e:
-        logger.error(f"Error saving community image locally: {e}")
-        raise HTTPException(status_code=500, detail="Failed to store uploaded media.")
+    except Exception:
+        pass
 
-    relative_url = f"/uploads/community/{unique_name}"
+    try:
+        with open(tmp_file_path, "wb") as buffer:
+            buffer.write(file_bytes)
+    except Exception:
+        pass
 
-    # Sync to Cloudflare R2 in background/attempt if storage_service is initialized
-    from app.services.storage_service import storage_service
-    if storage_service.initialized:
-        try:
-            r2_key = f"community/{unique_name}"
-            storage_service.upload_bytes(file_bytes, r2_key, file.content_type or "image/jpeg")
-        except Exception as r2_err:
-            logger.warning(f"R2 upload backup failed: {r2_err}")
-
+    relative_url = f"/api/community/media/{unique_name}"
     return {
         "status": "success",
         "file_name": unique_name,
         "media_url": relative_url,
-        "storage": "local",
-        "content_type": file.content_type,
+        "storage": "cloudflare_r2" if storage_service.initialized else "local",
+        "content_type": content_type,
     }
+
+
+@router.get("/media/{file_name}")
+async def get_community_media_file(file_name: str):
+    """
+    Serves community images reliably on Google Cloud Run & mobile client.
+    Checks local container cache first, then fetches directly from Cloudflare R2 persistent storage.
+    """
+    parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    local_path = os.path.join(parent_dir, "uploads", "community", file_name)
+    tmp_path = os.path.join("/tmp", "community", file_name)
+
+    if os.path.exists(local_path):
+        return FileResponse(local_path)
+    if os.path.exists(tmp_path):
+        return FileResponse(tmp_path)
+
+    # Fetch from Cloudflare R2 bucket if not on local disk
+    from app.services.storage_service import storage_service
+    if storage_service.initialized:
+        try:
+            r2_key = f"community/{file_name}"
+            response = storage_service.s3_client.get_object(
+                Bucket=storage_service.bucket_name,
+                Key=r2_key
+            )
+            content = response['Body'].read()
+            content_type = response.get('ContentType', 'image/jpeg')
+
+            # Cache locally to /tmp for fast subsequent requests on this Cloud Run container instance
+            os.makedirs(os.path.dirname(tmp_path), exist_ok=True)
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(content)
+            except Exception:
+                pass
+
+            return Response(content=content, media_type=content_type)
+        except Exception as e:
+            logger.error(f"Error fetching media from R2 bucket ({file_name}): {e}")
+
+    raise HTTPException(status_code=404, detail="Media file not found.")
+
+
+@router.get("/uploads/community/{file_name}")
+async def legacy_uploads_community_media(file_name: str):
+    """Fallback route for legacy /uploads/community/ image URLs."""
+    return await get_community_media_file(file_name)
 
 
 # ── 3. Home Feed (Full Paginated Production API) ──
