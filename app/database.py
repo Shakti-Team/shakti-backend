@@ -108,14 +108,14 @@ async def init_db() -> bool:
                         await m_conn.execute(text(stmt))
                     except Exception as mex:
                         logger.debug(f"Migration note: {mex}")
-        await asyncio.wait_for(_do_init(), timeout=45.0)
+        await asyncio.wait_for(_do_init(), timeout=10.0)
         logger.info("✅ Successfully connected to PostgreSQL and verified tables.")
         return True
     except asyncio.TimeoutError:
-        logger.warning("⚠️ PostgreSQL connection timed out (45s). Table initialization will retry on next request.")
+        logger.warning("⚠️ PostgreSQL connection timed out (10s). Table initialization will retry on next request.")
         return False
     except Exception as e:
-        logger.warning(f"⚠️ PostgreSQL connection warning: {e}. Table initialization will retry on next request.")
+        logger.warning(f"⚠️ PostgreSQL connection warning ({type(e).__name__}): {e}. Table initialization will retry on next request.")
         return False
 
 _db_initialized = False

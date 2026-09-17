@@ -87,7 +87,6 @@ api_app.add_middleware(
 # Performance Monitoring Middleware
 @api_app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
-    await ensure_db_initialized()
     start_time = time.time()
     response = await call_next(request)
     process_time = time.time() - start_time
