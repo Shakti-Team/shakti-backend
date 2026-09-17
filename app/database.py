@@ -23,8 +23,8 @@ import asyncio
 
 # Configure connection arguments
 connect_args = {
-    "timeout": 10.0,
-    "command_timeout": 10.0,
+    "timeout": 20.0,
+    "command_timeout": 20.0,
 }
 is_localhost = any(h in database_url.lower() for h in ["localhost", "127.0.0.1", "host.docker.internal"])
 if not settings.POSTGRES_SSL and is_localhost:
@@ -36,7 +36,7 @@ engine: AsyncEngine = create_async_engine(
     pool_pre_ping=True,
     pool_size=10,
     max_overflow=20,
-    pool_timeout=5.0,
+    pool_timeout=20.0,
     connect_args=connect_args,
 )
 
