@@ -17,10 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Expose port
-EXPOSE 8000
+EXPOSE 8080 8000
 
-# Set environment variable for Render port
-ENV PORT=8000
-
-# Run the FastAPI app using Uvicorn
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"]
+# Run the FastAPI app using Uvicorn (uses Cloud Run's dynamic PORT env var, defaults to 8080)
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
