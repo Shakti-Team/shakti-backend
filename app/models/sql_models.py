@@ -45,6 +45,7 @@ class User(Base):
     status = Column(String(32), default="active")
     fcm_tokens = Column(JSON, default=list)
     emergency_contacts = Column(JSON, default=list)
+    phone_number = Column(String(64), index=True, nullable=True)
     last_login_at = Column(DateTime, default=datetime.utcnow)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

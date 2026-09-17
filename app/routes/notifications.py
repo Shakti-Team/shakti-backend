@@ -121,12 +121,44 @@ async def get_all_safety_recipients(user_id: str, db: AsyncSession) -> List[str]
         if other and other != user_id:
             recipients.add(other)
 
-    # 4. If still empty (e.g. testing setup with 2 users), find any other users currently active
-    if not recipients:
-        all_u_stmt = select(User).where(and_(User.firebase_uid != user_id, User.id != user_id)).limit(10)
-        all_u_res = await db.execute(all_u_stmt)
-        for u in all_u_res.scalars().all():
-            recipients.add(u.firebase_uid or u.id)
+    # 4. Emergency Contacts matching phone numbers
+    try:
+        user_res = await db.execute(select(User.emergency_contacts).where(or_(User.firebase_uid == user_id, User.id == user_id)))
+        e_contacts = user_res.scalar() or []
+        if e_contacts:
+            contact_phones = set()
+            for c in e_contacts:
+                if isinstance(c, dict) and c.get("phone"):
+                    raw_phone = str(c["phone"])
+                    digits = "".join(filter(str.isdigit, raw_phone))
+                    if len(digits) >= 4:
+                        contact_phones.add(digits[-10:])
+
+            if contact_phones:
+                all_u_res = await db.execute(select(User.id, User.firebase_uid, User.username, User.emergency_contacts))
+                all_rows = all_u_res.all()
+
+                for row_id, row_fb_uid, row_username, row_contacts in all_rows:
+                    other_id = row_fb_uid or row_id
+                    if not other_id or other_id == user_id or other_id in recipients:
+                        continue
+
+                    row_uname_digits = "".join(filter(str.isdigit, str(row_username or "")))
+                    row_contact_digits = set()
+                    if row_contacts and isinstance(row_contacts, list):
+                        for rc in row_contacts:
+                            if isinstance(rc, dict) and rc.get("phone"):
+                                d = "".join(filter(str.isdigit, str(rc["phone"])))
+                                if len(d) >= 4:
+                                    row_contact_digits.add(d[-10:])
+
+                    for cp in contact_phones:
+                        if (row_uname_digits and (cp in row_uname_digits or row_uname_digits in cp)) or \
+                           any((cp in rcd or rcd in cp) for rcd in row_contact_digits):
+                            recipients.add(other_id)
+                            break
+    except Exception as e:
+        logger.warning(f"Error matching emergency contact phone numbers: {e}")
 
     return list(recipients)
 
