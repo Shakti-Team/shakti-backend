@@ -234,7 +234,7 @@ async def upload_community_media(
     file: UploadFile = File(...),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Secure direct multipart image upload for Community posts and banners (Cloudflare R2 + Local Fallback)."""
+    """Secure direct multipart image upload for Community posts and banners (FastAPI Static + Cloudflare R2 backup)."""
     allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
     if file.content_type and file.content_type.lower() not in allowed_types:
         raise HTTPException(
@@ -246,21 +246,7 @@ async def upload_community_media(
     unique_name = f"{uuid.uuid4().hex}{ext.lower()}"
     file_bytes = await file.read()
 
-    # 1. Cloudflare R2 Upload
-    from app.services.storage_service import storage_service
-    if storage_service.initialized:
-        r2_key = f"community/{unique_name}"
-        r2_url = storage_service.upload_bytes(file_bytes, r2_key, file.content_type or "image/jpeg")
-        if r2_url:
-            return {
-                "status": "success",
-                "file_name": unique_name,
-                "media_url": r2_url,
-                "storage": "cloudflare_r2",
-                "content_type": file.content_type,
-            }
-
-    # 2. Local Fallback
+    # Save to local uploads folder so FastAPI static server handles it directly with HTTP 200
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     upload_folder = os.path.join(parent_dir, "uploads", "community")
     os.makedirs(upload_folder, exist_ok=True)
@@ -270,10 +256,20 @@ async def upload_community_media(
         with open(file_path, "wb") as buffer:
             buffer.write(file_bytes)
     except Exception as e:
-        logger.error(f"Error saving community image: {e}")
+        logger.error(f"Error saving community image locally: {e}")
         raise HTTPException(status_code=500, detail="Failed to store uploaded media.")
 
     relative_url = f"/uploads/community/{unique_name}"
+
+    # Sync to Cloudflare R2 in background/attempt if storage_service is initialized
+    from app.services.storage_service import storage_service
+    if storage_service.initialized:
+        try:
+            r2_key = f"community/{unique_name}"
+            storage_service.upload_bytes(file_bytes, r2_key, file.content_type or "image/jpeg")
+        except Exception as r2_err:
+            logger.warning(f"R2 upload backup failed: {r2_err}")
+
     return {
         "status": "success",
         "file_name": unique_name,
@@ -505,6 +501,9 @@ async def create_post(
         c_id = await db.scalar(c_stmt)
         city_id = c_id
 
+    imgs = payload.image_urls or ([payload.image_url] if payload.image_url else [])
+    primary_img = payload.image_url or (imgs[0] if imgs else None)
+
     post = CommunityPost(
         user_id=user_id,
         city_id=city_id,
@@ -515,9 +514,9 @@ async def create_post(
         approximate_area=payload.approximate_area or payload.city,
         content=payload.content.strip(),
         post_type=payload.category,
-        media_url=payload.image_url,
+        media_url=primary_img,
         media_type="image",
-        image_urls=payload.image_urls or ([payload.image_url] if payload.image_url else []),
+        image_urls=imgs,
         tags=payload.tags or [f"#{payload.city}", f"#{payload.category.replace(' ', '')}"],
         is_anonymous=payload.anonymous,
         duration_hours=payload.duration_hours,
