@@ -38,6 +38,7 @@ from app.models.sql_models import (
     HelpRequest,
     MarketplaceListing,
     User,
+    MerchantProfile,
 )
 from app.models.community import (
     CommunityPostCreate,
@@ -48,6 +49,8 @@ from app.models.community import (
     TravelTogetherCreate,
     SafeJourneyCreate,
     TrustedPlaceCreate,
+    MerchantProfileCreate,
+    BannerCampaignCreate,
     HelpRequestCreate,
     MarketplaceListingCreate,
     JobApplyCreate,
@@ -608,14 +611,31 @@ async def create_post(
     imgs = payload.image_urls or ([payload.image_url] if payload.image_url else [])
     primary_img = payload.image_url or (imgs[0] if imgs else None)
 
+    # Fetch merchant profile if business post
+    m_profile = None
+    if payload.is_business_post or (db_user and getattr(db_user, 'is_merchant', False)):
+        m_stmt = select(MerchantProfile).where(MerchantProfile.user_id == user_id)
+        m_res = await db.execute(m_stmt)
+        m_profile = m_res.scalars().first()
+
+    author_name = "Anonymous Sister" if payload.anonymous else real_author_name
+    author_avatar = "" if payload.anonymous else real_avatar
+    author_role = "Protected Member" if payload.anonymous else "Verified Member"
+
+    if payload.is_business_post and m_profile:
+        author_name = m_profile.shop_name
+        if m_profile.logo_url:
+            author_avatar = m_profile.logo_url
+        author_role = "Prime Partner 👑"
+
     post = CommunityPost(
         user_id=user_id,
         city_id=city_id,
         city_name=payload.city,
-        author_name="Anonymous Sister" if payload.anonymous else real_author_name,
-        author_avatar="" if payload.anonymous else real_avatar,
-        author_role="Protected Sister" if payload.anonymous else "Verified Sister",
-        approximate_area=payload.approximate_area or payload.city,
+        author_name=author_name,
+        author_avatar=author_avatar,
+        author_role=author_role,
+        approximate_area=payload.approximate_area or (m_profile.landmark if m_profile else payload.city),
         content=payload.content.strip(),
         post_type=payload.category,
         media_url=primary_img,
@@ -623,6 +643,10 @@ async def create_post(
         image_urls=imgs,
         tags=payload.tags or [f"#{payload.city}", f"#{payload.category.replace(' ', '')}"],
         is_anonymous=payload.anonymous,
+        is_business_post=payload.is_business_post,
+        original_price=payload.original_price,
+        offer_price=payload.offer_price,
+        whatsapp_cta=payload.whatsapp_cta or (m_profile.whatsapp_number if m_profile else None),
         duration_hours=payload.duration_hours,
         expires_at=expires_at,
         likes=0,
@@ -630,6 +654,8 @@ async def create_post(
         status="active",
     )
     db.add(post)
+    if m_profile and payload.is_business_post:
+        m_profile.total_deals_posted = (m_profile.total_deals_posted or 0) + 1
     await db.commit()
     await db.refresh(post)
 
@@ -981,3 +1007,129 @@ async def add_trusted_place(
         "name": place.name,
         "message": "Trusted place saved for routine-aware safety monitoring.",
     }
+
+
+# ── 15. Shakti Business / Prime Partner Endpoints ──
+
+@router.post("/merchant/register")
+async def register_merchant_profile(
+    payload: MerchantProfileCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Registers or updates a Shakti Prime Business Profile for the current user.
+    Upgrades user account to is_merchant = True.
+    """
+    stmt = select(MerchantProfile).where(MerchantProfile.user_id == user_id)
+    res = await db.execute(stmt)
+    merchant = res.scalars().first()
+
+    if not merchant:
+        merchant = MerchantProfile(
+            user_id=user_id,
+            shop_name=payload.shop_name.strip(),
+            category=payload.category,
+            address=payload.address.strip(),
+            landmark=payload.landmark.strip(),
+            city_name=payload.city,
+            whatsapp_number=payload.whatsapp_number.strip(),
+            logo_url=payload.logo_url,
+            banner_url=payload.banner_url,
+            description=payload.description or "",
+            safe_haven_committed=payload.safe_haven_committed,
+            is_verified=True,
+            is_prime_active=True,
+            prime_tier="prime_partner",
+        )
+        db.add(merchant)
+    else:
+        merchant.shop_name = payload.shop_name.strip()
+        merchant.category = payload.category
+        merchant.address = payload.address.strip()
+        merchant.landmark = payload.landmark.strip()
+        merchant.city_name = payload.city
+        merchant.whatsapp_number = payload.whatsapp_number.strip()
+        if payload.logo_url:
+            merchant.logo_url = payload.logo_url
+        if payload.banner_url:
+            merchant.banner_url = payload.banner_url
+        merchant.description = payload.description or merchant.description
+        merchant.safe_haven_committed = payload.safe_haven_committed
+        merchant.is_prime_active = True
+
+    # Mark user as merchant
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    db_user = u_res.scalars().first()
+    if db_user:
+        db_user.is_merchant = True
+        db_user.merchant_id = merchant.id
+
+    await db.commit()
+    await db.refresh(merchant)
+
+    return {
+        "status": "success",
+        "message": "Congratulations! You are now a Shakti Prime Business Partner.",
+        "merchant": merchant.to_dict(),
+    }
+
+
+@router.get("/merchant/profile")
+async def get_merchant_profile(
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetches the merchant profile for the logged-in user."""
+    stmt = select(MerchantProfile).where(MerchantProfile.user_id == user_id)
+    res = await db.execute(stmt)
+    merchant = res.scalars().first()
+    if not merchant:
+        raise HTTPException(status_code=404, detail="No merchant profile found for this user.")
+
+    return {"status": "success", "merchant": merchant.to_dict()}
+
+
+@router.post("/merchant/banner-campaign")
+async def create_banner_campaign(
+    payload: BannerCampaignCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Creates a top-level pinned Sponsored Carousel Banner on the Community Home feed.
+    """
+    m_stmt = select(MerchantProfile).where(MerchantProfile.user_id == user_id)
+    m_res = await db.execute(m_stmt)
+    merchant = m_res.scalars().first()
+
+    company_name = merchant.shop_name if merchant else payload.title
+    whatsapp = payload.whatsapp_number or (merchant.whatsapp_number if merchant else "")
+
+    promo = CommunityPromo(
+        tag=payload.tag,
+        title=payload.title.strip(),
+        subtitle=payload.subtitle.strip(),
+        cta_text=payload.cta_text,
+        badge_color="#E11D48",
+        gradient_colors=["#FFF1F5", "#FFE4EC"],
+        action_type="whatsapp" if whatsapp else "internal",
+        action_value=whatsapp,
+        image_url=payload.image_url,
+        company_name=company_name,
+        city_name=payload.city,
+        tier="top_sponsored",
+        merchant_id=merchant.id if merchant else None,
+        is_active=True,
+    )
+    db.add(promo)
+    await db.commit()
+    await db.refresh(promo)
+
+    return {
+        "status": "success",
+        "message": "Top Sponsored Banner published successfully!",
+        "promo": promo.to_dict(),
+    }
+

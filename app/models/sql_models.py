@@ -46,6 +46,8 @@ class User(Base):
     fcm_tokens = Column(JSON, default=list)
     emergency_contacts = Column(JSON, default=list)
     phone_number = Column(String(64), index=True, nullable=True)
+    is_merchant = Column(Boolean, default=False)
+    merchant_id = Column(String(64), nullable=True)
     last_login_at = Column(DateTime, default=datetime.utcnow)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -68,6 +70,8 @@ class User(Base):
             "is_profile_complete": bool(self.is_profile_complete),
             "profile_completed_at": self.profile_completed_at.isoformat() if self.profile_completed_at else None,
             "is_voice_setup_complete": bool(self.is_voice_setup_complete),
+            "is_merchant": bool(self.is_merchant),
+            "merchant_id": self.merchant_id or "",
             "has_emergency_contacts": len(contacts) >= 2,
             "emergency_contacts": contacts,
             "city_id": self.city_id or "",
@@ -508,6 +512,11 @@ class CommunityPost(Base):
     image_urls = Column(JSON, default=list)
     tags = Column(JSON, default=list)
     is_anonymous = Column(Boolean, default=False)
+    is_business_post = Column(Boolean, default=False)
+    original_price = Column(Float, nullable=True)
+    offer_price = Column(Float, nullable=True)
+    deal_valid_until = Column(DateTime, nullable=True)
+    whatsapp_cta = Column(String(32), nullable=True)
     duration_hours = Column(Integer, default=24)
     expires_at = Column(DateTime, index=True, nullable=True)
     likes = Column(Integer, default=0)
@@ -527,7 +536,7 @@ class CommunityPost(Base):
             "author_id": "anonymous_sister" if is_anon else self.user_id,
             "author_name": "Anonymous Sister" if is_anon else (self.author_name or "Sister"),
             "author_avatar": "" if is_anon else (self.author_avatar or ""),
-            "author_role": "Protected Sister" if is_anon else (self.author_role or "Verified Sister"),
+            "author_role": "Protected Member" if is_anon else (self.author_role or "Verified Member"),
             "approximate_area": self.approximate_area or self.city_name or "Nearby",
             "city": self.city_name or "Nanded",
             "city_id": self.city_id,
@@ -540,6 +549,11 @@ class CommunityPost(Base):
             "tags": self.tags or [],
             "anonymous": is_anon,
             "is_anonymous": is_anon,
+            "is_business_post": bool(self.is_business_post),
+            "original_price": self.original_price,
+            "offer_price": self.offer_price,
+            "deal_valid_until": self.deal_valid_until.isoformat() if self.deal_valid_until else None,
+            "whatsapp_cta": self.whatsapp_cta,
             "duration_hours": self.duration_hours,
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "likes": self.likes or 0,
@@ -690,6 +704,10 @@ class CommunityPromo(Base):
     image_url = Column(Text, nullable=True)
     company_name = Column(String(255), nullable=True)
     city_name = Column(String(128), index=True, nullable=True)
+    tier = Column(String(32), default="standard")  # 'standard', 'top_sponsored'
+    merchant_id = Column(String(64), index=True, nullable=True)
+    impressions_count = Column(Integer, default=0)
+    clicks_count = Column(Integer, default=0)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -707,7 +725,56 @@ class CommunityPromo(Base):
             "image_url": self.image_url,
             "company_name": self.company_name,
             "city": self.city_name,
+            "tier": self.tier or "standard",
+            "merchant_id": self.merchant_id,
+            "impressions_count": self.impressions_count or 0,
+            "clicks_count": self.clicks_count or 0,
             "is_active": self.is_active,
+        }
+
+class MerchantProfile(Base):
+    __tablename__ = "merchant_profiles"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), unique=True, index=True, nullable=False)
+    shop_name = Column(String(255), nullable=False)
+    category = Column(String(64), nullable=False)
+    address = Column(Text, default="")
+    landmark = Column(String(255), default="")
+    city_name = Column(String(128), index=True, default="Nanded")
+    whatsapp_number = Column(String(20), nullable=False)
+    logo_url = Column(Text, nullable=True)
+    banner_url = Column(Text, nullable=True)
+    description = Column(Text, default="")
+    is_verified = Column(Boolean, default=True)
+    is_prime_active = Column(Boolean, default=True)
+    prime_tier = Column(String(32), default="prime_partner")  # 'prime_partner', 'prime_featured'
+    prime_expires_at = Column(DateTime, nullable=True)
+    safe_haven_committed = Column(Boolean, default=True)
+    total_deals_posted = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "shop_name": self.shop_name,
+            "category": self.category,
+            "address": self.address,
+            "landmark": self.landmark,
+            "city": self.city_name,
+            "whatsapp_number": self.whatsapp_number,
+            "logo_url": self.logo_url or "",
+            "banner_url": self.banner_url or "",
+            "description": self.description or "",
+            "is_verified": bool(self.is_verified),
+            "is_prime_active": bool(self.is_prime_active),
+            "prime_tier": self.prime_tier or "prime_partner",
+            "prime_expires_at": self.prime_expires_at.isoformat() if self.prime_expires_at else None,
+            "safe_haven_committed": bool(self.safe_haven_committed),
+            "total_deals_posted": self.total_deals_posted or 0,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
 class PostReport(Base):

@@ -39,6 +39,35 @@ class CommunityPostCreate(BaseModel):
     tags: List[str] = Field(default_factory=list)
     visibility: Literal["public", "friends_only", "trusted_circle"] = "public"
     anonymous: bool = False
+    is_business_post: bool = False
+    original_price: Optional[float] = None
+    offer_price: Optional[float] = None
+    deal_valid_until: Optional[str] = None
+    whatsapp_cta: Optional[str] = None
+
+
+class MerchantProfileCreate(BaseModel):
+    shop_name: str
+    category: str
+    address: str = ""
+    landmark: str = ""
+    city: str = "Nanded"
+    whatsapp_number: str
+    logo_url: Optional[str] = None
+    banner_url: Optional[str] = None
+    description: Optional[str] = ""
+    safe_haven_committed: bool = True
+
+
+class BannerCampaignCreate(BaseModel):
+    title: str
+    subtitle: str = ""
+    tag: str = "SPONSORED SPOTLIGHT"
+    image_url: str
+    whatsapp_number: Optional[str] = None
+    cta_text: str = "Order on WhatsApp"
+    duration_days: int = 7
+    city: str = "Nanded"
 
 
 class CommunityCommentCreate(BaseModel):

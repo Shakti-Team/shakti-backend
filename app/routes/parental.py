@@ -64,6 +64,7 @@ async def list_guardians(uid: str = Depends(get_current_user), db: AsyncSession 
         stmt = select(User).where(or_(User.firebase_uid == other_id, User.id == other_id))
         res = await db.execute(stmt)
         other_user = res.scalars().first()
+        name_str = (other_user.name or f"{(other_user.first_name or '')} {(other_user.last_name or '')}".strip()) if other_user else ""
         enriched.append({
             "guardian_id": row["guardian_id"],
             "child_id": row["child_id"],
@@ -72,7 +73,10 @@ async def list_guardians(uid: str = Depends(get_current_user), db: AsyncSession 
             "role": "guardian" if row["guardian_id"] == uid else "child",
             "is_my_child": (row["guardian_id"] == uid),
             "is_my_guardian": (row["child_id"] == uid),
-            "other_name": (other_user.name or f"{other_user.first_name} {other_user.last_name}".strip()) if other_user else "",
+            "username": other_user.username if (other_user and other_user.username) else (name_str or "Guardian"),
+            "name": name_str or "User",
+            "other_name": name_str or "User",
+            "profile_picture_url": other_user.profile_picture_url if other_user else "",
             "other_profile_pic": other_user.profile_picture_url if other_user else "",
             "created_at": row.get("created_at"),
         })
