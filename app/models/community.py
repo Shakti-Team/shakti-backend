@@ -136,3 +136,15 @@ class JobApplyCreate(BaseModel):
 
 class EventJoinCreate(BaseModel):
     notes: Optional[str] = None
+
+
+class JobCreate(BaseModel):
+    title: str
+    company: str
+    salary: Optional[str] = "Negotiable"
+    location: str = ""
+    description: Optional[str] = ""
+    city_name: str = "Nanded"
+    category: str = "Gigs & Jobs"
+    apply_url: Optional[str] = None
+    contact_email: Optional[str] = None

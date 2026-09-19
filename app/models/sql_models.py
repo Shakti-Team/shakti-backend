@@ -629,6 +629,7 @@ class CommunityJob(Base):
     __tablename__ = "community_jobs"
 
     id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), nullable=True, index=True)  # Who posted this job
     title = Column(String(255), nullable=False)
     company = Column(String(255), nullable=False)
     salary = Column(String(128), default="Negotiable")
@@ -644,6 +645,7 @@ class CommunityJob(Base):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "user_id": self.user_id or "",
             "title": self.title,
             "company": self.company,
             "salary": self.salary,

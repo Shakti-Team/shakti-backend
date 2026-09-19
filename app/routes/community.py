@@ -55,6 +55,7 @@ from app.models.community import (
     MarketplaceListingCreate,
     JobApplyCreate,
     EventJoinCreate,
+    JobCreate,
 )
 
 logger = logging.getLogger(__name__)
@@ -159,77 +160,29 @@ async def ensure_seed_data(db: AsyncSession):
             db.add(p)
         await db.commit()
 
-    jobs_count = await db.scalar(select(func.count(CommunityJob.id)))
-    if not jobs_count:
-        sample_jobs = [
-            CommunityJob(
-                title="Part-time Python & Flutter Tutor",
-                company="CodersSakhi EdTech",
-                salary="₹18k - ₹28k / mo",
-                location="SGGS Campus Area, Nanded",
-                city_name="Nanded",
-                category="Gigs & Jobs",
-                description="Mentor women engineering students in mobile app development.",
-            ),
-            CommunityJob(
-                title="Community Growth & Social Media Lead",
-                company="EmpowerHer Foundation",
-                salary="₹15k - ₹22k / mo",
-                location="Shivaji Nagar, Nanded",
-                city_name="Nanded",
-                category="Gigs & Jobs",
-                description="Manage safety workshops and digital presence for Shakti chapter.",
-            ),
-            CommunityJob(
-                title="UI/UX Design Intern (Female Preferred)",
-                company="TechVanguard Labs",
-                salary="₹10k - ₹15k / mo",
-                location="Vishnupuri, Nanded",
-                city_name="Nanded",
-                category="Gigs & Jobs",
-                description="Design accessible mobile interfaces for local women entrepreneurs.",
-            ),
-        ]
-        for j in sample_jobs:
-            db.add(j)
-        await db.commit()
-
-    events_count = await db.scalar(select(func.count(CommunityEvent.id)))
-    if not events_count:
-        sample_events = [
-            CommunityEvent(
-                title="Women in Code: Hack & Build Weekend 💻",
-                organizer="Shakti Community & ACM-W",
-                location="Incubation Center, SGGS",
-                city_name="Nanded",
-                date_str="This Saturday",
-                time_str="10:00 AM",
-                category="Events & Meetups",
-            ),
-            CommunityEvent(
-                title="Free Women's Health & Hemoglobin Screening Camp 🩺",
-                organizer="Nanded Health Circle",
-                location="Community Hall, Station Road",
-                city_name="Nanded",
-                date_str="This Sunday",
-                time_str="9:00 AM",
-                category="Events & Meetups",
-            ),
-            CommunityEvent(
-                title="Sisterhood Night Walk & Safety Audit 🌙",
-                organizer="Nirbhaya Safe Streets",
-                location="Shivaji Statue Circle",
-                city_name="Nanded",
-                date_str="Next Friday",
-                time_str="7:30 PM",
-                category="Events & Meetups",
-            ),
-        ]
-        for e in sample_events:
-            db.add(e)
-        await db.commit()
+    # ── Remove fake seed jobs & events: no seeding so DB stays clean ──
+    # Users post their own real jobs via POST /api/community/jobs
 
     _seed_data_done = True
+
+
+async def _cleanup_expired_posts(db: AsyncSession):
+    """Physically purge posts that are expired or manually removed. Non-blocking background cleanup."""
+    try:
+        now = datetime.utcnow()
+        stmt = delete(CommunityPost).where(
+            or_(
+                CommunityPost.status == "removed",
+                and_(
+                    CommunityPost.expires_at != None,
+                    CommunityPost.expires_at < now,
+                ),
+            )
+        )
+        await db.execute(stmt)
+        await db.commit()
+    except Exception as e:
+        logger.warning(f"Cleanup expired posts warning: {e}")
 
 
 # ── 1. Cities ──
@@ -399,6 +352,9 @@ async def get_community_home(
     db: AsyncSession = Depends(get_db),
 ):
     await ensure_seed_data(db)
+    # Non-blocking background cleanup of expired/removed posts
+    import asyncio
+    asyncio.ensure_future(_cleanup_expired_posts(db))
 
     city_str = city if isinstance(city, str) else "Nanded"
     cat_str = category if isinstance(category, str) else "All"
@@ -899,6 +855,51 @@ async def block_user(
 
 
 # ── 11. Jobs & Events Actions ──
+@router.post("/jobs", status_code=status.HTTP_201_CREATED)
+async def create_job(
+    payload: JobCreate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """Any authenticated user can post a job/gig listing."""
+    job = CommunityJob(
+        user_id=user_id,
+        title=payload.title.strip(),
+        company=payload.company.strip(),
+        salary=payload.salary or "Negotiable",
+        location=payload.location.strip(),
+        description=(payload.description or "").strip(),
+        city_name=payload.city_name,
+        category=payload.category,
+        apply_url=payload.apply_url,
+        contact_email=payload.contact_email,
+        status="active",
+    )
+    db.add(job)
+    await db.commit()
+    await db.refresh(job)
+    return job.to_dict()
+
+
+@router.delete("/jobs/{job_id}")
+async def delete_job(
+    job_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """Only the poster can delete their own job listing."""
+    j_stmt = select(CommunityJob).where(CommunityJob.id == job_id)
+    j_res = await db.execute(j_stmt)
+    job = j_res.scalars().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this job.")
+    job.status = "removed"
+    await db.commit()
+    return {"status": "success", "message": "Job removed successfully."}
+
+
 @router.post("/jobs/{job_id}/apply")
 async def apply_for_job(
     job_id: str,

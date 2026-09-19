@@ -57,6 +57,8 @@ async def init_db() -> bool:
         migrations = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(64)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(128)",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(255) DEFAULT ''",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(128) DEFAULT ''",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name VARCHAR(128) DEFAULT ''",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(32) DEFAULT 'Prefer not to say'",
@@ -71,6 +73,8 @@ async def init_db() -> bool:
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_tokens JSON DEFAULT '[]'::json",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contacts JSON DEFAULT '[]'::json",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_merchant BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS merchant_id VARCHAR(64)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP DEFAULT NOW()",
         ]
         try:
