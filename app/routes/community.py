@@ -166,21 +166,23 @@ async def ensure_seed_data(db: AsyncSession):
     _seed_data_done = True
 
 
-async def _cleanup_expired_posts(db: AsyncSession):
-    """Physically purge posts that are expired or manually removed. Non-blocking background cleanup."""
+async def _cleanup_expired_posts():
+    """Physically purge posts that are expired or manually removed. Non-blocking background cleanup with independent session."""
     try:
-        now = datetime.utcnow()
-        stmt = delete(CommunityPost).where(
-            or_(
-                CommunityPost.status == "removed",
-                and_(
-                    CommunityPost.expires_at != None,
-                    CommunityPost.expires_at < now,
-                ),
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as session:
+            now = datetime.utcnow()
+            stmt = delete(CommunityPost).where(
+                or_(
+                    CommunityPost.status == "removed",
+                    and_(
+                        CommunityPost.expires_at != None,
+                        CommunityPost.expires_at < now,
+                    ),
+                )
             )
-        )
-        await db.execute(stmt)
-        await db.commit()
+            await session.execute(stmt)
+            await session.commit()
     except Exception as e:
         logger.warning(f"Cleanup expired posts warning: {e}")
 
@@ -354,7 +356,7 @@ async def get_community_home(
     await ensure_seed_data(db)
     # Non-blocking background cleanup of expired/removed posts
     import asyncio
-    asyncio.ensure_future(_cleanup_expired_posts(db))
+    asyncio.create_task(_cleanup_expired_posts())
 
     city_str = city if isinstance(city, str) else "Nanded"
     cat_str = category if isinstance(category, str) else "All"
