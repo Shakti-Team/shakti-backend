@@ -161,17 +161,26 @@ If violation:
 }}
 """
         try:
-            model = genai.GenerativeModel(
-                model_name="gemini-flash-latest",
-                generation_config={"response_mime_type": "application/json"}
-            )
-            response = await asyncio.wait_for(
-                asyncio.to_thread(model.generate_content, prompt),
-                timeout=4.0
-            )
-            parsed = _safe_parse_json(response.text)
-            if parsed:
-                return parsed
+            models_to_try = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"]
+            response = None
+            for m_name in models_to_try:
+                try:
+                    model = genai.GenerativeModel(model_name=m_name)
+                    response = await asyncio.wait_for(
+                        asyncio.to_thread(model.generate_content, prompt),
+                        timeout=5.0
+                    )
+                    if response:
+                        break
+                except Exception as me:
+                    if "404" in str(me) or "not found" in str(me).lower() or "429" in str(me):
+                        continue
+                    raise me
+
+            if response:
+                parsed = _safe_parse_json(response.text)
+                if parsed:
+                    return parsed
             return {"safe": True, "action": "allow"}
         except Exception as e:
             err_str = str(e).lower()
@@ -195,13 +204,13 @@ If violation:
             return {"safe": True, "action": "allow"}
 
         prompt = """
-Analyze this uploaded image for a women's safety & community social app:
+Analyze this uploaded image for a women's safety & community social app.
 Check strictly for:
-1. Adult nudity, exposed genitals, breasts, buttocks, sexual intercourse, penetration, blowjob, pornographic scenes.
-2. Sexually suggestive poses or intimate exposure.
+1. Adult nudity, exposed genitals, breasts, buttocks, sexual intercourse, penetration, blowjob, pornographic scenes, or sex acts.
+2. Sexually suggestive poses, exposed private areas, or intimate exposure.
 3. Gore, graphic wounds, or severe blood violence.
 
-Respond ONLY with valid JSON:
+Respond ONLY with valid JSON without markdown code blocks:
 {
   "safe": true,
   "action": "allow",
@@ -221,17 +230,29 @@ If Nudity / Sexual / NSFW content detected:
 }
 """
         try:
-            model = genai.GenerativeModel(
-                model_name="gemini-flash-latest"
-            )
+            models_to_try = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"]
+            response = None
             contents = [
                 {"mime_type": mime_type, "data": image_bytes},
                 prompt
             ]
-            response = await asyncio.wait_for(
-                asyncio.to_thread(model.generate_content, contents),
-                timeout=6.0
-            )
+            
+            for m_name in models_to_try:
+                try:
+                    model = genai.GenerativeModel(model_name=m_name)
+                    response = await asyncio.wait_for(
+                        asyncio.to_thread(model.generate_content, contents),
+                        timeout=8.0
+                    )
+                    if response:
+                        break
+                except Exception as me:
+                    if "404" in str(me) or "not found" in str(me).lower() or "429" in str(me):
+                        continue
+                    raise me
+
+            if not response:
+                return {"safe": True, "action": "allow"}
 
             # 1. Check if Gemini Safety Filter blocked the candidate
             if hasattr(response, 'candidates') and response.candidates:
@@ -252,7 +273,7 @@ If Nudity / Sexual / NSFW content detected:
                 return parsed
 
             # If response contains explicit keywords
-            if any(w in raw_text.lower() for w in ["nudity", "sexual", "genitalia", "intercourse", "nsfw", "porn", "exposed"]):
+            if any(w in raw_text.lower() for w in ["nudity", "sexual", "genitalia", "intercourse", "nsfw", "porn", "exposed", "erotic"]):
                 return {
                     "safe": False,
                     "action": "block",
