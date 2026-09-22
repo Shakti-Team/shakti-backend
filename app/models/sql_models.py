@@ -74,6 +74,7 @@ class User(Base):
             "merchant_id": self.merchant_id or "",
             "has_emergency_contacts": len(contacts) >= 2,
             "emergency_contacts": contacts,
+            "phone_number": self.phone_number or "",
             "city_id": self.city_id or "",
             "city_name": self.city_name or "",
             "preferred_language": self.preferred_language or "en",

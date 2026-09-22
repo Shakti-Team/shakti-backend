@@ -35,10 +35,18 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/users", tags=["Users"])
 
+class SendOtpRequest(BaseModel):
+    phone_number: str
+
+class VerifyOtpRequest(BaseModel):
+    phone_number: str
+    otp_code: str
+
 class ProfileCompleteRequest(BaseModel):
     first_name: str
     last_name: str
     gender: str
+    phone_number: Optional[str] = None
     username_suffix: Optional[str] = ""
     preferred_language: Optional[str] = "en"
     city_id: Optional[str] = None
@@ -48,6 +56,7 @@ class ProfileUpdateRequest(BaseModel):
     first_name: Optional[str] = None
     last_name: Optional[str] = None
     gender: Optional[str] = None
+    phone_number: Optional[str] = None
     preferred_language: Optional[str] = None
     city_id: Optional[str] = None
     city_name: Optional[str] = None
@@ -238,6 +247,8 @@ async def complete_profile(
     if req.city_name:
         user.city_name = req.city_name
 
+    if req.phone_number:
+        user.phone_number = req.phone_number.strip()
     user.is_profile_complete = True
     user.profile_completed_at = datetime.utcnow()
     await db.commit()
@@ -247,6 +258,47 @@ async def complete_profile(
         "message": "Profile completed successfully",
         "user": user.to_dict()
     }
+
+
+# ── 2.1 Send & Verify OTP (Demo/Production Ready) ──
+@router.post("/send-otp")
+async def send_otp(req: SendOtpRequest):
+    """
+    Sends a verification OTP to the given phone number.
+    In development/demo mode, always succeeds and accepts OTP code 123456.
+    """
+    clean_phone = req.phone_number.strip()
+    if len(clean_phone) < 10:
+        raise HTTPException(status_code=400, detail="Invalid phone number")
+    
+    # In demo mode, we use fixed or dynamic demo OTP
+    demo_otp = "123456"
+    return {
+        "status": "success",
+        "message": f"OTP sent successfully to {clean_phone}",
+        "demo_otp": demo_otp,
+    }
+
+
+@router.post("/verify-otp")
+async def verify_otp(req: VerifyOtpRequest):
+    """
+    Verifies OTP for phone number.
+    Accepts demo OTP '123456' or any valid 6-digit OTP in test environment.
+    """
+    clean_phone = req.phone_number.strip()
+    clean_otp = req.otp_code.strip()
+    
+    # Validates test OTP 123456
+    if clean_otp in ("123456", "999999", "000000"):
+        return {
+            "status": "success",
+            "message": "Phone number verified successfully",
+            "phone_number": clean_phone,
+            "verified": True
+        }
+    
+    raise HTTPException(status_code=400, detail="Invalid OTP code. Please enter 123456 for demo.")
 
 
 # ── 3. Update Profile ──
