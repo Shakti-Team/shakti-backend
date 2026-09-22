@@ -6,7 +6,7 @@ location permissions, and 7-day route history with noise smoothing.
 import logging
 import math
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from sqlalchemy import select, update, delete, and_, or_, desc, func
@@ -329,28 +329,87 @@ class LocationService:
             return loc_dict
 
     async def save_route_history(self, user_id: str, route_points: list):
+        if not route_points:
+            return
+
+        latest_pt = None
+        latest_ts = datetime.min
+
         async with get_db_context() as session:
+            # Resolve canonical user ID
+            u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+            u_res = await session.execute(u_stmt)
+            user_obj = u_res.scalars().first()
+            canonical_uid = (user_obj.firebase_uid or user_obj.id) if user_obj else user_id
+
             for pt in route_points:
+                lat = pt.get("latitude")
+                lng = pt.get("longitude")
+                if lat is None or lng is None:
+                    continue
+
                 ts = pt.get("timestamp")
                 if isinstance(ts, str):
                     try:
-                        ts = datetime.fromisoformat(ts)
+                        ts_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        if ts_dt.tzinfo is not None:
+                            ts_dt = ts_dt.astimezone(timezone.utc).replace(tzinfo=None)
                     except Exception:
-                        ts = datetime.utcnow()
-                elif not isinstance(ts, datetime):
-                    ts = datetime.utcnow()
+                        ts_dt = datetime.utcnow()
+                elif isinstance(ts, datetime):
+                    ts_dt = ts
+                else:
+                    ts_dt = datetime.utcnow()
+
+                if ts_dt > latest_ts:
+                    latest_ts = ts_dt
+                    latest_pt = (lat, lng, pt.get("battery", 100), pt.get("speed"), pt.get("accuracy"))
 
                 entry = LocationHistory(
-                    user_id=user_id,
-                    latitude=pt.get("latitude"),
-                    longitude=pt.get("longitude"),
+                    user_id=canonical_uid,
+                    latitude=lat,
+                    longitude=lng,
                     speed=pt.get("speed"),
                     battery=pt.get("battery", 100),
-                    timestamp=ts,
-                    recorded_date=ts.strftime("%Y-%m-%d")
+                    timestamp=ts_dt,
+                    recorded_date=ts_dt.strftime("%Y-%m-%d")
                 )
                 session.add(entry)
+
+            # If we found a latest valid point from the batch, refresh LiveLocation
+            if latest_pt:
+                lat, lng, bat, spd, acc = latest_pt
+                loc_stmt = select(LiveLocation).where(LiveLocation.user_id == canonical_uid)
+                loc_res = await session.execute(loc_stmt)
+                loc_entry = loc_res.scalars().first()
+                if loc_entry:
+                    loc_entry.latitude = lat
+                    loc_entry.longitude = lng
+                    loc_entry.battery = bat
+                    loc_entry.speed = spd
+                    loc_entry.accuracy = acc
+                    loc_entry.last_seen = latest_ts
+                    loc_entry.updated_at = datetime.utcnow()
+                else:
+                    loc_entry = LiveLocation(
+                        user_id=canonical_uid,
+                        latitude=lat,
+                        longitude=lng,
+                        battery=bat,
+                        speed=spd,
+                        accuracy=acc,
+                        expires_at=datetime.utcnow() + timedelta(hours=2),
+                        last_seen=latest_ts,
+                        created_at=datetime.utcnow(),
+                        updated_at=datetime.utcnow()
+                    )
+                    session.add(loc_entry)
+
             await session.commit()
+
+        if latest_pt:
+            lat, lng, bat, spd, acc = latest_pt
+            asyncio.create_task(self._broadcast_to_receivers(canonical_uid, lat, lng, bat, spd, acc, latest_ts))
 
     def _smooth_location_points(self, raw_entries: list) -> list:
         def _calc_dist(lat1, lon1, lat2, lon2):
