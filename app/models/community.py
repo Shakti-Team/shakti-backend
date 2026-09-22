@@ -44,6 +44,17 @@ class CommunityPostCreate(BaseModel):
     offer_price: Optional[float] = None
     deal_valid_until: Optional[str] = None
     whatsapp_cta: Optional[str] = None
+    device_id: Optional[str] = None
+
+
+class CommunityPostUpdate(BaseModel):
+    content: Optional[str] = None
+    category: Optional[str] = None
+    approximate_area: Optional[str] = None
+    is_business_post: Optional[bool] = None
+    original_price: Optional[float] = None
+    offer_price: Optional[float] = None
+    whatsapp_cta: Optional[str] = None
 
 
 class MerchantProfileCreate(BaseModel):
@@ -73,6 +84,7 @@ class BannerCampaignCreate(BaseModel):
 class CommunityCommentCreate(BaseModel):
     content: str
     parent_comment_id: Optional[str] = None
+    device_id: Optional[str] = None
     anonymous: bool = False
 
 

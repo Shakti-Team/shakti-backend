@@ -12,13 +12,14 @@ from PIL import Image, ImageOps
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, Depends, Query, HTTPException, status, Header, UploadFile, File, Form
+from fastapi import APIRouter, Depends, Query, HTTPException, status, Header, UploadFile, File, Form, Request
 from fastapi.responses import Response, FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func, and_, or_, delete
 
 from app.database import get_db
 from app.routes.users import get_current_user_id
+from app.services.content_moderation_service import content_moderator
 from app.models.sql_models import (
     City,
     CommunityPost,
@@ -39,9 +40,12 @@ from app.models.sql_models import (
     MarketplaceListing,
     User,
     MerchantProfile,
+    DeviceBan,
+    SafetyAuditLog,
 )
 from app.models.community import (
     CommunityPostCreate,
+    CommunityPostUpdate,
     CommunityCommentCreate,
     PostReportCreate,
     CommentReportCreate,
@@ -248,6 +252,26 @@ async def upload_community_media(
 
     # Smart WebP Compression & EXIF Rotation (Reduces 8MB photos to ~150KB while keeping high visual quality)
     compressed_bytes, content_type = compress_and_optimize_image(raw_bytes)
+
+    # 🛡️ AI Vision NSFW & Nudity Moderation Check (Rejects adult/NSFW photos instantly)
+    img_mod = await content_moderator.moderate_image_bytes(compressed_bytes, content_type)
+    if not img_mod.get("safe", True) or img_mod.get("action") == "block":
+        print(
+            f"\n"
+            f"╔══════════════════════════════════════════════════════════════════════════════╗\n"
+            f"║ 🚨 [SAFETY SHIELD BLOCKED NSFW/NUDITY IMAGE UPLOAD]                          ║\n"
+            f"╠══════════════════════════════════════════════════════════════════════════════╣\n"
+            f"║ 👤 User ID      : {user_id}\n"
+            f"║ 📁 File Type    : {content_type} (Size: {len(raw_bytes)} bytes)\n"
+            f"║ 🛑 Vision Reason: {img_mod.get('reason', 'Nudity or sexually explicit content')}\n"
+            f"╚══════════════════════════════════════════════════════════════════════════════╝\n",
+            flush=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"⚠️ Media rejected: {img_mod.get('reason', 'Nudity or sexually explicit content detected.')} Violates community guidelines."
+        )
+
     unique_name = f"{uuid.uuid4().hex}.webp"
 
     # 1. Save to Cloudflare R2 Cloud Storage (Primary persistent storage across Cloud Run instances)
@@ -541,13 +565,93 @@ async def get_community_home(
     }
 
 
-# ── 4. Create Post ──
+# ── 4. Create Post (with Multilingual AI Moderation & Device Banning) ──
 @router.post("/posts", status_code=status.HTTP_201_CREATED)
 async def create_post(
     payload: CommunityPostCreate,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
+    # 1. Device Hardware Ban Check
+    client_ip = request.client.host if request.client else ""
+    device_id = payload.device_id or request.headers.get("x-device-id") or ""
+    if device_id:
+        ban_stmt = select(DeviceBan).where(and_(DeviceBan.device_id == device_id, DeviceBan.is_active == True))
+        ban_res = await db.execute(ban_stmt)
+        if ban_res.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your device has been permanently blocked due to violations of Shakti safety guidelines."
+            )
+
+    imgs = payload.image_urls or ([payload.image_url] if payload.image_url else [])
+    primary_img = payload.image_url or (imgs[0] if imgs else None)
+
+    # 2. Multilingual (Hindi, Marathi, English) & Vision NSFW AI Content Moderation
+    is_allowed, mod_message, mod_meta = await content_moderator.moderate_submission(
+        text=payload.content,
+        image_urls=imgs
+    )
+
+    if not is_allowed:
+        # Fetch user name for terminal logging
+        u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+        u_res = await db.execute(u_stmt)
+        db_user = u_res.scalars().first()
+        author_display = db_user.name if (db_user and db_user.name) else (payload.author_name or "Anonymous Sister")
+
+        print(
+            f"\n"
+            f"╔══════════════════════════════════════════════════════════════════════════════╗\n"
+            f"║ 🚨 [SAFETY SHIELD BLOCKED POST ATTEMPT]                                      ║\n"
+            f"╠══════════════════════════════════════════════════════════════════════════════╣\n"
+            f"║ 👤 User Name    : {author_display} (ID: {user_id})\n"
+            f"║ 📱 Device ID    : {device_id or 'Unknown'}\n"
+            f"║ 🌐 Client IP    : {client_ip}\n"
+            f"║ ⚠️ Violation    : {mod_meta.get('violation_type', 'inappropriate_content')}\n"
+            f"║ 📝 Content Text : \"{payload.content}\"\n"
+            f"║ 🖼️ Image URLs   : {imgs if imgs else 'None'}\n"
+            f"║ 🛑 Block Reason : {mod_meta.get('reason', 'Community safety guideline violation')}\n"
+            f"╚══════════════════════════════════════════════════════════════════════════════╝\n",
+            flush=True
+        )
+
+        # Forensic Safety Audit Trail (For Legal Evidence / Police Reporting)
+        audit_entry = SafetyAuditLog(
+            user_id=user_id,
+            device_id=device_id,
+            ip_address=client_ip,
+            violation_type=mod_meta.get("violation_type", "inappropriate_content"),
+            severity=mod_meta.get("severity", "severe"),
+            flagged_text=payload.content,
+            media_urls=imgs,
+            action_taken="blocked",
+            moderator_notes=mod_meta.get("reason", "Violates community safety guidelines")
+        )
+        db.add(audit_entry)
+
+        # Automatic 3-Strike Device Hardware Ban
+        if device_id:
+            v_count_stmt = select(func.count(SafetyAuditLog.id)).where(SafetyAuditLog.device_id == device_id)
+            v_count = (await db.scalar(v_count_stmt)) or 0
+            if v_count >= 2:  # 3rd strike
+                db_ban = DeviceBan(
+                    device_id=device_id,
+                    ip_address=client_ip,
+                    reason=f"Hardware banned after {v_count + 1} severe safety violations: {mod_meta.get('reason', '')}"
+                )
+                db.add(db_ban)
+
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=mod_message
+        )
+
+    is_sensitive = bool(mod_meta.get("is_sensitive", False))
+    sensitivity_reason = mod_meta.get("reason", "") if is_sensitive else None
+
     # Fetch real user name & avatar from database
     u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
     u_res = await db.execute(u_stmt)
@@ -565,9 +669,6 @@ async def create_post(
         c_stmt = select(City.id).where(City.name.ilike(payload.city))
         c_id = await db.scalar(c_stmt)
         city_id = c_id
-
-    imgs = payload.image_urls or ([payload.image_url] if payload.image_url else [])
-    primary_img = payload.image_url or (imgs[0] if imgs else None)
 
     # Fetch merchant profile if business post
     m_profile = None
@@ -601,6 +702,8 @@ async def create_post(
         image_urls=imgs,
         tags=payload.tags or [f"#{payload.city}", f"#{payload.category.replace(' ', '')}"],
         is_anonymous=payload.anonymous,
+        is_sensitive=is_sensitive,
+        sensitivity_reason=sensitivity_reason,
         is_business_post=payload.is_business_post,
         original_price=payload.original_price,
         offer_price=payload.offer_price,
@@ -620,7 +723,47 @@ async def create_post(
     return post.to_dict(current_user_id=user_id)
 
 
-# ── 5. Delete Post ──
+# ── 5. Edit / Update Post ──
+@router.put("/posts/{post_id}")
+async def update_post(
+    post_id: str,
+    payload: CommunityPostUpdate,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(CommunityPost).where(CommunityPost.id == post_id)
+    res = await db.execute(stmt)
+    post = res.scalars().first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    if post.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to edit this post.")
+
+    if payload.content:
+        # Multilingual moderation check on edited content
+        is_allowed, mod_message, mod_meta = await content_moderator.moderate_submission(text=payload.content)
+        if not is_allowed:
+            raise HTTPException(status_code=400, detail=mod_message)
+        post.content = payload.content.strip()
+
+    if payload.category:
+        post.post_type = payload.category
+    if payload.approximate_area:
+        post.approximate_area = payload.approximate_area
+    if payload.original_price is not None:
+        post.original_price = payload.original_price
+    if payload.offer_price is not None:
+        post.offer_price = payload.offer_price
+    if payload.whatsapp_cta is not None:
+        post.whatsapp_cta = payload.whatsapp_cta
+
+    post.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(post)
+    return post.to_dict(current_user_id=user_id)
+
+
+# ── 6. Delete Post ──
 @router.delete("/posts/{post_id}")
 async def delete_post(
     post_id: str,
@@ -704,6 +847,27 @@ async def create_post_comment(
     post = p_res.scalars().first()
     if not post:
         raise HTTPException(status_code=404, detail="Post not found.")
+
+    # Multilingual content moderation on comment
+    is_allowed, mod_message, mod_meta = await content_moderator.moderate_submission(text=payload.content)
+    if not is_allowed:
+        u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+        u_res = await db.execute(u_stmt)
+        db_user = u_res.scalars().first()
+        author_display = db_user.name if (db_user and db_user.name) else (payload.author_name if hasattr(payload, 'author_name') else "Anonymous Sister")
+
+        print(
+            f"\n"
+            f"╔══════════════════════════════════════════════════════════════════════════════╗\n"
+            f"║ 🚨 [SAFETY SHIELD BLOCKED COMMENT ATTEMPT]                                   ║\n"
+            f"╠══════════════════════════════════════════════════════════════════════════════╣\n"
+            f"║ 👤 User Name    : {author_display} (ID: {user_id})\n"
+            f"║ 📝 Comment Text : \"{payload.content}\"\n"
+            f"║ 🛑 Block Reason : {mod_meta.get('reason', 'Inappropriate or abusive language')}\n"
+            f"╚══════════════════════════════════════════════════════════════════════════════╝\n",
+            flush=True
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=mod_message)
 
     u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
     u_res = await db.execute(u_stmt)

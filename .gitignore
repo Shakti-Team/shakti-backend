@@ -9,3 +9,6 @@ env/
 *.log
 .pytest_cache/
 .coverage
+*.db
+uploads/
+credentials/

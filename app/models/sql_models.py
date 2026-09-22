@@ -513,6 +513,8 @@ class CommunityPost(Base):
     tags = Column(JSON, default=list)
     is_anonymous = Column(Boolean, default=False)
     is_business_post = Column(Boolean, default=False)
+    is_sensitive = Column(Boolean, default=False)
+    sensitivity_reason = Column(String(255), nullable=True)
     original_price = Column(Float, nullable=True)
     offer_price = Column(Float, nullable=True)
     deal_valid_until = Column(DateTime, nullable=True)
@@ -529,13 +531,15 @@ class CommunityPost(Base):
 
     def to_dict(self, current_user_id: Optional[str] = None) -> Dict[str, Any]:
         is_anon = bool(self.is_anonymous)
+        is_owner = bool(current_user_id and (current_user_id == self.user_id))
         return {
             "_id": self.id,
             "id": self.id,
-            "user_id": "anonymous_sister" if is_anon else self.user_id,
-            "author_id": "anonymous_sister" if is_anon else self.user_id,
-            "author_name": "Anonymous Sister" if is_anon else (self.author_name or "Sister"),
-            "author_avatar": "" if is_anon else (self.author_avatar or ""),
+            "user_id": self.user_id if is_owner else ("anonymous_sister" if is_anon else self.user_id),
+            "author_id": self.user_id if is_owner else ("anonymous_sister" if is_anon else self.user_id),
+            "is_author": is_owner,
+            "author_name": "Anonymous Sister" if (is_anon and not is_owner) else (self.author_name or "Sister"),
+            "author_avatar": "" if (is_anon and not is_owner) else (self.author_avatar or ""),
             "author_role": "Protected Member" if is_anon else (self.author_role or "Verified Member"),
             "approximate_area": self.approximate_area or self.city_name or "Nearby",
             "city": self.city_name or "Nanded",
@@ -549,6 +553,8 @@ class CommunityPost(Base):
             "tags": self.tags or [],
             "anonymous": is_anon,
             "is_anonymous": is_anon,
+            "is_sensitive": bool(self.is_sensitive),
+            "sensitivity_reason": self.sensitivity_reason or "",
             "is_business_post": bool(self.is_business_post),
             "original_price": self.original_price,
             "offer_price": self.offer_price,
@@ -1011,4 +1017,59 @@ class VoiceCall(Base):
             "metadata": self.metadata_json or {},
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+        }
+
+class DeviceBan(Base):
+    """Tracks blacklisted hardware devices across multiple email/Google IDs"""
+    __tablename__ = "device_bans"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    device_id = Column(String(128), unique=True, index=True, nullable=False)
+    ip_address = Column(String(64), nullable=True)
+    reason = Column(String(255), default="Repeated safety violations / Nudity / Harassment")
+    violation_count = Column(Integer, default=1)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "device_id": self.device_id,
+            "ip_address": self.ip_address,
+            "reason": self.reason,
+            "violation_count": self.violation_count,
+            "is_active": self.is_active,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+class SafetyAuditLog(Base):
+    """Immutable forensic evidence log for severe cyber-harassment and police / legal reporting"""
+    __tablename__ = "safety_audit_logs"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), index=True, nullable=False)
+    device_id = Column(String(128), index=True, nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    violation_type = Column(String(64), default="inappropriate_content") # nudity, sexual_harassment, threats, explicit_language
+    severity = Column(String(32), default="severe") # medium, severe, critical
+    flagged_text = Column(Text, nullable=True)
+    media_urls = Column(JSON, default=list)
+    action_taken = Column(String(64), default="blocked") # blocked, account_suspended, device_banned
+    moderator_notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "device_id": self.device_id,
+            "ip_address": self.ip_address,
+            "violation_type": self.violation_type,
+            "severity": self.severity,
+            "flagged_text": self.flagged_text,
+            "media_urls": self.media_urls or [],
+            "action_taken": self.action_taken,
+            "moderator_notes": self.moderator_notes,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }

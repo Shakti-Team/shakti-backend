@@ -21,24 +21,32 @@ logger.info(f"Configuring PostgreSQL database engine with URL: {database_url.spl
 
 import asyncio
 
-# Configure connection arguments
-connect_args = {
-    "timeout": 20.0,
-    "command_timeout": 20.0,
-}
-is_localhost = any(h in database_url.lower() for h in ["localhost", "127.0.0.1", "host.docker.internal"])
-if not settings.POSTGRES_SSL and is_localhost:
-    connect_args["ssl"] = False
+is_sqlite = "sqlite" in database_url.lower()
 
-engine: AsyncEngine = create_async_engine(
-    database_url,
-    echo=False,
-    pool_pre_ping=True,
-    pool_size=10,
-    max_overflow=20,
-    pool_timeout=20.0,
-    connect_args=connect_args,
-)
+if is_sqlite:
+    engine: AsyncEngine = create_async_engine(
+        database_url,
+        echo=False,
+    )
+else:
+    # Configure connection arguments for PostgreSQL
+    connect_args = {
+        "timeout": 20.0,
+        "command_timeout": 20.0,
+    }
+    is_localhost = any(h in database_url.lower() for h in ["localhost", "127.0.0.1", "host.docker.internal"])
+    if not settings.POSTGRES_SSL and is_localhost:
+        connect_args["ssl"] = False
+
+    engine: AsyncEngine = create_async_engine(
+        database_url,
+        echo=False,
+        pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=20,
+        pool_timeout=20.0,
+        connect_args=connect_args,
+    )
 
 # Async Session Factory
 AsyncSessionLocal = async_sessionmaker(
@@ -51,8 +59,13 @@ AsyncSessionLocal = async_sessionmaker(
 
 async def init_db() -> bool:
     """Initializes tables on startup with safe timeout and isolated migration steps."""
-    logger.info("Connecting to PostgreSQL and verifying tables...")
+    logger.info(f"Connecting to {'SQLite' if is_sqlite else 'PostgreSQL'} and verifying tables...")
     try:
+        if is_sqlite:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            logger.info("✅ Local SQLite database tables initialized.")
+            return True
         # Run lightweight migrations for any new columns
         migrations = [
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(64)",
