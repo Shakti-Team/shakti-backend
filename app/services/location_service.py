@@ -146,26 +146,46 @@ class LocationService:
         except Exception as e:
             logger.warning(f"Error broadcasting location to receivers: {e}")
 
+    def _format_last_seen(self, last_dt: Optional[datetime]) -> tuple[bool, str, Optional[str]]:
+        if not last_dt:
+            return False, "Offline — No recent location", None
+        now = datetime.utcnow()
+        diff = (now - last_dt).total_seconds()
+        if diff < 120:  # < 2 minutes is active real-time tracking
+            return True, "🟢 Live Now", last_dt.isoformat()
+        elif diff < 3600:
+            mins = max(1, int(diff // 60))
+            return False, f"⚪ Offline — Last seen {mins}m ago", last_dt.isoformat()
+        elif diff < 86400:
+            hrs = int(diff // 3600)
+            return False, f"⚪ Offline — Last seen {hrs}h ago", last_dt.isoformat()
+        else:
+            days = int(diff // 86400)
+            return False, f"⚪ Offline — Last seen {days}d ago", last_dt.isoformat()
+
     async def get_authorized_receivers(self, owner_id: str) -> List[str]:
         """Returns list of user_ids authorized to receive owner_id's location."""
         authorized = []
         async with get_db_context() as session:
-            # 1. Guardians
+            # 1. Guardians (Parents always authorized for safety)
             g_stmt = select(Guardian).where(Guardian.child_id == owner_id)
             g_res = await session.execute(g_stmt)
             for g in g_res.scalars().all():
                 authorized.append(g.guardian_id)
 
-            # 2. Connections (Parent and Friend connections)
+            # 2. Family / Parent Connections (always authorized)
             c_stmt = select(Connection).where(
-                or_(Connection.user_id_1 == owner_id, Connection.user_id_2 == owner_id)
+                and_(
+                    or_(Connection.user_id_1 == owner_id, Connection.user_id_2 == owner_id),
+                    Connection.connection_type.in_(["parent", "guardian", "family"])
+                )
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
                 other = c.user_id_2 if c.user_id_1 == owner_id else c.user_id_1
                 authorized.append(other)
 
-            # 3. Friends explicitly in location_permissions
+            # 3. Friends explicitly granted permission in location_permissions
             p_stmt = select(LocationPermission).where(
                 LocationPermission.owner_id == owner_id,
                 LocationPermission.enabled == True
@@ -181,22 +201,25 @@ class LocationService:
         """Returns live locations of users who have authorized requester_id."""
         allowed_targets = []
         async with get_db_context() as session:
-            # 1. Children where requester_id is guardian
+            # 1. Children where requester_id is guardian (Parents see 24x7)
             g_stmt = select(Guardian).where(Guardian.guardian_id == requester_id)
             g_res = await session.execute(g_stmt)
             for g in g_res.scalars().all():
                 allowed_targets.append(g.child_id)
 
-            # 2. Connections (Parent and Friend connections)
+            # 2. Family / Parent Connections
             c_stmt = select(Connection).where(
-                or_(Connection.user_id_1 == requester_id, Connection.user_id_2 == requester_id)
+                and_(
+                    or_(Connection.user_id_1 == requester_id, Connection.user_id_2 == requester_id),
+                    Connection.connection_type.in_(["parent", "guardian", "family"])
+                )
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
                 other = c.user_id_2 if c.user_id_1 == requester_id else c.user_id_1
                 allowed_targets.append(other)
 
-            # 3. Friends who shared with requester_id
+            # 3. Friends who explicitly granted permission to requester_id
             p_stmt = select(LocationPermission).where(LocationPermission.enabled == True)
             p_res = await session.execute(p_stmt)
             for p in p_res.scalars().all():
@@ -214,14 +237,16 @@ class LocationService:
                     u_res = await session.execute(u_stmt)
                     u = u_res.scalars().first()
                     if u:
-                        loc_dict["name"] = u.name or u.username or ""
-                        loc_dict["username"] = u.username or u.name or ""
+                        loc_dict["name"] = u.name or f"{u.first_name} {u.last_name}".strip() or u.username or "Protected User"
+                        loc_dict["username"] = u.username or loc_dict["name"]
                         loc_dict["profile_picture_url"] = u.profile_picture_url or ""
                     
-                    is_expired = False
-                    if loc.expires_at and loc.expires_at < datetime.utcnow():
-                        is_expired = True
-                    loc_dict["is_live"] = not is_expired
+                    last_dt = loc.last_seen or loc.updated_at
+                    is_live, status_text, last_seen_iso = self._format_last_seen(last_dt)
+                    loc_dict["is_live"] = is_live
+                    loc_dict["is_online"] = is_live
+                    loc_dict["status_text"] = status_text
+                    loc_dict["last_seen"] = last_seen_iso
                     locations.append(loc_dict)
             return locations
 
@@ -243,7 +268,7 @@ class LocationService:
             is_authorized = (canonical_target == canonical_requester)
 
             if not is_authorized:
-                # Check guardian link
+                # Check guardian link (Parents always authorized)
                 g_stmt = select(Guardian).where(
                     or_(
                         and_(Guardian.guardian_id == canonical_requester, Guardian.child_id == canonical_target),
@@ -254,18 +279,21 @@ class LocationService:
                     is_authorized = True
 
             if not is_authorized:
-                # Check active connection
+                # Check family/parent connection
                 c_stmt = select(Connection).where(
-                    or_(
-                        and_(Connection.user_id_1 == canonical_requester, Connection.user_id_2 == canonical_target),
-                        and_(Connection.user_id_1 == canonical_target, Connection.user_id_2 == canonical_requester),
+                    and_(
+                        or_(
+                            and_(Connection.user_id_1 == canonical_requester, Connection.user_id_2 == canonical_target),
+                            and_(Connection.user_id_1 == canonical_target, Connection.user_id_2 == canonical_requester),
+                        ),
+                        Connection.connection_type.in_(["parent", "guardian", "family"])
                     )
                 )
                 if (await session.execute(c_stmt)).scalars().first():
                     is_authorized = True
 
             if not is_authorized:
-                # Check explicit location permission
+                # Check explicit friend location permission
                 p_stmt = select(LocationPermission).where(
                     LocationPermission.owner_id == canonical_target,
                     LocationPermission.enabled == True
@@ -275,7 +303,7 @@ class LocationService:
                     is_authorized = True
 
             if not is_authorized:
-                raise ValueError("Unauthorized to access location for this user")
+                raise ValueError("Location sharing is currently off for this connection")
 
             loc_stmt = select(LiveLocation).where(
                 or_(LiveLocation.user_id == canonical_target, LiveLocation.user_id == target_user_id)
@@ -284,19 +312,19 @@ class LocationService:
             if not loc:
                 return None
 
-            from app.services.realtime_service import realtime_service
-            is_socket_connected = realtime_service.is_user_online(canonical_target) or realtime_service.is_user_online(target_user_id)
-
             loc_dict = loc.to_dict()
             if t_user:
                 loc_dict["name"] = t_user.name or f"{t_user.first_name} {t_user.last_name}".strip() or t_user.username or "User"
                 loc_dict["username"] = t_user.username or loc_dict["name"]
                 loc_dict["profile_picture_url"] = t_user.profile_picture_url or ""
 
-            is_expired = loc.expires_at and loc.expires_at < datetime.utcnow()
-            loc_dict["is_online"] = is_socket_connected
-            loc_dict["is_live"] = is_socket_connected and not is_expired
-            loc_dict["last_seen"] = (loc.last_seen or loc.updated_at).isoformat() if (loc.last_seen or loc.updated_at) else None
+            last_dt = loc.last_seen or loc.updated_at
+            is_live, status_text, last_seen_iso = self._format_last_seen(last_dt)
+            loc_dict["is_live"] = is_live
+            loc_dict["is_online"] = is_live
+            loc_dict["status_text"] = status_text
+            loc_dict["last_seen"] = last_seen_iso
+            return loc_dict
 
             return loc_dict
 

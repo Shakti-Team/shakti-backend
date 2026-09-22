@@ -161,6 +161,40 @@ async def stop_location_sharing(uid: str = Depends(get_current_user), db: AsyncS
     return {"status": "success", "enabled": False}
 
 
+class ToggleFriendLocationRequest(BaseModel):
+    friend_id: str
+    share: bool
+
+
+@router.post("/permissions/toggle-friend")
+async def toggle_friend_location_sharing(req: ToggleFriendLocationRequest, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(LocationPermission).where(LocationPermission.owner_id == uid)
+    res = await db.execute(stmt)
+    perm = res.scalars().first()
+    current_shared = list(perm.shared_with) if (perm and perm.shared_with) else []
+
+    if req.share:
+        if req.friend_id not in current_shared:
+            current_shared.append(req.friend_id)
+    else:
+        if req.friend_id in current_shared:
+            current_shared.remove(req.friend_id)
+
+    if perm:
+        perm.shared_with = current_shared
+        perm.enabled = True
+        perm.updated_at = datetime.utcnow()
+    else:
+        perm = LocationPermission(
+            owner_id=uid,
+            shared_with=current_shared,
+            enabled=True
+        )
+        db.add(perm)
+    await db.commit()
+    return {"status": "success", "friend_id": req.friend_id, "shared": req.share, "shared_with": current_shared}
+
+
 @router.get("/sharing")
 async def get_sharing_status(uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     stmt = select(LocationPermission).where(LocationPermission.owner_id == uid)
