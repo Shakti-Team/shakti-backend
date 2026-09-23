@@ -522,6 +522,8 @@ class CommunityPost(Base):
     whatsapp_cta = Column(String(32), nullable=True)
     duration_hours = Column(Integer, default=24)
     expires_at = Column(DateTime, index=True, nullable=True)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
     likes = Column(Integer, default=0)
     comments_count = Column(Integer, default=0)
     shares_count = Column(Integer, default=0)
@@ -545,6 +547,8 @@ class CommunityPost(Base):
             "approximate_area": self.approximate_area or self.city_name or "Nearby",
             "city": self.city_name or "Nanded",
             "city_id": self.city_id,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
             "category": self.post_type,
             "content": self.content,
             "media_url": self.media_url,
@@ -559,18 +563,18 @@ class CommunityPost(Base):
             "is_business_post": bool(self.is_business_post),
             "original_price": self.original_price,
             "offer_price": self.offer_price,
-            "deal_valid_until": self.deal_valid_until.isoformat() if self.deal_valid_until else None,
+            "deal_valid_until": (self.deal_valid_until.isoformat() + "Z") if self.deal_valid_until else None,
             "whatsapp_cta": self.whatsapp_cta,
             "duration_hours": self.duration_hours,
-            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "expires_at": (self.expires_at.isoformat() + "Z") if self.expires_at else None,
             "likes": self.likes or 0,
             "comments": self.comments_count or 0,
             "comments_count": self.comments_count or 0,
             "shares_count": self.shares_count or 0,
             "saves_count": self.saves_count or 0,
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": (self.created_at.isoformat() + "Z") if self.created_at else None,
+            "updated_at": (self.updated_at.isoformat() + "Z") if self.updated_at else None,
         }
 
 class PostLike(Base):

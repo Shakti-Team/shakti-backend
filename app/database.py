@@ -64,10 +64,18 @@ async def init_db() -> bool:
         if is_sqlite:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
+                from sqlalchemy import text
+                for col in ["latitude FLOAT", "longitude FLOAT"]:
+                    try:
+                        await conn.execute(text(f"ALTER TABLE community_posts ADD COLUMN {col}"))
+                    except Exception:
+                        pass
             logger.info("✅ Local SQLite database tables initialized.")
             return True
         # Run lightweight migrations for any new columns
         migrations = [
+            "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS latitude FLOAT",
+            "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS longitude FLOAT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_number VARCHAR(64)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(255)",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(128)",

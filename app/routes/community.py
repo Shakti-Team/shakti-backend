@@ -6,6 +6,7 @@ Media Uploads, Jobs, Events, Trusted Places, Safety Reporting & Moderation.
 import os
 import io
 import uuid
+import math
 import shutil
 import logging
 from PIL import Image, ImageOps
@@ -192,6 +193,16 @@ async def _cleanup_expired_posts():
 
 
 # ── 1. Cities ──
+def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calculate the great circle distance between two points on earth in kilometers."""
+    r = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = math.sin(dlat / 2.0) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2.0) ** 2
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+    return r * c
+
+
 @router.get("/cities")
 async def get_cities(db: AsyncSession = Depends(get_db)):
     await ensure_seed_data(db)
@@ -199,6 +210,52 @@ async def get_cities(db: AsyncSession = Depends(get_db)):
     res = await db.execute(stmt)
     cities = res.scalars().all()
     return {"cities": [c.to_dict() for c in cities]}
+
+
+@router.get("/cities/detect")
+async def detect_city_from_coordinates(
+    lat: float = Query(...),
+    lng: float = Query(...),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Intelligently detect the closest active city or town based on GPS coordinates.
+    Returns the nearest city hub with distance in kilometers and accuracy category.
+    """
+    await ensure_seed_data(db)
+    stmt = select(City).where(City.is_active == True)
+    res = await db.execute(stmt)
+    cities = res.scalars().all()
+
+    closest_city = None
+    min_distance = float("inf")
+
+    for c in cities:
+        if c.latitude is not None and c.longitude is not None:
+            d = haversine_distance(lat, lng, c.latitude, c.longitude)
+            if d < min_distance:
+                min_distance = d
+                closest_city = c
+
+    if closest_city:
+        is_exact = min_distance <= 25.0
+        return {
+            "city": closest_city.name,
+            "city_id": closest_city.id,
+            "state": closest_city.state,
+            "distance_km": round(min_distance, 1),
+            "is_exact_hub": is_exact,
+            "label": f"{closest_city.name} ({round(min_distance, 1)} km)" if not is_exact else closest_city.name,
+        }
+
+    return {
+        "city": "Nanded",
+        "city_id": None,
+        "state": "Maharashtra",
+        "distance_km": 0.0,
+        "is_exact_hub": True,
+        "label": "Nanded",
+    }
 
 
 def compress_and_optimize_image(raw_bytes: bytes, max_dim: int = 1440, quality: int = 82) -> tuple[bytes, str]:
@@ -235,6 +292,33 @@ def compress_and_optimize_image(raw_bytes: bytes, max_dim: int = 1440, quality: 
         return raw_bytes, "image/jpeg"
 
 
+@router.post("/pre-check")
+async def pre_check_content(request: Request):
+    """
+    Real-time text moderation check for post drafting.
+    Checks multilingual text (Hindi, Marathi, English) against blocklists & Gemini AI.
+    """
+    body = await request.json()
+    text = body.get("text", "")
+    res = await content_moderator.moderate_text_ai(text)
+    return res
+
+
+@router.post("/moderate-image")
+async def moderate_image_endpoint(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    Real-time AI Vision check on a selected image before posting.
+    Returns whether the image is safe or contains nudity/NSFW.
+    """
+    raw_bytes = await file.read()
+    compressed_bytes, content_type = compress_and_optimize_image(raw_bytes)
+    img_mod = await content_moderator.moderate_image_bytes(compressed_bytes, content_type)
+    return img_mod
+
+
 @router.post("/upload")
 async def upload_community_media(
     file: UploadFile = File(...),
@@ -253,23 +337,13 @@ async def upload_community_media(
     # Smart WebP Compression & EXIF Rotation (Reduces 8MB photos to ~150KB while keeping high visual quality)
     compressed_bytes, content_type = compress_and_optimize_image(raw_bytes)
 
-    # 🛡️ AI Vision NSFW & Nudity Moderation Check (Rejects adult/NSFW photos instantly)
-    img_mod = await content_moderator.moderate_image_bytes(compressed_bytes, content_type)
-    if not img_mod.get("safe", True) or img_mod.get("action") == "block":
-        print(
-            f"\n"
-            f"╔══════════════════════════════════════════════════════════════════════════════╗\n"
-            f"║ 🚨 [SAFETY SHIELD BLOCKED NSFW/NUDITY IMAGE UPLOAD]                          ║\n"
-            f"╠══════════════════════════════════════════════════════════════════════════════╣\n"
-            f"║ 👤 User ID      : {user_id}\n"
-            f"║ 📁 File Type    : {content_type} (Size: {len(raw_bytes)} bytes)\n"
-            f"║ 🛑 Vision Reason: {img_mod.get('reason', 'Nudity or sexually explicit content')}\n"
-            f"╚══════════════════════════════════════════════════════════════════════════════╝\n",
-            flush=True
-        )
+    # 🛡️ 0ms Bare Body / NSFW Computer Vision Check on Upload
+    is_risky, skin_ratio, reason = content_moderator.detect_bare_skin_heuristic(compressed_bytes)
+    if is_risky:
+        logger.warning(f"🚨 [UPLOAD BLOCKED] Bare body exposure: {reason}")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"⚠️ Media rejected: {img_mod.get('reason', 'Nudity or sexually explicit content detected.')} Violates community guidelines."
+            detail=f"⚠️ Media rejected: {reason} Violates community guidelines."
         )
 
     unique_name = f"{uuid.uuid4().hex}.webp"
@@ -372,6 +446,10 @@ async def get_community_home(
     city_id: Optional[str] = Query(default=None),
     category: str = Query(default="All"),
     search: Optional[str] = Query(default=None),
+    sort: str = Query(default="smart"),  # 'smart' (AI Ranking), 'latest' (Chronological), 'nearby' (GPS Radius)
+    lat: Optional[float] = Query(default=None),
+    lng: Optional[float] = Query(default=None),
+    radius_km: float = Query(default=60.0),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=15, ge=1, le=50),
     user_id: str = Depends(get_current_user_id),
@@ -435,20 +513,85 @@ async def get_community_home(
             )
         )
 
-    # Count total posts
-    total_posts = await db.scalar(select(func.count(CommunityPost.id)).where(and_(*conditions))) or 0
+    # 3. Smart Algorithm Ranking vs Latest vs Radius
+    if sort == "smart":
+        p_stmt = select(CommunityPost).where(and_(*conditions)).order_by(desc(CommunityPost.created_at)).limit(150)
+        p_res = await db.execute(p_stmt)
+        candidate_posts = list(p_res.scalars().all())
 
-    # Paginated select
-    offset = (page_int - 1) * limit_int
-    p_stmt = (
-        select(CommunityPost)
-        .where(and_(*conditions))
-        .order_by(desc(CommunityPost.created_at))
-        .offset(offset)
-        .limit(limit_int)
-    )
-    p_res = await db.execute(p_stmt)
-    posts = p_res.scalars().all()
+        # If few posts in current city (< 3) and not "All Cities", fallback/enrich with nearby/regional posts
+        if len(candidate_posts) < 3 and city_str != "All Cities":
+            existing_ids = [p.id for p in candidate_posts]
+            fallback_cond = [
+                CommunityPost.status == "active",
+                or_(CommunityPost.expires_at == None, CommunityPost.expires_at > now),
+            ]
+            if existing_ids:
+                fallback_cond.append(CommunityPost.id.not_in(existing_ids))
+            if cat_str != "All" and cat_str.strip():
+                fallback_cond.append(CommunityPost.post_type.ilike(f"%{cat_str}%"))
+            f_stmt = select(CommunityPost).where(and_(*fallback_cond)).order_by(desc(CommunityPost.created_at)).limit(50)
+            f_res = await db.execute(f_stmt)
+            fallback_posts = list(f_res.scalars().all())
+            candidate_posts.extend(fallback_posts)
+
+        # Calculate Ranking Score for each post
+        def compute_post_score(p: CommunityPost) -> float:
+            created = p.created_at or now
+            hours_old = max(0.0, (now - created).total_seconds() / 3600.0)
+            engagement = (
+                (p.likes or 0) * 2.0 +
+                (p.comments_count or 0) * 4.0 +
+                (p.shares_count or 0) * 6.0 +
+                (p.saves_count or 0) * 3.0
+            )
+            role_boost = 12.0 if (p.author_role and "Prime" in p.author_role) else (4.0 if not p.is_anonymous else 0.0)
+            # Distance bonus if coordinates available
+            geo_bonus = 0.0
+            if lat is not None and lng is not None and p.latitude is not None and p.longitude is not None:
+                dist = haversine_distance(lat, lng, p.latitude, p.longitude)
+                if dist <= 15.0:
+                    geo_bonus = 15.0
+                elif dist <= 50.0:
+                    geo_bonus = 8.0
+
+            # Time Decay formula: (Base + Engagement + Boosts) / (hours + 2)^1.4
+            rank_score = (10.0 + engagement + role_boost + geo_bonus) / math.pow(hours_old + 2.0, 1.4)
+            return rank_score
+
+        candidate_posts.sort(key=compute_post_score, reverse=True)
+        total_posts = len(candidate_posts)
+        offset = (page_int - 1) * limit_int
+        posts = candidate_posts[offset : offset + limit_int]
+
+    elif sort == "nearby" and lat is not None and lng is not None:
+        p_stmt = select(CommunityPost).where(and_(*conditions)).order_by(desc(CommunityPost.created_at)).limit(150)
+        p_res = await db.execute(p_stmt)
+        candidate_posts = list(p_res.scalars().all())
+
+        def compute_distance_score(p: CommunityPost) -> float:
+            if p.latitude is not None and p.longitude is not None:
+                return haversine_distance(lat, lng, p.latitude, p.longitude)
+            return 9999.0
+
+        candidate_posts.sort(key=compute_distance_score)
+        total_posts = len(candidate_posts)
+        offset = (page_int - 1) * limit_int
+        posts = candidate_posts[offset : offset + limit_int]
+
+    else:
+        # Latest / Chronological
+        total_posts = await db.scalar(select(func.count(CommunityPost.id)).where(and_(*conditions))) or 0
+        offset = (page_int - 1) * limit_int
+        p_stmt = (
+            select(CommunityPost)
+            .where(and_(*conditions))
+            .order_by(desc(CommunityPost.created_at))
+            .offset(offset)
+            .limit(limit_int)
+        )
+        p_res = await db.execute(p_stmt)
+        posts = p_res.scalars().all()
 
     post_ids = [p.id for p in posts]
 
@@ -710,6 +853,8 @@ async def create_post(
         whatsapp_cta=payload.whatsapp_cta or (m_profile.whatsapp_number if m_profile else None),
         duration_hours=payload.duration_hours,
         expires_at=expires_at,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
         likes=0,
         comments_count=0,
         status="active",

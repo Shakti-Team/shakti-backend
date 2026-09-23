@@ -45,6 +45,8 @@ class CommunityPostCreate(BaseModel):
     deal_valid_until: Optional[str] = None
     whatsapp_cta: Optional[str] = None
     device_id: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
 
 
 class CommunityPostUpdate(BaseModel):
