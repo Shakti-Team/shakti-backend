@@ -1,6 +1,7 @@
 import logging
 import time
 import os
+import asyncio
 from typing import Optional
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -50,16 +51,31 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting up Shakti Safety Backend (PostgreSQL)...")
+    cleanup_task = None
     try:
         success = await init_db()
         if success:
             logger.info("PostgreSQL Database initialized successfully.")
         else:
             logger.warning("PostgreSQL DB initialization incomplete during startup; will retry on incoming requests.")
+            
+        # 🕒 24-Hour Post Expiry Background Worker (Purges expired posts every 15 mins)
+        async def _periodic_post_cleanup_worker():
+            from app.routes.community import _cleanup_expired_posts
+            while True:
+                try:
+                    await _cleanup_expired_posts()
+                except Exception as e:
+                    logger.warning(f"Periodic post cleanup worker error: {e}")
+                await asyncio.sleep(900)  # Runs every 15 minutes
+
+        cleanup_task = asyncio.create_task(_periodic_post_cleanup_worker())
     except Exception as e:
         logger.error(f"Startup PostgreSQL connection error: {e}")
     yield
     # Shutdown
+    if cleanup_task:
+        cleanup_task.cancel()
     logger.info("Shutting down Shakti Safety Backend...")
     try:
         await close_db()

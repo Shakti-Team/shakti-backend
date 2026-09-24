@@ -172,22 +172,40 @@ async def ensure_seed_data(db: AsyncSession):
 
 
 async def _cleanup_expired_posts():
-    """Physically purge posts that are expired or manually removed. Non-blocking background cleanup with independent session."""
+    """Physically purge posts that are expired (past 24h) or manually removed. Non-blocking background cleanup with independent session."""
     try:
         from app.database import AsyncSessionLocal
         async with AsyncSessionLocal() as session:
             now = datetime.utcnow()
-            stmt = delete(CommunityPost).where(
+            # 1. Find expired post IDs (past expires_at, marked removed, or older than 24h)
+            expired_stmt = select(CommunityPost.id).where(
                 or_(
                     CommunityPost.status == "removed",
                     and_(
                         CommunityPost.expires_at != None,
-                        CommunityPost.expires_at < now,
+                        CommunityPost.expires_at <= now,
                     ),
+                    and_(
+                        CommunityPost.expires_at == None,
+                        CommunityPost.created_at <= now - timedelta(hours=24),
+                    )
                 )
             )
-            await session.execute(stmt)
-            await session.commit()
+            res = await session.execute(expired_stmt)
+            expired_ids = list(res.scalars().all())
+
+            if expired_ids:
+                # 2. Purge associated likes, saves, comments, reposts, reports
+                await session.execute(delete(PostLike).where(PostLike.post_id.in_(expired_ids)))
+                await session.execute(delete(SavedPost).where(SavedPost.post_id.in_(expired_ids)))
+                await session.execute(delete(CommunityComment).where(CommunityComment.post_id.in_(expired_ids)))
+                await session.execute(delete(CommunityRepost).where(CommunityRepost.post_id.in_(expired_ids)))
+                await session.execute(delete(PostReport).where(PostReport.post_id.in_(expired_ids)))
+                
+                # 3. Physically delete expired posts from DB
+                await session.execute(delete(CommunityPost).where(CommunityPost.id.in_(expired_ids)))
+                await session.commit()
+                logger.info(f"🧹 [CLEANUP] Successfully purged {len(expired_ids)} expired (24h) posts from database.")
     except Exception as e:
         logger.warning(f"Cleanup expired posts warning: {e}")
 
@@ -485,12 +503,38 @@ async def get_community_home(
         "community_points": 1420,
     }
 
-    # 2. Query Active Posts with server-side expiry & filtering
+    # 2. Extract User Interest Profile & Blocked Users (Instagram-like Personalization)
+    blocked_ids = set()
+    pref_categories: Dict[str, int] = {}
+    if user_id:
+        try:
+            b_stmt = select(BlockedUser.blocked_user_id).where(BlockedUser.user_id == user_id)
+            b_res = await db.execute(b_stmt)
+            blocked_ids = set(b_res.scalars().all())
+
+            # Dynamic Content Affinity (User's recently liked & saved categories)
+            recent_likes_stmt = (
+                select(CommunityPost.post_type)
+                .join(PostLike, PostLike.post_id == CommunityPost.id)
+                .where(PostLike.user_id == user_id)
+                .limit(25)
+            )
+            l_cats = (await db.execute(recent_likes_stmt)).scalars().all()
+            for c in l_cats:
+                if c:
+                    pref_categories[c] = pref_categories.get(c, 0) + 1
+        except Exception as pref_err:
+            logger.warning(f"User personalization lookup warning: {pref_err}")
+
+    # 3. Query Active Posts with server-side expiry & filtering
     now = datetime.utcnow()
     conditions = [
         CommunityPost.status == "active",
         or_(CommunityPost.expires_at == None, CommunityPost.expires_at > now),
     ]
+
+    if blocked_ids:
+        conditions.append(CommunityPost.user_id.not_in(list(blocked_ids)))
 
     if city_str != "All Cities" and city_str.strip():
         conditions.append(
@@ -513,9 +557,9 @@ async def get_community_home(
             )
         )
 
-    # 3. Smart Algorithm Ranking vs Latest vs Radius
+    # 4. Smart Algorithm Ranking vs Latest vs Radius
     if sort == "smart":
-        p_stmt = select(CommunityPost).where(and_(*conditions)).order_by(desc(CommunityPost.created_at)).limit(150)
+        p_stmt = select(CommunityPost).where(and_(*conditions)).order_by(desc(CommunityPost.created_at)).limit(200)
         p_res = await db.execute(p_stmt)
         candidate_posts = list(p_res.scalars().all())
 
@@ -528,6 +572,8 @@ async def get_community_home(
             ]
             if existing_ids:
                 fallback_cond.append(CommunityPost.id.not_in(existing_ids))
+            if blocked_ids:
+                fallback_cond.append(CommunityPost.user_id.not_in(list(blocked_ids)))
             if cat_str != "All" and cat_str.strip():
                 fallback_cond.append(CommunityPost.post_type.ilike(f"%{cat_str}%"))
             f_stmt = select(CommunityPost).where(and_(*fallback_cond)).order_by(desc(CommunityPost.created_at)).limit(50)
@@ -535,28 +581,42 @@ async def get_community_home(
             fallback_posts = list(f_res.scalars().all())
             candidate_posts.extend(fallback_posts)
 
-        # Calculate Ranking Score for each post
+        # Calculate Ranking Score for each post (Instagram-like Dynamic Engagement, Affinity & Freshness Algorithm)
         def compute_post_score(p: CommunityPost) -> float:
             created = p.created_at or now
             hours_old = max(0.0, (now - created).total_seconds() / 3600.0)
             engagement = (
-                (p.likes or 0) * 2.0 +
-                (p.comments_count or 0) * 4.0 +
+                (p.likes or 0) * 2.5 +
+                (p.comments_count or 0) * 4.5 +
                 (p.shares_count or 0) * 6.0 +
-                (p.saves_count or 0) * 3.0
+                (p.saves_count or 0) * 3.5
             )
-            role_boost = 12.0 if (p.author_role and "Prime" in p.author_role) else (4.0 if not p.is_anonymous else 0.0)
+            role_boost = 15.0 if (p.author_role and "Prime" in p.author_role) else (5.0 if not p.is_anonymous else 0.0)
+
+            # 🎯 Personalized User Category Affinity (+10 to +30 points based on user's past likes/interests)
+            user_interest_boost = min(35.0, pref_categories.get(p.post_type, 0) * 10.0)
+
             # Distance bonus if coordinates available
             geo_bonus = 0.0
             if lat is not None and lng is not None and p.latitude is not None and p.longitude is not None:
                 dist = haversine_distance(lat, lng, p.latitude, p.longitude)
                 if dist <= 15.0:
-                    geo_bonus = 15.0
+                    geo_bonus = 20.0
                 elif dist <= 50.0:
-                    geo_bonus = 8.0
+                    geo_bonus = 10.0
 
-            # Time Decay formula: (Base + Engagement + Boosts) / (hours + 2)^1.4
-            rank_score = (10.0 + engagement + role_boost + geo_bonus) / math.pow(hours_old + 2.0, 1.4)
+            # ⚡ Real-Time Freshness Booster (New posts appear immediately at the top)
+            if hours_old < 0.25:  # Under 15 mins old
+                freshness_boost = 100.0
+            elif hours_old < 1.0:   # Under 1 hour old
+                freshness_boost = 50.0
+            elif hours_old < 4.0:   # Under 4 hours old
+                freshness_boost = 20.0
+            else:
+                freshness_boost = 0.0
+
+            # Time Decay formula: (Base + Engagement + Boosts + Interest + Freshness) / (hours + 1.5)^1.3
+            rank_score = (15.0 + engagement + role_boost + user_interest_boost + geo_bonus + freshness_boost) / math.pow(hours_old + 1.5, 1.3)
             return rank_score
 
         candidate_posts.sort(key=compute_post_score, reverse=True)
@@ -804,7 +864,8 @@ async def create_post(
     real_avatar = db_user.profile_picture_url if (db_user and db_user.profile_picture_url) else ""
 
     now = datetime.utcnow()
-    expires_at = now + timedelta(hours=payload.duration_hours) if payload.duration_hours > 0 else None
+    duration = payload.duration_hours if (payload.duration_hours and payload.duration_hours > 0) else 24
+    expires_at = now + timedelta(hours=duration)
 
     # Resolve City ID if name passed
     city_id = payload.city_id
