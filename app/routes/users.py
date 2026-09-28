@@ -3,6 +3,9 @@ Users Routes (PostgreSQL)
 Covers: Authoritative User Profile, Token Verification, Profile Completion,
 Session Management, Search, Suggestions, Voice Setup, and Emergency Contacts.
 """
+from google.protobuf import descriptor_pb2
+from google.ai.generativelanguage_v1beta.services import model_service
+from app.services import content_moderation_service
 from fastapi import APIRouter, HTTPException, Depends, Header, status
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
@@ -12,7 +15,7 @@ import json
 import logging
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, and_, or_, func
+from sqlalchemy import select, update, delete, and_, or_, desc, func
 
 from app.database import get_db
 from app.models.sql_models import (
