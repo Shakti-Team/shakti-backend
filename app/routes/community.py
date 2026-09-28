@@ -353,15 +353,6 @@ async def upload_community_media(
     # Smart WebP Compression & EXIF Rotation (Reduces 8MB photos to ~150KB while keeping high visual quality)
     compressed_bytes, content_type = compress_and_optimize_image(raw_bytes)
 
-    # 🛡️ 0ms Bare Body / NSFW Computer Vision Check on Upload
-    is_risky, skin_ratio, reason = content_moderator.detect_bare_skin_heuristic(compressed_bytes)
-    if is_risky:
-        logger.warning(f"🚨 [UPLOAD BLOCKED] Bare body exposure: {reason}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"⚠️ Media rejected: {reason} Violates community guidelines."
-        )
-
     unique_name = f"{uuid.uuid4().hex}.webp"
 
     # 1. Save to Cloudflare R2 Cloud Storage (Primary persistent storage across Cloud Run instances)

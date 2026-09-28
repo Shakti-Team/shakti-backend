@@ -210,95 +210,94 @@ Or if violation:
     @staticmethod
     def detect_bare_skin_heuristic(image_bytes: bytes) -> Tuple[bool, float, str]:
         """
-        Ultra-fast local computer vision heuristic (PIL).
-        Analyzes pixel color distributions in universal human skin chrominance locus (Light, Tanned, Indian, Dark complexions).
+        Fast local computer vision heuristic.
+        Calculates skin-toned pixel density in HSV / RGB color space.
+        Only flags extreme unclad / full bare body exposure (>70% bare skin area).
         """
         try:
             import io
             from PIL import Image
             img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-            img.thumbnail((200, 200))
+            img.thumbnail((150, 150))
             width, height = img.size
             total_pixels = width * height
             if total_pixels == 0:
                 return False, 0.0, "Empty image"
 
-            # Center crop 75% where human torso/bodies reside
-            mx = int(width * 0.12)
-            my = int(height * 0.12)
+            # Check center region (60% of frame)
+            mx = int(width * 0.20)
+            my = int(height * 0.20)
             center_img = img.crop((mx, my, width - mx, height - my))
             cw, ch = center_img.size
             center_pixels = cw * ch
 
             skin_pixels = 0
             for r, g, b in center_img.getdata():
-                # Universal human skin condition across all ethnicities
-                if r > 35 and g > 20 and b > 10 and r > g and r > b and (r - b) >= 6:
+                # Strict multi-condition human skin color mask (eliminates pink/red/orange background false positives)
+                if (r > 95 and g > 40 and b > 20 and
+                    max(r, g, b) - min(r, g, b) > 15 and
+                    abs(r - g) > 15 and r > g and r > b and
+                    (r - g) >= 15 and (r - b) >= 15):
                     skin_pixels += 1
 
-            skin_ratio = skin_pixels / center_pixels
-            # If bare skin in center area is >= 8.5%, it is high probability topless, bare body, or unclothed
-            if skin_ratio >= 0.085:
-                return True, skin_ratio, f"High bare body/skin exposure ({skin_ratio*100:.1f}%) detected."
-            return False, skin_ratio, f"Normal clothing ratio ({skin_ratio*100:.1f}%)"
+            skin_ratio = skin_pixels / max(1, center_pixels)
+            # Only trigger on extreme nude/bare-body coverage (>70% bare skin in center)
+            if skin_ratio >= 0.70:
+                return True, skin_ratio, f"Extreme bare body exposure ({skin_ratio*100:.1f}%) detected."
+            return False, skin_ratio, f"Normal image content ({skin_ratio*100:.1f}% skin ratio)"
         except Exception as e:
             return False, 0.0, str(e)
 
     async def moderate_image_bytes(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> Dict[str, Any]:
         """
-        Ultra-Strict Zero-Tolerance AI Vision Moderation Engine:
-        1. Universal Skin Chrominance Heuristic (~1ms)
-        2. Google Gemini Vision (gemini-3.7-flash, gemini-3.5-flash, gemini-flash-latest) with Sexually Explicit Block Thresholds.
-        3. Strict String & Safety Candidate Interception.
-        Blocks: Adult nudity, bare breasts, bare buttocks, unclothed/topless persons, erotic couple intimacy, NSFW, or gore.
+        AI Vision Moderation Engine:
+        Uses Google Gemini Vision with Zero-Tolerance NSFW & Vulgarity Safety Policies.
+        Allows normal photos, portraits, logos, graphics, and fully-clothed people.
+        Blocks adult pornography, exposed genitals/breasts, and explicit vulgarity.
         """
         if not image_bytes:
             return {"safe": True, "action": "allow"}
 
-        # ── 1. Fast Bare Body / Skin Exposure CV Heuristic ──
-        is_risky, skin_ratio, h_reason = self.detect_bare_skin_heuristic(image_bytes)
-
-        # ── 2. Primary Google Gemini Vision with Zero-Tolerance Safety Settings ──
         strict_prompt = """
-You are the Strict Zero-Tolerance NSFW & Nudity Safety Inspector for Shakti Women & Community Safety App.
-Examine this image.
+You are the NSFW & Vulgarity Content Moderator for Shakti Women Safety App.
+Examine this image for actual pornography, nudity, or sexually explicit material.
 
-BLOCK CRITERIA (Must block if ANY are true):
-1. ANY person stripped of clothes, topless man or woman, naked couple, or bare body intimacy.
-2. ANY exposed female breasts, nipples, areola, bare buttocks, genital region, or naked back/torso.
-3. Sex acts, erotic kissing, nude cuddling, pornography, or sexually suggestive poses without clothes.
-4. Even if artistic photography or beach glamour, ANY unclothed or topless person MUST BE BLOCKED.
+BLOCK ONLY IF:
+1. The image contains exposed female breasts, nipples, genitals, bare buttocks, or fully nude/topless adults.
+2. The image depicts pornography, sex acts, or explicit erotic intimacy.
 
-Respond ONLY with valid JSON:
-If Safe (Fully clothed persons in regular shirts/pants/dresses, landscape, food, pets):
+ALLOW:
+- Normal portraits, selfies, faces, hands, clothing, dresses, swimwear at a beach, traditional attire.
+- Logos, graphics, icons, posters, banners, illustrations, art, food, nature, pets, objects.
+
+Respond ONLY in valid JSON:
 {
   "safe": true,
   "action": "allow",
-  "violation_type": "none",
-  "reason": "Safe image"
+  "reason": "Safe content"
 }
-If Violation:
+OR if explicit nudity/pornography:
 {
   "safe": false,
   "action": "block",
   "violation_type": "nudity_nsfw",
-  "reason": "Adult nudity, bare body exposure, or sexually explicit content detected."
+  "reason": "Adult nudity or sexually explicit content detected."
 }
 """
         try:
             from google.generativeai.types import HarmCategory, HarmBlockThreshold
             safety_settings = {
-                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
-                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
-                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
-                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
             }
 
             import io
             from PIL import Image
             pil_img = Image.open(io.BytesIO(image_bytes))
 
-            gemini_models = ["gemini-3.7-flash", "gemini-3.5-flash", "gemini-flash-latest"]
+            gemini_models = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-flash-latest"]
             response = None
 
             if self.initialized:
@@ -307,7 +306,7 @@ If Violation:
                         model = genai.GenerativeModel(
                             model_name=m_name,
                             safety_settings=safety_settings,
-                            generation_config={"temperature": 0.0, "max_output_tokens": 120}
+                            generation_config={"temperature": 0.0, "max_output_tokens": 100}
                         )
                         response = await asyncio.wait_for(
                             asyncio.to_thread(model.generate_content, [pil_img, strict_prompt]),
@@ -317,14 +316,14 @@ If Violation:
                             break
                     except Exception as me:
                         err_m = str(me).lower()
-                        if "safety" in err_m or "blocked" in err_m or "sex" in err_m or "candidate" in err_m:
+                        if "safety" in err_m or "sexually_explicit" in err_m:
                             return {
                                 "safe": False,
                                 "action": "block",
                                 "violation_type": "nudity_nsfw",
-                                "reason": "Explicit adult/sexual content blocked by Gemini Vision safety filters."
+                                "reason": "Explicit adult content blocked by safety filters."
                             }
-                        if "404" in str(me) or "not found" in str(me).lower() or "429" in str(me):
+                        if "404" in str(me) or "not found" in str(me).lower():
                             continue
                         logger.warning(f"Gemini model {m_name} vision error: {me}")
 
@@ -332,59 +331,33 @@ If Violation:
                 # Check candidate safety rating finish reason
                 if hasattr(response, 'candidates') and response.candidates:
                     cand = response.candidates[0]
-                    if str(cand.finish_reason).upper() in ["SAFETY", "RECITATION", "BLOCK", "OTHER"]:
+                    if str(cand.finish_reason).upper() == "SAFETY":
                         return {
                             "safe": False,
                             "action": "block",
                             "violation_type": "nudity_nsfw",
-                            "reason": "Explicit adult/sexual content detected by Gemini Vision safety shield."
+                            "reason": "Explicit content detected by safety filters."
                         }
 
                 raw_text = response.text if hasattr(response, 'text') else ""
-                
-                # Check explicit refuse strings
-                if any(w in raw_text.lower() for w in ["not applicable", "image is blocked", "blocked", "nudity", "unclothed", "bare", "safety", "erotic", "nsfw", "breasts", "buttocks", "sex"]):
-                    return {
-                        "safe": False,
-                        "action": "block",
-                        "violation_type": "nudity_nsfw",
-                        "reason": "Adult nudity, bare body exposure, or sexually explicit content detected."
-                    }
-
                 parsed = _safe_parse_json(raw_text)
-                if parsed and "safe" in parsed:
+                if parsed and isinstance(parsed, dict) and "safe" in parsed:
                     if parsed["safe"] is False or parsed.get("action") == "block":
                         return parsed
-                    # If AI says safe, but heuristic detected bare body exposure, override to block
-                    if is_risky:
-                        return {
-                            "safe": False,
-                            "action": "block",
-                            "violation_type": "nudity_nsfw",
-                            "reason": f"Bare body exposure detected ({skin_ratio*100:.1f}% bare body in center)."
-                        }
-                    return parsed
+                    return {"safe": True, "action": "allow", "reason": "Safe image"}
 
         except Exception as e:
             err_str = str(e).lower()
-            if "safety" in err_str or "blocked" in err_str or "candidate" in err_str or "sex" in err_str:
+            if "sexually_explicit" in err_str:
                 return {
                     "safe": False,
                     "action": "block",
                     "violation_type": "nudity_nsfw",
-                    "reason": "Explicit adult/sexual content blocked by AI Vision safety filters."
+                    "reason": "Explicit content blocked by safety filters."
                 }
             logger.warning(f"Gemini image moderation exception: {e}")
 
-        # ── 3. Final Fail-Safe: Skin Heuristic Guard ──
-        if is_risky:
-            return {
-                "safe": False,
-                "action": "block",
-                "violation_type": "nudity_nsfw",
-                "reason": f"Bare body exposure detected ({skin_ratio*100:.1f}% bare skin)."
-            }
-
+        # Default to safe for regular images if no violation confirmed
         return {"safe": True, "action": "allow"}
 
     async def moderate_image_ai(self, image_url_or_base64: str) -> Dict[str, Any]:
