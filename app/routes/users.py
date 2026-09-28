@@ -408,7 +408,7 @@ async def search_users(
     user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db)
 ):
-    clean_query = query.strip()
+    clean_query = (query or "").strip()
     if not clean_query:
         return []
 
@@ -422,98 +422,102 @@ async def search_users(
     curr_fb_uid = (user.firebase_uid or user.id) if user else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
-    # 1. Query matching users
-    conditions = [
-        or_(
-            User.username.ilike(pattern),
-            User.name.ilike(pattern),
-            User.first_name.ilike(pattern),
-            User.last_name.ilike(pattern),
-            User.phone_number.ilike(pattern),
-            User.email.ilike(pattern),
-            User.city_name.ilike(pattern),
-        )
-    ]
-    if curr_id:
-        conditions.append(User.id != curr_id)
-    if curr_fb_uid:
-        conditions.append(User.firebase_uid != curr_fb_uid)
-
-    stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(30)
-
-    res = await db.execute(stmt)
-    users = res.scalars().all()
-
-    # 2. Fetch current user's existing friendships and pending requests
-    friend_ids = set()
-    sent_pending_ids = set()
-    received_pending_ids = set()
-
-    if user_identifiers:
-        try:
-            conn_stmt = select(Connection).where(
-                or_(
-                    Connection.user_id_1.in_(user_identifiers),
-                    Connection.user_id_2.in_(user_identifiers),
-                )
-            )
-            conn_res = await db.execute(conn_stmt)
-            existing_connections = conn_res.scalars().all()
-            for c in existing_connections:
-                friend_ids.add(c.user_id_1)
-                friend_ids.add(c.user_id_2)
-
-            req_stmt = select(ConnectionRequest).where(
-                and_(
-                    or_(
-                        ConnectionRequest.from_user_id.in_(user_identifiers),
-                        ConnectionRequest.to_user_id.in_(user_identifiers),
-                    ),
-                    ConnectionRequest.status == "pending"
-                )
-            )
-            req_res = await db.execute(req_stmt)
-            pending_requests = req_res.scalars().all()
-            sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
-            received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
-        except Exception:
-            pass
-
     result = []
-    for u in users:
-        target_ids = {u.id, u.firebase_uid} - {None, ""}
-        is_friend = bool(target_ids & friend_ids)
-        is_pending_sent = bool(target_ids & sent_pending_ids)
-        is_pending_received = bool(target_ids & received_pending_ids)
+    try:
+        # 1. Query matching users
+        conditions = [
+            or_(
+                User.username.ilike(pattern),
+                User.name.ilike(pattern),
+                User.first_name.ilike(pattern),
+                User.last_name.ilike(pattern),
+                User.phone_number.ilike(pattern),
+                User.email.ilike(pattern),
+                User.city_name.ilike(pattern),
+            )
+        ]
+        if curr_id:
+            conditions.append(User.id != curr_id)
+        if curr_fb_uid:
+            conditions.append(User.firebase_uid != curr_fb_uid)
 
-        if is_friend:
-            conn_status = "friend"
-        elif is_pending_sent:
-            conn_status = "pending_sent"
-        elif is_pending_received:
-            conn_status = "pending_received"
-        else:
-            conn_status = "none"
+        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(30)
 
-        disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
-        result.append({
-            "user_id": u.firebase_uid or u.id,
-            "id": u.firebase_uid or u.id,
-            "firebase_uid": u.firebase_uid or "",
-            "username": u.username or "",
-            "name": disp_name,
-            "profile_picture_url": u.profile_picture_url or "",
-            "city_name": u.city_name or "",
-            "phone": u.phone_number or "",
-            "subtitle": f"In {u.city_name}" if u.city_name else "Shakti Member",
-            "is_profile_complete": u.is_profile_complete,
-            "is_friend": is_friend,
-            "is_pending": is_pending_sent or is_pending_received,
-            "is_pending_sent": is_pending_sent,
-            "is_pending_received": is_pending_received,
-            "connection_status": conn_status,
-            "tags": [u.city_name or "Nearby", "Member"],
-        })
+        res = await db.execute(stmt)
+        users = res.scalars().all()
+
+        # 2. Fetch current user's existing friendships and pending requests
+        friend_ids = set()
+        sent_pending_ids = set()
+        received_pending_ids = set()
+
+        if user_identifiers:
+            try:
+                conn_stmt = select(Connection).where(
+                    or_(
+                        Connection.user_id_1.in_(user_identifiers),
+                        Connection.user_id_2.in_(user_identifiers),
+                    )
+                )
+                conn_res = await db.execute(conn_stmt)
+                existing_connections = conn_res.scalars().all()
+                for c in existing_connections:
+                    friend_ids.add(c.user_id_1)
+                    friend_ids.add(c.user_id_2)
+
+                req_stmt = select(ConnectionRequest).where(
+                    and_(
+                        or_(
+                            ConnectionRequest.from_user_id.in_(user_identifiers),
+                            ConnectionRequest.to_user_id.in_(user_identifiers),
+                        ),
+                        ConnectionRequest.status == "pending"
+                    )
+                )
+                req_res = await db.execute(req_stmt)
+                pending_requests = req_res.scalars().all()
+                sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
+                received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+            except Exception:
+                pass
+
+        for u in users:
+            target_ids = {u.id, u.firebase_uid} - {None, ""}
+            is_friend = bool(target_ids & friend_ids)
+            is_pending_sent = bool(target_ids & sent_pending_ids)
+            is_pending_received = bool(target_ids & received_pending_ids)
+
+            if is_friend:
+                conn_status = "friend"
+            elif is_pending_sent:
+                conn_status = "pending_sent"
+            elif is_pending_received:
+                conn_status = "pending_received"
+            else:
+                conn_status = "none"
+
+            disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
+            result.append({
+                "user_id": u.firebase_uid or u.id,
+                "id": u.firebase_uid or u.id,
+                "firebase_uid": u.firebase_uid or "",
+                "username": u.username or "",
+                "name": disp_name,
+                "profile_picture_url": u.profile_picture_url or "",
+                "city_name": u.city_name or "",
+                "phone": u.phone_number or "",
+                "subtitle": f"In {u.city_name}" if u.city_name else "Shakti Member",
+                "is_profile_complete": bool(u.is_profile_complete),
+                "is_friend": is_friend,
+                "is_pending": is_pending_sent or is_pending_received,
+                "is_pending_sent": is_pending_sent,
+                "is_pending_received": is_pending_received,
+                "connection_status": conn_status,
+                "tags": [u.city_name or "Nearby", "Member"],
+            })
+    except Exception as e:
+        logger.error(f"Search users error: {e}", exc_info=True)
+
     return result
 
 
@@ -527,94 +531,97 @@ async def get_suggestions(
     curr_fb_uid = (user.firebase_uid or user.id) if user else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
-    # 1. Fetch real active users
-    conditions = [
-        or_(
-            User.username != None,
-            User.name != None,
-            User.first_name != None,
-            User.email != None,
-        )
-    ]
-    if curr_id:
-        conditions.append(User.id != curr_id)
-    if curr_fb_uid:
-        conditions.append(User.firebase_uid != curr_fb_uid)
-
-    stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(25)
-    res = await db.execute(stmt)
-    users = res.scalars().all()
-
-    # 2. Fetch connections & pending requests
+    result = []
     friend_ids = set()
     sent_pending_ids = set()
     received_pending_ids = set()
 
-    if user_identifiers:
-        try:
-            conn_stmt = select(Connection).where(
-                or_(
-                    Connection.user_id_1.in_(user_identifiers),
-                    Connection.user_id_2.in_(user_identifiers),
-                )
+    try:
+        # 1. Fetch real active users
+        conditions = [
+            or_(
+                User.username.is_not(None),
+                User.name.is_not(None),
+                User.first_name.is_not(None),
+                User.email.is_not(None),
             )
-            conn_res = await db.execute(conn_stmt)
-            existing_connections = conn_res.scalars().all()
-            for c in existing_connections:
-                friend_ids.add(c.user_id_1)
-                friend_ids.add(c.user_id_2)
+        ]
+        if curr_id:
+            conditions.append(User.id != curr_id)
+        if curr_fb_uid:
+            conditions.append(User.firebase_uid != curr_fb_uid)
 
-            req_stmt = select(ConnectionRequest).where(
-                and_(
+        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(25)
+        res = await db.execute(stmt)
+        users = res.scalars().all()
+
+        # 2. Fetch connections & pending requests
+        if user_identifiers:
+            try:
+                conn_stmt = select(Connection).where(
                     or_(
-                        ConnectionRequest.from_user_id.in_(user_identifiers),
-                        ConnectionRequest.to_user_id.in_(user_identifiers),
-                    ),
-                    ConnectionRequest.status == "pending"
+                        Connection.user_id_1.in_(user_identifiers),
+                        Connection.user_id_2.in_(user_identifiers),
+                    )
                 )
-            )
-            req_res = await db.execute(req_stmt)
-            pending_requests = req_res.scalars().all()
-            sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
-            received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
-        except Exception:
-            pass
+                conn_res = await db.execute(conn_stmt)
+                existing_connections = conn_res.scalars().all()
+                for c in existing_connections:
+                    friend_ids.add(c.user_id_1)
+                    friend_ids.add(c.user_id_2)
 
-    result = []
-    for u in users:
-        target_ids = {u.id, u.firebase_uid} - {None, ""}
-        is_friend = bool(target_ids & friend_ids)
-        is_pending_sent = bool(target_ids & sent_pending_ids)
-        is_pending_received = bool(target_ids & received_pending_ids)
+                req_stmt = select(ConnectionRequest).where(
+                    and_(
+                        or_(
+                            ConnectionRequest.from_user_id.in_(user_identifiers),
+                            ConnectionRequest.to_user_id.in_(user_identifiers),
+                        ),
+                        ConnectionRequest.status == "pending"
+                    )
+                )
+                req_res = await db.execute(req_stmt)
+                pending_requests = req_res.scalars().all()
+                sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
+                received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+            except Exception:
+                pass
 
-        if is_friend:
-            conn_status = "friend"
-        elif is_pending_sent:
-            conn_status = "pending_sent"
-        elif is_pending_received:
-            conn_status = "pending_received"
-        else:
-            conn_status = "none"
+        for u in users:
+            target_ids = {u.id, u.firebase_uid} - {None, ""}
+            is_friend = bool(target_ids & friend_ids)
+            is_pending_sent = bool(target_ids & sent_pending_ids)
+            is_pending_received = bool(target_ids & received_pending_ids)
 
-        disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
-        result.append({
-            "user_id": u.firebase_uid or u.id,
-            "id": u.firebase_uid or u.id,
-            "firebase_uid": u.firebase_uid or "",
-            "username": u.username or "",
-            "name": disp_name,
-            "profile_picture_url": u.profile_picture_url or "",
-            "city_name": u.city_name or "",
-            "phone": u.phone_number or "",
-            "subtitle": f"In {u.city_name}" if u.city_name else "Community Member",
-            "is_profile_complete": u.is_profile_complete,
-            "is_friend": is_friend,
-            "is_pending": is_pending_sent or is_pending_received,
-            "is_pending_sent": is_pending_sent,
-            "is_pending_received": is_pending_received,
-            "connection_status": conn_status,
-            "tags": [u.city_name or "Nearby", "Active"],
-        })
+            if is_friend:
+                conn_status = "friend"
+            elif is_pending_sent:
+                conn_status = "pending_sent"
+            elif is_pending_received:
+                conn_status = "pending_received"
+            else:
+                conn_status = "none"
+
+            disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
+            result.append({
+                "user_id": u.firebase_uid or u.id,
+                "id": u.firebase_uid or u.id,
+                "firebase_uid": u.firebase_uid or "",
+                "username": u.username or "",
+                "name": disp_name,
+                "profile_picture_url": u.profile_picture_url or "",
+                "city_name": u.city_name or "",
+                "phone": u.phone_number or "",
+                "subtitle": f"In {u.city_name}" if u.city_name else "Community Member",
+                "is_profile_complete": bool(u.is_profile_complete),
+                "is_friend": is_friend,
+                "is_pending": is_pending_sent or is_pending_received,
+                "is_pending_sent": is_pending_sent,
+                "is_pending_received": is_pending_received,
+                "connection_status": conn_status,
+                "tags": [u.city_name or "Nearby", "Active"],
+            })
+    except Exception as e:
+        logger.error(f"Get suggestions error: {e}", exc_info=True)
 
     # If database has few users, supplement with curated community safety leads
     if len(result) < 6:
