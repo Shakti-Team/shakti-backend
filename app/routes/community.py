@@ -21,6 +21,8 @@ from sqlalchemy import select, desc, func, and_, or_, delete
 from app.database import get_db
 from app.routes.users import get_current_user_id
 from app.services.content_moderation_service import content_moderator
+from app.cache import cache_service, CacheKeys
+from app.config import settings
 from app.models.sql_models import (
     City,
     CommunityPost,
@@ -499,7 +501,33 @@ async def get_community_home(
         "community_points": 1420,
     }
 
-    # 2. Extract User Interest Profile & Blocked Users (Instagram-like Personalization)
+    # ⚡ 2. Check Redis Cache for Feed (0ms Cache Hit)
+    cache_key = CacheKeys.community_feed(
+        city=city_str,
+        category=cat_str,
+        sort=sort,
+        page=page_int,
+        search=search_str,
+    )
+    if not search_str:
+        cached_data = await cache_service.get(cache_key)
+        if cached_data and isinstance(cached_data, dict):
+            # Overlay current user info and personal liked/saved states
+            if user_id:
+                cached_data["user"] = user_info
+                post_list = cached_data.get("posts", [])
+                p_ids = [p["id"] for p in post_list if isinstance(p, dict) and "id" in p]
+                if p_ids:
+                    l_stmt = select(PostLike.post_id).where(and_(PostLike.user_id == user_id, PostLike.post_id.in_(p_ids)))
+                    liked_set = set((await db.execute(l_stmt)).scalars().all())
+                    s_stmt = select(SavedPost.post_id).where(and_(SavedPost.user_id == user_id, SavedPost.post_id.in_(p_ids)))
+                    saved_set = set((await db.execute(s_stmt)).scalars().all())
+                    for p in post_list:
+                        p["liked"] = p.get("id") in liked_set
+                        p["saved"] = p.get("id") in saved_set
+            return cached_data
+
+    # 3. Extract User Interest Profile & Blocked Users (Instagram-like Personalization)
     blocked_ids = set()
     pref_categories: Dict[str, int] = {}
     if user_id:
@@ -735,7 +763,7 @@ async def get_community_home(
         "verified_members": 340,
     }
 
-    return {
+    feed_result = {
         "user": user_info,
         "promos": promos,
         "quick_actions": [
@@ -762,6 +790,12 @@ async def get_community_home(
             "has_more": (offset + len(posts)) < total_posts,
         },
     }
+
+    # Store in Redis with configurable TTL (default 60s)
+    if not search_str and not blocked_ids:
+        await cache_service.set(cache_key, feed_result, ttl=settings.CACHE_TTL_COMMUNITY_FEED)
+
+    return feed_result
 
 
 # ── 4. Create Post (with Multilingual AI Moderation & Device Banning) ──
@@ -922,6 +956,11 @@ async def create_post(
     await db.commit()
     await db.refresh(post)
 
+    # Invalidate cached community feeds
+    city_name = payload.city or "Nanded"
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern(city_name))
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern("all"))
+
     return post.to_dict(current_user_id=user_id)
 
 
@@ -962,6 +1001,13 @@ async def update_post(
     post.updated_at = datetime.utcnow()
     await db.commit()
     await db.refresh(post)
+
+    # Invalidate cached community feed and post details
+    city_name = post.city_name or "Nanded"
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern(city_name))
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern("all"))
+    await cache_service.delete(CacheKeys.community_post(post_id))
+
     return post.to_dict(current_user_id=user_id)
 
 
@@ -982,6 +1028,13 @@ async def delete_post(
 
     post.status = "removed"
     await db.commit()
+
+    # Invalidate cached community feed and post details
+    city_name = post.city_name or "Nanded"
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern(city_name))
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern("all"))
+    await cache_service.delete(CacheKeys.community_post(post_id))
+
     return {"status": "success", "message": "Post deleted successfully."}
 
 
@@ -1017,6 +1070,12 @@ async def toggle_like_post(
     total_likes = await db.scalar(select(func.count(PostLike.id)).where(PostLike.post_id == post_id)) or 0
     post.likes = total_likes
     await db.commit()
+
+    # Invalidate cached community feed and post details
+    city_name = post.city_name or "Nanded"
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern(city_name))
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern("all"))
+    await cache_service.delete(CacheKeys.community_post(post_id))
 
     return {"liked": liked, "likes": total_likes}
 
@@ -1099,6 +1158,12 @@ async def create_post_comment(
     ) or 0
     post.comments_count = total_comments
     await db.commit()
+
+    # Invalidate cached community feed and post details
+    city_name = post.city_name or "Nanded"
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern(city_name))
+    await cache_service.delete_pattern(CacheKeys.community_feed_pattern("all"))
+    await cache_service.delete(CacheKeys.community_post(post_id))
 
     return comment.to_dict()
 

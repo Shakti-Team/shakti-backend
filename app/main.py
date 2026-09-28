@@ -13,6 +13,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.database import init_db, close_db, engine, ensure_db_initialized
+from app.cache import init_redis, close_redis, is_redis_healthy
 from app.routes import (
     chatbot,
     voice,
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
-    logger.info("Starting up Shakti Safety Backend (PostgreSQL)...")
+    logger.info("Starting up Shakti Safety Backend (PostgreSQL + Redis)...")
     cleanup_task = None
     try:
         success = await init_db()
@@ -58,6 +59,9 @@ async def lifespan(app: FastAPI):
             logger.info("PostgreSQL Database initialized successfully.")
         else:
             logger.warning("PostgreSQL DB initialization incomplete during startup; will retry on incoming requests.")
+        
+        # ⚡ Initialize Redis Caching Layer (with automatic graceful degradation)
+        await init_redis()
             
         # 🕒 24-Hour Post Expiry Background Worker (Purges expired posts every 15 mins)
         async def _periodic_post_cleanup_worker():
@@ -71,13 +75,14 @@ async def lifespan(app: FastAPI):
 
         cleanup_task = asyncio.create_task(_periodic_post_cleanup_worker())
     except Exception as e:
-        logger.error(f"Startup PostgreSQL connection error: {e}")
+        logger.error(f"Startup initialization error: {e}")
     yield
     # Shutdown
     if cleanup_task:
         cleanup_task.cancel()
     logger.info("Shutting down Shakti Safety Backend...")
     try:
+        await close_redis()
         await close_db()
     except Exception as e:
         logger.error(f"Shutdown error: {e}")
@@ -170,6 +175,7 @@ async def root():
 
 @api_app.api_route("/health", methods=["GET", "HEAD"], tags=["Health"])
 async def health_check():
+    redis_ok = await is_redis_healthy()
     health_status = {
         "status": "healthy",
         "timestamp": datetime.utcnow().isoformat(),
@@ -178,6 +184,7 @@ async def health_check():
         "uptime": "operational",
         "components": {
             "database": "unknown",
+            "redis_cache": "connected" if redis_ok else "unavailable (bypassed)",
             "gemini_ai": "configured" if settings.GEMINI_API_KEY else "not_configured",
             "elevenlabs": "configured" if settings.ELEVENLABS_API_KEY else "not_configured",
             "cloudflare_r2": "configured" if settings.R2_ACCESS_KEY_ID else "not_configured",

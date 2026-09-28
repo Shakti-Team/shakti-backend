@@ -51,6 +51,18 @@ class Settings(BaseSettings):
     # Firebase Admin SDK (for FCM push notifications)
     FIREBASE_ADMIN_CREDENTIALS: str = Field(default="")
 
+    # Redis Caching Layer Config
+    REDIS_URL: str = Field(default="")
+    REDIS_ENABLED: bool = Field(default=True)
+    REDIS_SOCKET_TIMEOUT: float = Field(default=2.0)
+    CACHE_TTL_COMMUNITY_FEED: int = Field(default=60)      # 60s for public city feed
+    CACHE_TTL_COMMUNITY_POST: int = Field(default=120)     # 2 mins for individual post
+    CACHE_TTL_NEARBY_PLACES: int = Field(default=900)      # 15 mins for static places / emergency services
+    CACHE_TTL_AREA_SAFETY: int = Field(default=300)        # 5 mins for area safety score & crime stats
+    CACHE_TTL_APP_CONFIG: int = Field(default=3600)        # 1 hour for app version / static config
+    CACHE_TTL_SOS_STATE: int = Field(default=300)          # 5 mins for temporary SOS / threat alert state
+    CACHE_TTL_DEFAULT: int = Field(default=300)            # 5 mins default
+
     # App Config
     HOST: str = Field(default="0.0.0.0")
     PORT: int = Field(default=8000)

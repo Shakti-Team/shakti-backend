@@ -30,3 +30,7 @@ firebase-admin>=6.5.0
 polyline>=2.0.0
 requests>=2.31.0
 Pillow>=10.0.0
+
+# Redis Caching Layer
+redis>=5.0.0
+

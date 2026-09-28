@@ -6,6 +6,9 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import List, Optional
 
+from app.cache import cache_service, CacheKeys
+from app.config import settings
+
 router = APIRouter(prefix="/api/app", tags=["App Config"])
 
 class AppVersionResponse(BaseModel):
@@ -23,10 +26,14 @@ class AppVersionResponse(BaseModel):
 async def get_app_version():
     """
     Returns the latest version configuration for Shakti Safety App.
-    Clients compare their local version code / name against these values
-    to determine if a recommended or mandatory force update is required.
+    Cached in Redis with 1-hour TTL for ultra-fast response.
     """
-    return {
+    cache_key = CacheKeys.app_config()
+    cached = await cache_service.get(cache_key)
+    if cached:
+        return cached
+
+    config_data = {
         "latest_version": "1.0.1",
         "min_supported_version": "1.0.0",
         "latest_version_code": 2,
@@ -42,3 +49,5 @@ async def get_app_version():
             "✨ Smooth onboarding & unified safety permissions"
         ]
     }
+    await cache_service.set(cache_key, config_data, ttl=settings.CACHE_TTL_APP_CONFIG)
+    return config_data
