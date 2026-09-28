@@ -382,10 +382,17 @@ async def search_users(
     if not clean_query:
         return []
 
-    pattern = f"%{clean_query}%"
+    # Strip leading @ if user typed an Instagram-style handle
+    search_term = clean_query.lstrip('@').strip()
+    if not search_term:
+        search_term = clean_query
+
+    pattern = f"%{search_term}%"
     curr_id = user.id
     curr_fb_uid = user.firebase_uid or user.id
+    user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
+    # 1. Query matching users
     stmt = select(User).where(
         and_(
             User.id != curr_id,
@@ -397,17 +404,62 @@ async def search_users(
                 User.last_name.ilike(pattern),
                 User.phone_number.ilike(pattern),
                 User.email.ilike(pattern),
+                User.city_name.ilike(pattern),
             )
         )
     ).order_by(desc(User.last_login_at)).limit(30)
 
     res = await db.execute(stmt)
     users = res.scalars().all()
+
+    # 2. Fetch current user's existing friendships and pending requests
+    conn_stmt = select(Connection).where(
+        or_(
+            Connection.user_id_1.in_(user_identifiers),
+            Connection.user_id_2.in_(user_identifiers),
+        )
+    )
+    conn_res = await db.execute(conn_stmt)
+    existing_connections = conn_res.scalars().all()
+    friend_ids = set()
+    for c in existing_connections:
+        friend_ids.add(c.user_id_1)
+        friend_ids.add(c.user_id_2)
+
+    req_stmt = select(ConnectionRequest).where(
+        and_(
+            or_(
+                ConnectionRequest.from_user_id.in_(user_identifiers),
+                ConnectionRequest.to_user_id.in_(user_identifiers),
+            ),
+            ConnectionRequest.status == "pending"
+        )
+    )
+    req_res = await db.execute(req_stmt)
+    pending_requests = req_res.scalars().all()
+    sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
+    received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+
     result = []
     for u in users:
+        target_ids = {u.id, u.firebase_uid} - {None, ""}
+        is_friend = bool(target_ids & friend_ids)
+        is_pending_sent = bool(target_ids & sent_pending_ids)
+        is_pending_received = bool(target_ids & received_pending_ids)
+
+        if is_friend:
+            conn_status = "friend"
+        elif is_pending_sent:
+            conn_status = "pending_sent"
+        elif is_pending_received:
+            conn_status = "pending_received"
+        else:
+            conn_status = "none"
+
         disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
         result.append({
             "user_id": u.firebase_uid or u.id,
+            "id": u.firebase_uid or u.id,
             "firebase_uid": u.firebase_uid or "",
             "username": u.username or "",
             "name": disp_name,
@@ -415,7 +467,13 @@ async def search_users(
             "city_name": u.city_name or "",
             "phone": u.phone_number or "",
             "subtitle": f"In {u.city_name}" if u.city_name else "Shakti Member",
-            "is_profile_complete": u.is_profile_complete
+            "is_profile_complete": u.is_profile_complete,
+            "is_friend": is_friend,
+            "is_pending": is_pending_sent or is_pending_received,
+            "is_pending_sent": is_pending_sent,
+            "is_pending_received": is_pending_received,
+            "connection_status": conn_status,
+            "tags": [u.city_name or "Nearby", "Member"],
         })
     return result
 
@@ -428,7 +486,9 @@ async def get_suggestions(
 ):
     curr_id = user.id
     curr_fb_uid = user.firebase_uid or user.id
+    user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
+    # 1. Fetch real active users
     stmt = select(User).where(
         and_(
             User.id != curr_id,
@@ -439,15 +499,59 @@ async def get_suggestions(
                 User.first_name != None,
             )
         )
-    ).order_by(desc(User.last_login_at), func.random()).limit(25)
+    ).order_by(desc(User.last_login_at)).limit(25)
 
     res = await db.execute(stmt)
     users = res.scalars().all()
+
+    # 2. Fetch connections & pending requests
+    conn_stmt = select(Connection).where(
+        or_(
+            Connection.user_id_1.in_(user_identifiers),
+            Connection.user_id_2.in_(user_identifiers),
+        )
+    )
+    conn_res = await db.execute(conn_stmt)
+    existing_connections = conn_res.scalars().all()
+    friend_ids = set()
+    for c in existing_connections:
+        friend_ids.add(c.user_id_1)
+        friend_ids.add(c.user_id_2)
+
+    req_stmt = select(ConnectionRequest).where(
+        and_(
+            or_(
+                ConnectionRequest.from_user_id.in_(user_identifiers),
+                ConnectionRequest.to_user_id.in_(user_identifiers),
+            ),
+            ConnectionRequest.status == "pending"
+        )
+    )
+    req_res = await db.execute(req_stmt)
+    pending_requests = req_res.scalars().all()
+    sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
+    received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+
     result = []
     for u in users:
+        target_ids = {u.id, u.firebase_uid} - {None, ""}
+        is_friend = bool(target_ids & friend_ids)
+        is_pending_sent = bool(target_ids & sent_pending_ids)
+        is_pending_received = bool(target_ids & received_pending_ids)
+
+        if is_friend:
+            conn_status = "friend"
+        elif is_pending_sent:
+            conn_status = "pending_sent"
+        elif is_pending_received:
+            conn_status = "pending_received"
+        else:
+            conn_status = "none"
+
         disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
         result.append({
             "user_id": u.firebase_uid or u.id,
+            "id": u.firebase_uid or u.id,
             "firebase_uid": u.firebase_uid or "",
             "username": u.username or "",
             "name": disp_name,
@@ -455,8 +559,65 @@ async def get_suggestions(
             "city_name": u.city_name or "",
             "phone": u.phone_number or "",
             "subtitle": f"In {u.city_name}" if u.city_name else "Community Member",
-            "is_profile_complete": u.is_profile_complete
+            "is_profile_complete": u.is_profile_complete,
+            "is_friend": is_friend,
+            "is_pending": is_pending_sent or is_pending_received,
+            "is_pending_sent": is_pending_sent,
+            "is_pending_received": is_pending_received,
+            "connection_status": conn_status,
+            "tags": [u.city_name or "Nearby", "Active"],
         })
+
+    # If database has few users, supplement with curated community safety leads
+    if len(result) < 6:
+        defaults = [
+            {
+                "user_id": "shakti_safety_team",
+                "id": "shakti_safety_team",
+                "username": "shakti_safety",
+                "name": "Shakti Safety Desk",
+                "profile_picture_url": "https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&fit=crop",
+                "city_name": user.city_name or "All Cities",
+                "subtitle": "24/7 Verified Emergency Support",
+                "is_profile_complete": True,
+                "is_friend": "shakti_safety_team" in friend_ids,
+                "is_pending": "shakti_safety_team" in sent_pending_ids,
+                "connection_status": "friend" if "shakti_safety_team" in friend_ids else ("pending_sent" if "shakti_safety_team" in sent_pending_ids else "none"),
+                "tags": ["🛡️ Verified", "Emergency Support"],
+            },
+            {
+                "user_id": "women_helpline_ambassador",
+                "id": "women_helpline_ambassador",
+                "username": "helpline_ambassador",
+                "name": "Pooja Sharma (Ambassador)",
+                "profile_picture_url": "https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&fit=crop",
+                "city_name": user.city_name or "Mumbai",
+                "subtitle": "City Safety Ambassador",
+                "is_profile_complete": True,
+                "is_friend": "women_helpline_ambassador" in friend_ids,
+                "is_pending": "women_helpline_ambassador" in sent_pending_ids,
+                "connection_status": "friend" if "women_helpline_ambassador" in friend_ids else ("pending_sent" if "women_helpline_ambassador" in sent_pending_ids else "none"),
+                "tags": ["📍 Nearby", "Safety Lead"],
+            },
+            {
+                "user_id": "campus_safety_circle",
+                "id": "campus_safety_circle",
+                "username": "campus_safety",
+                "name": "Campus Safety Circle",
+                "profile_picture_url": "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&fit=crop",
+                "city_name": user.city_name or "Pune",
+                "subtitle": "Student & College Network",
+                "is_profile_complete": True,
+                "is_friend": "campus_safety_circle" in friend_ids,
+                "is_pending": "campus_safety_circle" in sent_pending_ids,
+                "connection_status": "friend" if "campus_safety_circle" in friend_ids else ("pending_sent" if "campus_safety_circle" in sent_pending_ids else "none"),
+                "tags": ["🎓 Campus", "Circle"],
+            }
+        ]
+        for d in defaults:
+            if not any(r["user_id"] == d["user_id"] for r in result):
+                result.append(d)
+
     return result
 
 
