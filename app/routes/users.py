@@ -378,24 +378,43 @@ async def search_users(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    pattern = f"%{query}%"
+    clean_query = query.strip()
+    if not clean_query:
+        return []
+
+    pattern = f"%{clean_query}%"
+    curr_id = user.id
+    curr_fb_uid = user.firebase_uid or user.id
+
     stmt = select(User).where(
         and_(
-            User.id != user.id,
-            User.firebase_uid != (user.firebase_uid or user.id),
-            or_(User.username.ilike(pattern), User.name.ilike(pattern))
+            User.id != curr_id,
+            User.firebase_uid != curr_fb_uid,
+            or_(
+                User.username.ilike(pattern),
+                User.name.ilike(pattern),
+                User.first_name.ilike(pattern),
+                User.last_name.ilike(pattern),
+                User.phone_number.ilike(pattern),
+                User.email.ilike(pattern),
+            )
         )
-    ).limit(10)
+    ).order_by(desc(User.last_login_at)).limit(30)
+
     res = await db.execute(stmt)
     users = res.scalars().all()
     result = []
     for u in users:
+        disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
         result.append({
             "user_id": u.firebase_uid or u.id,
             "firebase_uid": u.firebase_uid or "",
             "username": u.username or "",
-            "name": u.name or f"{u.first_name} {u.last_name}".strip(),
+            "name": disp_name,
             "profile_picture_url": u.profile_picture_url or "",
+            "city_name": u.city_name or "",
+            "phone": u.phone_number or "",
+            "subtitle": f"In {u.city_name}" if u.city_name else "Shakti Member",
             "is_profile_complete": u.is_profile_complete
         })
     return result
@@ -407,24 +426,36 @@ async def get_suggestions(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    curr_id = user.id
+    curr_fb_uid = user.firebase_uid or user.id
+
     stmt = select(User).where(
         and_(
-            User.id != user.id,
-            User.firebase_uid != (user.firebase_uid or user.id),
-            User.username != None,
-            User.is_profile_complete == True
+            User.id != curr_id,
+            User.firebase_uid != curr_fb_uid,
+            or_(
+                User.username != None,
+                User.name != None,
+                User.first_name != None,
+            )
         )
-    ).order_by(func.random()).limit(5)
+    ).order_by(desc(User.last_login_at), func.random()).limit(25)
+
     res = await db.execute(stmt)
     users = res.scalars().all()
     result = []
     for u in users:
+        disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
         result.append({
             "user_id": u.firebase_uid or u.id,
             "firebase_uid": u.firebase_uid or "",
             "username": u.username or "",
-            "name": u.name or f"{u.first_name} {u.last_name}".strip(),
-            "profile_picture_url": u.profile_picture_url or ""
+            "name": disp_name,
+            "profile_picture_url": u.profile_picture_url or "",
+            "city_name": u.city_name or "",
+            "phone": u.phone_number or "",
+            "subtitle": f"In {u.city_name}" if u.city_name else "Community Member",
+            "is_profile_complete": u.is_profile_complete
         })
     return result
 

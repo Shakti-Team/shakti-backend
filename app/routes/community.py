@@ -177,7 +177,7 @@ async def _cleanup_expired_posts():
         from app.database import AsyncSessionLocal
         async with AsyncSessionLocal() as session:
             now = datetime.utcnow()
-            # 1. Find expired post IDs (past expires_at, marked removed, or older than 24h)
+            # 1. Find expired post IDs (past expires_at, or marked removed)
             expired_stmt = select(CommunityPost.id).where(
                 or_(
                     CommunityPost.status == "removed",
@@ -185,10 +185,6 @@ async def _cleanup_expired_posts():
                         CommunityPost.expires_at != None,
                         CommunityPost.expires_at <= now,
                     ),
-                    and_(
-                        CommunityPost.expires_at == None,
-                        CommunityPost.created_at <= now - timedelta(hours=24),
-                    )
                 )
             )
             res = await session.execute(expired_stmt)
@@ -205,7 +201,7 @@ async def _cleanup_expired_posts():
                 # 3. Physically delete expired posts from DB
                 await session.execute(delete(CommunityPost).where(CommunityPost.id.in_(expired_ids)))
                 await session.commit()
-                logger.info(f"🧹 [CLEANUP] Successfully purged {len(expired_ids)} expired (24h) posts from database.")
+                logger.info(f"🧹 [CLEANUP] Purged {len(expired_ids)} removed posts from database.")
     except Exception as e:
         logger.warning(f"Cleanup expired posts warning: {e}")
 
@@ -563,8 +559,8 @@ async def get_community_home(
         p_res = await db.execute(p_stmt)
         candidate_posts = list(p_res.scalars().all())
 
-        # If few posts in current city (< 3) and not "All Cities", fallback/enrich with nearby/regional posts
-        if len(candidate_posts) < 3 and city_str != "All Cities":
+        # If few posts in current city (< 15) and not "All Cities", enrich with all active community posts
+        if len(candidate_posts) < 15 and city_str != "All Cities":
             existing_ids = [p.id for p in candidate_posts]
             fallback_cond = [
                 CommunityPost.status == "active",
@@ -864,7 +860,7 @@ async def create_post(
     real_avatar = db_user.profile_picture_url if (db_user and db_user.profile_picture_url) else ""
 
     now = datetime.utcnow()
-    duration = payload.duration_hours if (payload.duration_hours and payload.duration_hours > 0) else 24
+    duration = payload.duration_hours if (payload.duration_hours and payload.duration_hours > 24) else 720
     expires_at = now + timedelta(hours=duration)
 
     # Resolve City ID if name passed
