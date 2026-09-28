@@ -86,7 +86,8 @@ def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Opti
                 claims["email"] = decoded.get("email")
                 claims["name"] = decoded.get("name")
                 claims["picture"] = decoded.get("picture")
-                return claims
+                if claims["uid"]:
+                    return claims
         except Exception as e:
             logger.debug(f"Firebase Admin verify_id_token skipped/failed: {e}")
 
@@ -111,8 +112,6 @@ def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Opti
         claims["uid"] = x_user_id.strip()
         return claims
 
-    # Default fallback
-    claims["uid"] = "current_user_id"
     return claims
 
 
@@ -123,10 +122,10 @@ async def get_current_user(
 ) -> User:
     """
     Authoritative dependency: Resolves or auto-provisions the Shakti user
-    in PostgreSQL based on the verified Firebase UID.
+    in PostgreSQL based on the verified Firebase UID with race-condition safety.
     """
     claims = extract_firebase_claims(authorization, x_user_id)
-    uid = claims.get("uid")
+    uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
 
     if not uid:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token")
@@ -143,44 +142,58 @@ async def get_current_user(
         e_res = await db.execute(e_stmt)
         user = e_res.scalars().first()
         if user:
-            user.firebase_uid = uid
-            user.last_login_at = now
-            await db.commit()
-            await db.refresh(user)
+            try:
+                user.firebase_uid = uid
+                user.last_login_at = now
+                await db.commit()
+                await db.refresh(user)
+            except Exception:
+                await db.rollback()
 
     if not user:
-        # Auto-provision new Shakti user from Google/Firebase claims
-        user = User(
-            firebase_uid=uid,
-            email=claims.get("email"),
-            name=claims.get("name") or "",
-            profile_picture_url=claims.get("picture") or "",
-            is_profile_complete=False,
-            is_voice_setup_complete=False,
-            last_login_at=now,
-            status="active",
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
+        try:
+            # Auto-provision new Shakti user from Google/Firebase claims
+            user = User(
+                firebase_uid=uid,
+                email=claims.get("email"),
+                name=claims.get("name") or "",
+                profile_picture_url=claims.get("picture") or "",
+                is_profile_complete=False,
+                is_voice_setup_complete=False,
+                last_login_at=now,
+                status="active",
+            )
+            db.add(user)
+            await db.commit()
+            await db.refresh(user)
+        except Exception as insert_err:
+            await db.rollback()
+            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+            res = await db.execute(stmt)
+            user = res.scalars().first()
+            if not user:
+                user = User(id=uid, firebase_uid=uid, name=claims.get("name") or "User", status="active")
     else:
         # Sync latest metadata if changed
-        updated = False
-        if not user.firebase_uid:
-            user.firebase_uid = uid
-            updated = True
-        if claims.get("email") and not user.email:
-            user.email = claims.get("email")
-            updated = True
-        if claims.get("picture") and (not user.profile_picture_url or user.profile_picture_url != claims.get("picture")):
-            user.profile_picture_url = claims.get("picture")
-            updated = True
-        if claims.get("name") and not user.name:
-            user.name = claims.get("name")
-            updated = True
-        user.last_login_at = now
-        if updated:
-            await db.commit()
+        try:
+            updated = False
+            if not user.firebase_uid:
+                user.firebase_uid = uid
+                updated = True
+            if claims.get("email") and not user.email:
+                user.email = claims.get("email")
+                updated = True
+            if claims.get("picture") and (not user.profile_picture_url or user.profile_picture_url != claims.get("picture")):
+                user.profile_picture_url = claims.get("picture")
+                updated = True
+            if claims.get("name") and not user.name:
+                user.name = claims.get("name")
+                updated = True
+            user.last_login_at = now
+            if updated:
+                await db.commit()
+        except Exception:
+            await db.rollback()
 
     return user
 
@@ -371,11 +384,28 @@ async def add_emergency_contacts(
     }
 
 
+async def get_optional_user(
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db)
+) -> Optional[User]:
+    try:
+        claims = extract_firebase_claims(authorization, x_user_id)
+        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+        if not uid:
+            return None
+        stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+        res = await db.execute(stmt)
+        return res.scalars().first()
+    except Exception:
+        return None
+
+
 # ── 6. Search Users ──
 @router.get("/search")
 async def search_users(
     query: str,
-    user: User = Depends(get_current_user),
+    user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db)
 ):
     clean_query = query.strip()
@@ -388,57 +418,66 @@ async def search_users(
         search_term = clean_query
 
     pattern = f"%{search_term}%"
-    curr_id = user.id
-    curr_fb_uid = user.firebase_uid or user.id
+    curr_id = user.id if user else None
+    curr_fb_uid = (user.firebase_uid or user.id) if user else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
     # 1. Query matching users
-    stmt = select(User).where(
-        and_(
-            User.id != curr_id,
-            User.firebase_uid != curr_fb_uid,
-            or_(
-                User.username.ilike(pattern),
-                User.name.ilike(pattern),
-                User.first_name.ilike(pattern),
-                User.last_name.ilike(pattern),
-                User.phone_number.ilike(pattern),
-                User.email.ilike(pattern),
-                User.city_name.ilike(pattern),
-            )
+    conditions = [
+        or_(
+            User.username.ilike(pattern),
+            User.name.ilike(pattern),
+            User.first_name.ilike(pattern),
+            User.last_name.ilike(pattern),
+            User.phone_number.ilike(pattern),
+            User.email.ilike(pattern),
+            User.city_name.ilike(pattern),
         )
-    ).order_by(desc(User.last_login_at)).limit(30)
+    ]
+    if curr_id:
+        conditions.append(User.id != curr_id)
+    if curr_fb_uid:
+        conditions.append(User.firebase_uid != curr_fb_uid)
+
+    stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(30)
 
     res = await db.execute(stmt)
     users = res.scalars().all()
 
     # 2. Fetch current user's existing friendships and pending requests
-    conn_stmt = select(Connection).where(
-        or_(
-            Connection.user_id_1.in_(user_identifiers),
-            Connection.user_id_2.in_(user_identifiers),
-        )
-    )
-    conn_res = await db.execute(conn_stmt)
-    existing_connections = conn_res.scalars().all()
     friend_ids = set()
-    for c in existing_connections:
-        friend_ids.add(c.user_id_1)
-        friend_ids.add(c.user_id_2)
+    sent_pending_ids = set()
+    received_pending_ids = set()
 
-    req_stmt = select(ConnectionRequest).where(
-        and_(
-            or_(
-                ConnectionRequest.from_user_id.in_(user_identifiers),
-                ConnectionRequest.to_user_id.in_(user_identifiers),
-            ),
-            ConnectionRequest.status == "pending"
-        )
-    )
-    req_res = await db.execute(req_stmt)
-    pending_requests = req_res.scalars().all()
-    sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
-    received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+    if user_identifiers:
+        try:
+            conn_stmt = select(Connection).where(
+                or_(
+                    Connection.user_id_1.in_(user_identifiers),
+                    Connection.user_id_2.in_(user_identifiers),
+                )
+            )
+            conn_res = await db.execute(conn_stmt)
+            existing_connections = conn_res.scalars().all()
+            for c in existing_connections:
+                friend_ids.add(c.user_id_1)
+                friend_ids.add(c.user_id_2)
+
+            req_stmt = select(ConnectionRequest).where(
+                and_(
+                    or_(
+                        ConnectionRequest.from_user_id.in_(user_identifiers),
+                        ConnectionRequest.to_user_id.in_(user_identifiers),
+                    ),
+                    ConnectionRequest.status == "pending"
+                )
+            )
+            req_res = await db.execute(req_stmt)
+            pending_requests = req_res.scalars().all()
+            sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
+            received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+        except Exception:
+            pass
 
     result = []
     for u in users:
@@ -481,56 +520,65 @@ async def search_users(
 # ── 7. Suggestions ──
 @router.get("/suggestions")
 async def get_suggestions(
-    user: User = Depends(get_current_user),
+    user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db)
 ):
-    curr_id = user.id
-    curr_fb_uid = user.firebase_uid or user.id
+    curr_id = user.id if user else None
+    curr_fb_uid = (user.firebase_uid or user.id) if user else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
     # 1. Fetch real active users
-    stmt = select(User).where(
-        and_(
-            User.id != curr_id,
-            User.firebase_uid != curr_fb_uid,
-            or_(
-                User.username != None,
-                User.name != None,
-                User.first_name != None,
-            )
+    conditions = [
+        or_(
+            User.username != None,
+            User.name != None,
+            User.first_name != None,
+            User.email != None,
         )
-    ).order_by(desc(User.last_login_at)).limit(25)
+    ]
+    if curr_id:
+        conditions.append(User.id != curr_id)
+    if curr_fb_uid:
+        conditions.append(User.firebase_uid != curr_fb_uid)
 
+    stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(25)
     res = await db.execute(stmt)
     users = res.scalars().all()
 
     # 2. Fetch connections & pending requests
-    conn_stmt = select(Connection).where(
-        or_(
-            Connection.user_id_1.in_(user_identifiers),
-            Connection.user_id_2.in_(user_identifiers),
-        )
-    )
-    conn_res = await db.execute(conn_stmt)
-    existing_connections = conn_res.scalars().all()
     friend_ids = set()
-    for c in existing_connections:
-        friend_ids.add(c.user_id_1)
-        friend_ids.add(c.user_id_2)
+    sent_pending_ids = set()
+    received_pending_ids = set()
 
-    req_stmt = select(ConnectionRequest).where(
-        and_(
-            or_(
-                ConnectionRequest.from_user_id.in_(user_identifiers),
-                ConnectionRequest.to_user_id.in_(user_identifiers),
-            ),
-            ConnectionRequest.status == "pending"
-        )
-    )
-    req_res = await db.execute(req_stmt)
-    pending_requests = req_res.scalars().all()
-    sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
-    received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+    if user_identifiers:
+        try:
+            conn_stmt = select(Connection).where(
+                or_(
+                    Connection.user_id_1.in_(user_identifiers),
+                    Connection.user_id_2.in_(user_identifiers),
+                )
+            )
+            conn_res = await db.execute(conn_stmt)
+            existing_connections = conn_res.scalars().all()
+            for c in existing_connections:
+                friend_ids.add(c.user_id_1)
+                friend_ids.add(c.user_id_2)
+
+            req_stmt = select(ConnectionRequest).where(
+                and_(
+                    or_(
+                        ConnectionRequest.from_user_id.in_(user_identifiers),
+                        ConnectionRequest.to_user_id.in_(user_identifiers),
+                    ),
+                    ConnectionRequest.status == "pending"
+                )
+            )
+            req_res = await db.execute(req_stmt)
+            pending_requests = req_res.scalars().all()
+            sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
+            received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+        except Exception:
+            pass
 
     result = []
     for u in users:
@@ -570,6 +618,7 @@ async def get_suggestions(
 
     # If database has few users, supplement with curated community safety leads
     if len(result) < 6:
+        user_city = user.city_name if user else None
         defaults = [
             {
                 "user_id": "shakti_safety_team",
@@ -577,7 +626,7 @@ async def get_suggestions(
                 "username": "shakti_safety",
                 "name": "Shakti Safety Desk",
                 "profile_picture_url": "https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&fit=crop",
-                "city_name": user.city_name or "All Cities",
+                "city_name": user_city or "All Cities",
                 "subtitle": "24/7 Verified Emergency Support",
                 "is_profile_complete": True,
                 "is_friend": "shakti_safety_team" in friend_ids,
@@ -591,7 +640,7 @@ async def get_suggestions(
                 "username": "helpline_ambassador",
                 "name": "Pooja Sharma (Ambassador)",
                 "profile_picture_url": "https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&fit=crop",
-                "city_name": user.city_name or "Mumbai",
+                "city_name": user_city or "Mumbai",
                 "subtitle": "City Safety Ambassador",
                 "is_profile_complete": True,
                 "is_friend": "women_helpline_ambassador" in friend_ids,
@@ -605,7 +654,7 @@ async def get_suggestions(
                 "username": "campus_safety",
                 "name": "Campus Safety Circle",
                 "profile_picture_url": "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&fit=crop",
-                "city_name": user.city_name or "Pune",
+                "city_name": user_city or "Pune",
                 "subtitle": "Student & College Network",
                 "is_profile_complete": True,
                 "is_friend": "campus_safety_circle" in friend_ids,
