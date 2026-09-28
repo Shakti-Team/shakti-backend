@@ -174,12 +174,13 @@ async def ensure_seed_data(db: AsyncSession):
 
 
 async def _cleanup_expired_posts():
-    """Physically purge posts that are expired (past 24h) or manually removed. Non-blocking background cleanup with independent session."""
+    """Physically purge posts that are expired (past 24h/36h) or manually removed. Non-blocking background cleanup with independent session."""
     try:
         from app.database import AsyncSessionLocal
         async with AsyncSessionLocal() as session:
             now = datetime.utcnow()
-            # 1. Find expired post IDs (past expires_at, or marked removed)
+            cutoff_36h = now - timedelta(hours=36)
+            # 1. Find expired post IDs (past expires_at, created > 36h ago, or marked removed)
             expired_stmt = select(CommunityPost.id).where(
                 or_(
                     CommunityPost.status == "removed",
@@ -187,6 +188,7 @@ async def _cleanup_expired_posts():
                         CommunityPost.expires_at != None,
                         CommunityPost.expires_at <= now,
                     ),
+                    CommunityPost.created_at <= cutoff_36h,
                 )
             )
             res = await session.execute(expired_stmt)
@@ -203,7 +205,7 @@ async def _cleanup_expired_posts():
                 # 3. Physically delete expired posts from DB
                 await session.execute(delete(CommunityPost).where(CommunityPost.id.in_(expired_ids)))
                 await session.commit()
-                logger.info(f"🧹 [CLEANUP] Purged {len(expired_ids)} removed posts from database.")
+                logger.info(f"🧹 [CLEANUP] Hard deleted {len(expired_ids)} expired posts (>24-36h old) from database.")
     except Exception as e:
         logger.warning(f"Cleanup expired posts warning: {e}")
 
@@ -541,10 +543,12 @@ async def get_community_home(
         except Exception as pref_err:
             logger.warning(f"User personalization lookup warning: {pref_err}")
 
-    # 3. Query Active Posts with server-side expiry & filtering
+    # 3. Query Active Posts with server-side expiry & strict 24-36h lifetime
     now = datetime.utcnow()
+    cutoff_time = now - timedelta(hours=36)
     conditions = [
         CommunityPost.status == "active",
+        CommunityPost.created_at >= cutoff_time,
         or_(CommunityPost.expires_at == None, CommunityPost.expires_at > now),
     ]
 
@@ -578,11 +582,12 @@ async def get_community_home(
         p_res = await db.execute(p_stmt)
         candidate_posts = list(p_res.scalars().all())
 
-        # If few posts in current city (< 15) and not "All Cities", enrich with all active community posts
+        # If few posts in current city (< 15) and not "All Cities", enrich with all active community posts within 36h
         if len(candidate_posts) < 15 and city_str != "All Cities":
             existing_ids = [p.id for p in candidate_posts]
             fallback_cond = [
                 CommunityPost.status == "active",
+                CommunityPost.created_at >= cutoff_time,
                 or_(CommunityPost.expires_at == None, CommunityPost.expires_at > now),
             ]
             if existing_ids:
@@ -885,7 +890,8 @@ async def create_post(
     real_avatar = db_user.profile_picture_url if (db_user and db_user.profile_picture_url) else ""
 
     now = datetime.utcnow()
-    duration = payload.duration_hours if (payload.duration_hours and payload.duration_hours > 24) else 720
+    # Posts strictly live for 24 hours (max 36 hours)
+    duration = min(payload.duration_hours, 36) if (payload.duration_hours and payload.duration_hours > 0) else 24
     expires_at = now + timedelta(hours=duration)
 
     # Resolve City ID if name passed

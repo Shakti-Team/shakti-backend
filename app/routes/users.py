@@ -444,7 +444,7 @@ async def search_users(
         if curr_fb_uid:
             conditions.append(User.firebase_uid != curr_fb_uid)
 
-        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(30)
+        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(30)
 
         res = await db.execute(stmt)
         users = res.scalars().all()
@@ -554,7 +554,7 @@ async def get_suggestions(
         if curr_fb_uid:
             conditions.append(User.firebase_uid != curr_fb_uid)
 
-        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at)).limit(25)
+        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(35)
         res = await db.execute(stmt)
         users = res.scalars().all()
 
