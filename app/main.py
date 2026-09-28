@@ -52,19 +52,26 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting up Shakti Safety Backend (PostgreSQL + Redis)...")
-    cleanup_task = None
-    try:
-        success = await init_db()
-        if success:
-            logger.info("PostgreSQL Database initialized successfully.")
-        else:
-            logger.warning("PostgreSQL DB initialization incomplete during startup; will retry on incoming requests.")
-        
-        # ⚡ Initialize Redis Caching Layer (with automatic graceful degradation)
-        await init_redis()
-            
+    bg_tasks = []
+
+    async def _async_startup_tasks():
+        try:
+            success = await init_db()
+            if success:
+                logger.info("PostgreSQL Database initialized successfully.")
+            else:
+                logger.warning("PostgreSQL DB initialization incomplete during startup; will retry on incoming requests.")
+        except Exception as e:
+            logger.warning(f"Background DB initialization warning: {e}")
+
+        try:
+            # ⚡ Initialize Redis Caching Layer (with automatic graceful degradation)
+            await init_redis()
+        except Exception as e:
+            logger.warning(f"Background Redis initialization warning: {e}")
+
         # 🕒 24-Hour Post Expiry Background Worker (Purges expired posts every 15 mins)
-        async def _periodic_post_cleanup_worker():
+        try:
             from app.routes.community import _cleanup_expired_posts
             while True:
                 try:
@@ -72,14 +79,20 @@ async def lifespan(app: FastAPI):
                 except Exception as e:
                     logger.warning(f"Periodic post cleanup worker error: {e}")
                 await asyncio.sleep(900)  # Runs every 15 minutes
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.warning(f"Cleanup loop stopped: {e}")
 
-        cleanup_task = asyncio.create_task(_periodic_post_cleanup_worker())
-    except Exception as e:
-        logger.error(f"Startup initialization error: {e}")
+    # Launch non-blocking background startup task immediately so Uvicorn binds to PORT without delay
+    startup_task = asyncio.create_task(_async_startup_tasks())
+    bg_tasks.append(startup_task)
+
     yield
+
     # Shutdown
-    if cleanup_task:
-        cleanup_task.cancel()
+    for t in bg_tasks:
+        t.cancel()
     logger.info("Shutting down Shakti Safety Backend...")
     try:
         await close_redis()
