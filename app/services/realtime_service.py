@@ -36,7 +36,9 @@ class RealtimeService:
             if len(self.active_connections[user_id]) == 0:
                 del self.active_connections[user_id]
                 logger.info(f"User {user_id} completely disconnected from WebSocket.")
-                # Broadcast offline presence
+                # Update location state to offline and broadcast presence change
+                from app.services.location_service import location_service
+                asyncio.create_task(location_service.mark_user_offline(user_id))
                 asyncio.create_task(self._notify_presence_change(user_id, is_online=False))
 
     async def _notify_presence_change(self, user_id: str, is_online: bool):
@@ -51,7 +53,10 @@ class RealtimeService:
                 "type": "user_status",
                 "user_id": user_id,
                 "is_online": is_online,
+                "status": "online" if is_online else "offline",
+                "status_text": "🟢 Live Now" if is_online else "⚪ Offline — Last seen just now",
                 "last_seen": now_iso,
+                "last_seen_at": now_iso,
                 "timestamp": now_iso
             }
             for r_id in receivers:
@@ -115,12 +120,17 @@ class RealtimeService:
                 await self.send_personal_message(receiver_id, message)
                 await self.send_personal_message(user_id, {"type": "chat_status", "msg_id": message.get("id"), "status": "sent"})
 
-        elif msg_type == "location":
+        elif msg_type in ("location", "location_update"):
             lat = message.get("latitude")
             lng = message.get("longitude")
             battery = message.get("battery", 100)
             speed = message.get("speed")
             accuracy = message.get("accuracy")
+            bearing = message.get("bearing") or message.get("heading")
+            captured_at = message.get("captured_at") or message.get("timestamp")
+            status = message.get("status") or "live"
+            sequence = message.get("sequence", 0)
+            tracking_session_id = message.get("tracking_session_id")
             
             if lat is not None and lng is not None:
                 from app.services.location_service import location_service
@@ -132,6 +142,11 @@ class RealtimeService:
                         battery=int(battery) if battery is not None else 100,
                         speed=float(speed) if speed is not None else None,
                         accuracy=float(accuracy) if accuracy is not None else None,
+                        bearing=float(bearing) if bearing is not None else None,
+                        captured_at=captured_at,
+                        status=status,
+                        sequence=int(sequence) if sequence is not None else 0,
+                        tracking_session_id=tracking_session_id,
                     )
                 )
 
@@ -150,10 +165,18 @@ class RealtimeService:
                 except Exception as e:
                     logger.debug(f"Subscribe location error: {e}")
 
-        elif msg_type == "ping":
-            await self.send_personal_message(user_id, {"type": "pong"})
+        elif msg_type in ("ping", "heartbeat"):
+            await self.send_personal_message(
+                user_id,
+                {
+                    "type": "pong",
+                    "timestamp": datetime.utcnow().isoformat(),
+                    "status": "connected",
+                }
+            )
 
     # Alias for compatibility
     process_message = handle_message
 
 realtime_service = RealtimeService()
+

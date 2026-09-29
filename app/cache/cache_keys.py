@@ -85,3 +85,14 @@ class CacheKeys:
     def sos_active(cls, sos_id: str) -> str:
         """Temporary SOS workflow state and deduplication."""
         return f"{cls.PREFIX}:sos:active:{sos_id}"
+
+    @classmethod
+    def user_live_location(cls, user_id: str) -> str:
+        """Cache key for authoritatively storing active live location state in Redis."""
+        return f"{cls.PREFIX}:location:live:{cls._normalize(user_id)}"
+
+    @classmethod
+    def user_presence(cls, user_id: str) -> str:
+        """Cache key for active user online / heartbeat presence."""
+        return f"{cls.PREFIX}:presence:{cls._normalize(user_id)}"
+

@@ -1,16 +1,19 @@
 """
-Location Service (PostgreSQL)
-Handles: Live location updates, authorized receivers broadcasting,
-location permissions, and 7-day route history with noise smoothing.
+Location Service (PostgreSQL + Redis)
+Handles: Real-time Live location state management, GPS validation,
+monotonic sequencing, presence-aware freshness policies (LIVE/STALE/OFFLINE/RECONNECTING),
+authorized receiver broadcasting, geofences, and 7-day route history with smoothing.
 """
 import logging
 import math
 import asyncio
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Union
 
 from sqlalchemy import select, update, delete, and_, or_, desc, func
 from app.database import get_db_context
+from app.cache import cache_service, CacheKeys
+from app.config import settings
 from app.models.sql_models import (
     User,
     Guardian,
@@ -22,7 +25,80 @@ from app.models.sql_models import (
 
 logger = logging.getLogger(__name__)
 
+
+def _haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calculates great-circle distance between two GPS coordinates in meters."""
+    R = 6371000.0  # Earth radius in meters
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * R * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def _parse_utc_datetime(dt_val: Optional[Union[datetime, str]]) -> datetime:
+    if not dt_val:
+        return datetime.utcnow()
+    if isinstance(dt_val, datetime):
+        if dt_val.tzinfo is not None:
+            return dt_val.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt_val
+    if isinstance(dt_val, str):
+        try:
+            cleaned = dt_val.replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(cleaned)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            return parsed
+        except Exception:
+            return datetime.utcnow()
+    return datetime.utcnow()
+
+
 class LocationService:
+
+    def __init__(self):
+        # In-memory fallback dictionary if Redis is temporarily offline: user_id -> dict
+        self._memory_live_state: Dict[str, Dict[str, Any]] = {}
+
+    def _determine_freshness_status(
+        self,
+        captured_at: datetime,
+        is_socket_connected: bool,
+    ) -> tuple[str, bool, str]:
+        """
+        Determines the explicit location state:
+        LIVE | STALE | OFFLINE | RECONNECTING | LOCATION_UNAVAILABLE
+        """
+        now = datetime.utcnow()
+        diff = max(0.0, (now - captured_at).total_seconds())
+
+        if not is_socket_connected:
+            # Device connection is known to be offline
+            if diff < 60:
+                mins = max(1, int(diff // 60))
+                return "offline", False, f"⚪ Offline — Last seen {int(diff)}s ago"
+            elif diff < 3600:
+                mins = max(1, int(diff // 60))
+                return "offline", False, f"⚪ Offline — Last seen {mins}m ago"
+            elif diff < 86400:
+                hrs = int(diff // 3600)
+                return "offline", False, f"⚪ Offline — Last seen {hrs}h ago"
+            else:
+                days = int(diff // 86400)
+                return "offline", False, f"⚪ Offline — Last seen {days}d ago"
+
+        # Socket is connected:
+        if diff <= settings.LOCATION_LIVE_THRESHOLD_SECONDS:
+            # Recent GPS fix + active device connection = LIVE
+            return "live", True, "🟢 Live Now"
+        elif diff <= settings.LOCATION_STALE_THRESHOLD_SECONDS:
+            # Connected, but GPS sample is lagging
+            mins = max(1, int(diff // 60))
+            return "stale", False, f"🟡 Stale Signal — Last updated {mins}m ago"
+        else:
+            mins = max(1, int(diff // 60))
+            return "offline", False, f"⚪ Offline — Last seen {mins}m ago"
 
     async def update_live_location(
         self,
@@ -32,136 +108,289 @@ class LocationService:
         battery: int = 100,
         expires_in_minutes: int = 60,
         speed: Optional[float] = None,
-        accuracy: Optional[float] = None
-    ):
-        expires_at = datetime.utcnow() + timedelta(minutes=expires_in_minutes)
-        now = datetime.utcnow()
-        recorded_date = now.strftime("%Y-%m-%d")
+        accuracy: Optional[float] = None,
+        bearing: Optional[float] = None,
+        captured_at: Optional[Union[datetime, str]] = None,
+        status: Optional[str] = "live",
+        sequence: Optional[int] = 0,
+        tracking_session_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Authoritative entry point for live GPS samples.
+        Validates timestamps, monotonic sequence, and GPS plausibility.
+        Updates in-memory/Redis state for 0-latency live streaming,
+        then asynchronously persists to durable storage.
+        """
+        server_received_at = datetime.utcnow()
+        captured_dt = _parse_utc_datetime(captured_at)
+        expires_at = server_received_at + timedelta(minutes=expires_in_minutes)
+        recorded_date = server_received_at.strftime("%Y-%m-%d")
 
+        # Resolve canonical user ID & user metadata
         async with get_db_context() as session:
-            # Resolve canonical user ID
             u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
             u_res = await session.execute(u_stmt)
             user_obj = u_res.scalars().first()
             canonical_uid = (user_obj.firebase_uid or user_obj.id) if user_obj else user_id
+            name = (user_obj.name or f"{user_obj.first_name or ''} {user_obj.last_name or ''}".strip() or user_obj.username or "User") if user_obj else "User"
+            profile_pic = (user_obj.profile_picture_url or "") if user_obj else ""
 
-            # 1. Upsert live location
-            stmt = select(LiveLocation).where(
-                or_(LiveLocation.user_id == canonical_uid, LiveLocation.user_id == user_id)
+        # ── 1. Check existing state for Monotonicity & GPS Jump validation ──
+        existing_state = await self._get_cached_state(canonical_uid)
+        if existing_state:
+            prev_captured_str = existing_state.get("captured_at")
+            if prev_captured_str:
+                prev_captured_dt = _parse_utc_datetime(prev_captured_str)
+                # Check for delayed out-of-order packets:
+                if captured_dt < prev_captured_dt:
+                    logger.warning(
+                        f"⚠️ Discarding outdated live GPS packet for {canonical_uid}: "
+                        f"captured_at ({captured_dt}) < existing ({prev_captured_dt})"
+                    )
+                    # Write to history only, do NOT overwrite active live state!
+                    await self._append_to_history(canonical_uid, lat, lng, speed, battery, captured_dt, recorded_date)
+                    return existing_state
+
+            # Sequence check (if session matches)
+            prev_session = existing_state.get("tracking_session_id")
+            prev_seq = existing_state.get("sequence") or 0
+            if tracking_session_id and prev_session == tracking_session_id and sequence is not None:
+                if sequence < prev_seq:
+                    logger.warning(
+                        f"⚠️ Discarding out-of-sequence packet for {canonical_uid}: seq {sequence} < {prev_seq}"
+                    )
+                    await self._append_to_history(canonical_uid, lat, lng, speed, battery, captured_dt, recorded_date)
+                    return existing_state
+
+            # GPS Teleportation / Jump validation:
+            prev_lat = existing_state.get("latitude")
+            prev_lng = existing_state.get("longitude")
+            if prev_lat is not None and prev_lng is not None and prev_captured_str:
+                prev_captured_dt = _parse_utc_datetime(prev_captured_str)
+                delta_seconds = max(0.5, (captured_dt - prev_captured_dt).total_seconds())
+                dist_meters = _haversine_distance_meters(prev_lat, prev_lng, lat, lng)
+                implied_speed_mps = dist_meters / delta_seconds
+
+                # If implied speed > 60 m/s (~216 km/h) and accuracy is poor (> 60m), flag as unreliable jump
+                if implied_speed_mps > settings.LOCATION_MAX_SPEED_MPS and (accuracy or 0) > 60.0:
+                    logger.warning(
+                        f"⚠️ GPS Jump rejected for {canonical_uid}: {dist_meters:.1f}m in {delta_seconds:.1f}s "
+                        f"({implied_speed_mps:.1f} m/s) with poor accuracy ({accuracy}m)"
+                    )
+                    # Don't update live state with wild GPS jump; wait for stable fix
+                    return existing_state
+
+        from app.services.realtime_service import realtime_service
+        is_online = realtime_service.is_user_online(canonical_uid)
+        computed_status, is_live, status_text = self._determine_freshness_status(captured_dt, is_online)
+
+        # ── 2. Construct Canonical Location Record ──
+        loc_record = {
+            "user_id": canonical_uid,
+            "name": name,
+            "username": name,
+            "profile_picture_url": profile_pic,
+            "latitude": float(lat),
+            "longitude": float(lng),
+            "battery": int(battery) if battery is not None else 100,
+            "speed": float(speed) if speed is not None else 0.0,
+            "accuracy": float(accuracy) if accuracy is not None else 0.0,
+            "bearing": float(bearing) if bearing is not None else 0.0,
+            "status": computed_status,
+            "sequence": int(sequence) if sequence is not None else 0,
+            "tracking_session_id": tracking_session_id,
+            "captured_at": captured_dt.isoformat(),
+            "server_received_at": server_received_at.isoformat(),
+            "last_seen_at": server_received_at.isoformat(),
+            "last_seen": server_received_at.isoformat(),
+            "is_live": is_live,
+            "is_online": is_online,
+            "status_text": status_text,
+            "timestamp": captured_dt.isoformat(),
+        }
+
+        # ── 3. Update Redis & Local Memory (Fast In-Memory State) ──
+        await self._set_cached_state(canonical_uid, loc_record)
+
+        # ── 4. Asynchronous DB Writes (Non-blocking for real-time responsiveness) ──
+        asyncio.create_task(
+            self._persist_to_db(
+                canonical_uid, lat, lng, battery, speed, accuracy, bearing,
+                computed_status, sequence, tracking_session_id,
+                captured_dt, expires_at, server_received_at, recorded_date
             )
-            res = await session.execute(stmt)
-            loc = res.scalars().first()
-            if loc:
-                loc.user_id = canonical_uid
-                loc.latitude = lat
-                loc.longitude = lng
-                loc.battery = battery
-                loc.speed = speed
-                loc.accuracy = accuracy
-                loc.is_live = True
-                loc.expires_at = expires_at
-                loc.last_seen = now
-                loc.updated_at = now
-            else:
-                loc = LiveLocation(
-                    user_id=canonical_uid,
-                    latitude=lat,
-                    longitude=lng,
-                    battery=battery,
-                    speed=speed,
-                    accuracy=accuracy,
-                    is_live=True,
-                    expires_at=expires_at,
-                    last_seen=now,
-                    updated_at=now
-                )
-                session.add(loc)
+        )
 
-            # 2. Add to location history
-            history_entry = LocationHistory(
-                user_id=canonical_uid,
-                latitude=lat,
-                longitude=lng,
-                speed=speed,
-                battery=battery,
-                timestamp=now,
-                recorded_date=recorded_date
-            )
-            session.add(history_entry)
-            await session.commit()
-
-        # 3. Geofence + trip + battery checks (non-blocking)
+        # ── 5. Parental Geofence, Active Trip & Battery Alerts (Non-blocking) ──
         from app.services.parental_service import check_geofences, check_active_trip, check_battery
         asyncio.create_task(check_geofences(canonical_uid, lat, lng))
         asyncio.create_task(check_active_trip(canonical_uid, lat, lng, speed))
         if battery is not None and battery >= 0:
             asyncio.create_task(check_battery(canonical_uid, battery))
 
-        # 4. Real-time WebSocket broadcast
-        asyncio.create_task(self._broadcast_to_receivers(canonical_uid, lat, lng, battery, speed, accuracy, now))
+        # ── 6. WebSocket Real-time Broadcast to Authorized Viewers ──
+        asyncio.create_task(self._broadcast_to_receivers(canonical_uid, loc_record))
 
-    async def _broadcast_to_receivers(
+        return loc_record
+
+    async def _get_cached_state(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves active live location from Redis, falling back to memory."""
+        try:
+            cached = await cache_service.get(CacheKeys.user_live_location(user_id))
+            if cached and isinstance(cached, dict):
+                return cached
+        except Exception as e:
+            logger.debug(f"Redis get live location fallback: {e}")
+        return self._memory_live_state.get(user_id)
+
+    async def _set_cached_state(self, user_id: str, record: Dict[str, Any]):
+        """Sets active live location in Redis (1hr TTL) and memory."""
+        self._memory_live_state[user_id] = record
+        try:
+            await cache_service.set(CacheKeys.user_live_location(user_id), record, ttl=3600)
+        except Exception as e:
+            logger.debug(f"Redis set live location fallback: {e}")
+
+    async def _append_to_history(
         self,
         user_id: str,
+        lat: float,
+        lng: float,
+        speed: Optional[float],
+        battery: int,
+        timestamp: datetime,
+        recorded_date: str
+    ):
+        try:
+            async with get_db_context() as session:
+                history_entry = LocationHistory(
+                    user_id=user_id,
+                    latitude=lat,
+                    longitude=lng,
+                    speed=speed,
+                    battery=battery,
+                    timestamp=timestamp,
+                    recorded_date=recorded_date
+                )
+                session.add(history_entry)
+                await session.commit()
+        except Exception as e:
+            logger.warning(f"Error appending location history: {e}")
+
+    async def _persist_to_db(
+        self,
+        canonical_uid: str,
         lat: float,
         lng: float,
         battery: int,
         speed: Optional[float],
         accuracy: Optional[float],
-        timestamp: datetime
+        bearing: Optional[float],
+        status: str,
+        sequence: Optional[int],
+        tracking_session_id: Optional[str],
+        captured_dt: datetime,
+        expires_at: datetime,
+        now: datetime,
+        recorded_date: str
     ):
+        try:
+            async with get_db_context() as session:
+                # 1. Upsert LiveLocation
+                stmt = select(LiveLocation).where(LiveLocation.user_id == canonical_uid)
+                res = await session.execute(stmt)
+                loc = res.scalars().first()
+                if loc:
+                    loc.latitude = lat
+                    loc.longitude = lng
+                    loc.battery = battery
+                    loc.speed = speed
+                    loc.accuracy = accuracy
+                    loc.bearing = bearing
+                    loc.status = status
+                    loc.sequence = sequence or 0
+                    loc.tracking_session_id = tracking_session_id
+                    loc.captured_at = captured_dt
+                    loc.is_live = (status == "live")
+                    loc.expires_at = expires_at
+                    loc.last_seen = now
+                    loc.updated_at = now
+                else:
+                    loc = LiveLocation(
+                        user_id=canonical_uid,
+                        latitude=lat,
+                        longitude=lng,
+                        battery=battery,
+                        speed=speed,
+                        accuracy=accuracy,
+                        bearing=bearing,
+                        status=status,
+                        sequence=sequence or 0,
+                        tracking_session_id=tracking_session_id,
+                        captured_at=captured_dt,
+                        is_live=(status == "live"),
+                        expires_at=expires_at,
+                        last_seen=now,
+                        updated_at=now
+                    )
+                    session.add(loc)
+
+                # 2. Add to Location History
+                history_entry = LocationHistory(
+                    user_id=canonical_uid,
+                    latitude=lat,
+                    longitude=lng,
+                    speed=speed,
+                    battery=battery,
+                    timestamp=captured_dt,
+                    recorded_date=recorded_date
+                )
+                session.add(history_entry)
+                await session.commit()
+        except Exception as e:
+            logger.warning(f"DB persist error in location_service: {e}")
+
+    async def mark_user_offline(self, user_id: str):
+        """Called when a user's WebSocket disconnects or presence drops."""
+        try:
+            cached = await self._get_cached_state(user_id)
+            if cached:
+                cached["is_live"] = False
+                cached["is_online"] = False
+                cached["status"] = "offline"
+                cached["status_text"] = "⚪ Offline — Last seen just now"
+                cached["last_seen_at"] = datetime.utcnow().isoformat()
+                cached["last_seen"] = cached["last_seen_at"]
+                await self._set_cached_state(user_id, cached)
+
+            async with get_db_context() as session:
+                stmt = select(LiveLocation).where(LiveLocation.user_id == user_id)
+                res = await session.execute(stmt)
+                loc = res.scalars().first()
+                if loc:
+                    loc.is_live = False
+                    loc.status = "offline"
+                    loc.updated_at = datetime.utcnow()
+                    await session.commit()
+        except Exception as e:
+            logger.debug(f"mark_user_offline error: {e}")
+
+    async def _broadcast_to_receivers(self, user_id: str, loc_record: Dict[str, Any]):
         try:
             from app.services.realtime_service import realtime_service
             receivers = await self.get_authorized_receivers(user_id)
             if not receivers:
                 return
 
-            name = "User"
-            profile_pic = ""
-            async with get_db_context() as session:
-                stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-                res = await session.execute(stmt)
-                u = res.scalars().first()
-                if u:
-                    name = u.name or u.username or "User"
-                    profile_pic = u.profile_picture_url or ""
-
-            loc_msg = {
+            broadcast_msg = {
                 "type": "location",
+                **loc_record,
                 "sender_id": user_id,
-                "user_id": user_id,
-                "name": name,
-                "username": name,
-                "profile_picture_url": profile_pic,
-                "latitude": lat,
-                "longitude": lng,
-                "battery": battery,
-                "speed": speed,
-                "accuracy": accuracy,
-                "is_live": True,
-                "timestamp": timestamp.isoformat(),
             }
             for r_id in receivers:
-                await realtime_service.send_personal_message(r_id, loc_msg)
+                await realtime_service.send_personal_message(r_id, broadcast_msg)
         except Exception as e:
             logger.warning(f"Error broadcasting location to receivers: {e}")
-
-    def _format_last_seen(self, last_dt: Optional[datetime]) -> tuple[bool, str, Optional[str]]:
-        if not last_dt:
-            return False, "Offline — No recent location", None
-        now = datetime.utcnow()
-        diff = (now - last_dt).total_seconds()
-        if diff < 120:  # < 2 minutes is active real-time tracking
-            return True, "🟢 Live Now", last_dt.isoformat()
-        elif diff < 3600:
-            mins = max(1, int(diff // 60))
-            return False, f"⚪ Offline — Last seen {mins}m ago", last_dt.isoformat()
-        elif diff < 86400:
-            hrs = int(diff // 3600)
-            return False, f"⚪ Offline — Last seen {hrs}h ago", last_dt.isoformat()
-        else:
-            days = int(diff // 86400)
-            return False, f"⚪ Offline — Last seen {days}d ago", last_dt.isoformat()
 
     async def get_authorized_receivers(self, owner_id: str) -> List[str]:
         """Returns list of user_ids authorized to receive owner_id's location."""
@@ -198,7 +427,7 @@ class LocationService:
         return list(set(authorized))
 
     async def get_allowed_locations(self, requester_id: str) -> List[Dict[str, Any]]:
-        """Returns live locations of users who have authorized requester_id."""
+        """Returns live/last-known locations of users who have authorized requester_id."""
         allowed_targets = []
         async with get_db_context() as session:
             # 1. Children where requester_id is guardian (Parents see 24x7)
@@ -228,32 +457,53 @@ class LocationService:
 
             allowed_targets = list(set(allowed_targets))
             locations = []
-            if allowed_targets:
-                loc_stmt = select(LiveLocation).where(LiveLocation.user_id.in_(allowed_targets))
+
+            from app.services.realtime_service import realtime_service
+
+            for target_id in allowed_targets:
+                # 1. Try in-memory / Redis state first
+                cached = await self._get_cached_state(target_id)
+                if cached:
+                    is_online = realtime_service.is_user_online(target_id)
+                    cap_dt = _parse_utc_datetime(cached.get("captured_at") or cached.get("last_seen"))
+                    status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
+                    cached["status"] = status
+                    cached["is_live"] = is_live
+                    cached["is_online"] = is_online
+                    cached["status_text"] = status_text
+                    locations.append(cached)
+                    continue
+
+                # 2. DB Fallback
+                loc_stmt = select(LiveLocation).where(LiveLocation.user_id == target_id)
                 loc_res = await session.execute(loc_stmt)
-                for loc in loc_res.scalars().all():
+                loc = loc_res.scalars().first()
+                if loc:
                     loc_dict = loc.to_dict()
                     u_stmt = select(User).where(or_(User.firebase_uid == loc.user_id, User.id == loc.user_id))
                     u_res = await session.execute(u_stmt)
                     u = u_res.scalars().first()
                     if u:
-                        loc_dict["name"] = u.name or f"{u.first_name} {u.last_name}".strip() or u.username or "Protected User"
+                        loc_dict["name"] = u.name or f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username or "Protected User"
                         loc_dict["username"] = u.username or loc_dict["name"]
                         loc_dict["profile_picture_url"] = u.profile_picture_url or ""
-                    
-                    last_dt = loc.last_seen or loc.updated_at
-                    is_live, status_text, last_seen_iso = self._format_last_seen(last_dt)
+
+                    is_online = realtime_service.is_user_online(target_id)
+                    last_dt = loc.captured_at or loc.last_seen or loc.updated_at
+                    cap_dt = _parse_utc_datetime(last_dt)
+                    status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
+                    loc_dict["status"] = status
                     loc_dict["is_live"] = is_live
-                    loc_dict["is_online"] = is_live
+                    loc_dict["is_online"] = is_online
                     loc_dict["status_text"] = status_text
-                    loc_dict["last_seen"] = last_seen_iso
                     locations.append(loc_dict)
+
             return locations
 
     async def get_user_live_location(self, target_user_id: str, requester_id: str) -> Optional[Dict[str, Any]]:
         """
-        Securely returns live or last known location for a specific target user.
-        Verifies active connection or guardian relationship.
+        Securely returns live or last-known location for a specific target user.
+        Strictly verifies authorization and computes active freshness.
         """
         async with get_db_context() as session:
             # Resolve canonical user IDs
@@ -305,6 +555,21 @@ class LocationService:
             if not is_authorized:
                 raise ValueError("Location sharing is currently off for this connection")
 
+            from app.services.realtime_service import realtime_service
+            is_online = realtime_service.is_user_online(canonical_target)
+
+            # 1. Fast path: In-memory / Redis cache
+            cached = await self._get_cached_state(canonical_target)
+            if cached:
+                cap_dt = _parse_utc_datetime(cached.get("captured_at") or cached.get("last_seen"))
+                status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
+                cached["status"] = status
+                cached["is_live"] = is_live
+                cached["is_online"] = is_online
+                cached["status_text"] = status_text
+                return cached
+
+            # 2. Database path
             loc_stmt = select(LiveLocation).where(
                 or_(LiveLocation.user_id == canonical_target, LiveLocation.user_id == target_user_id)
             )
@@ -314,21 +579,24 @@ class LocationService:
 
             loc_dict = loc.to_dict()
             if t_user:
-                loc_dict["name"] = t_user.name or f"{t_user.first_name} {t_user.last_name}".strip() or t_user.username or "User"
+                loc_dict["name"] = t_user.name or f"{t_user.first_name or ''} {t_user.last_name or ''}".strip() or t_user.username or "User"
                 loc_dict["username"] = t_user.username or loc_dict["name"]
                 loc_dict["profile_picture_url"] = t_user.profile_picture_url or ""
 
-            last_dt = loc.last_seen or loc.updated_at
-            is_live, status_text, last_seen_iso = self._format_last_seen(last_dt)
+            last_dt = loc.captured_at or loc.last_seen or loc.updated_at
+            cap_dt = _parse_utc_datetime(last_dt)
+            status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
+            loc_dict["status"] = status
             loc_dict["is_live"] = is_live
-            loc_dict["is_online"] = is_live
+            loc_dict["is_online"] = is_online
             loc_dict["status_text"] = status_text
-            loc_dict["last_seen"] = last_seen_iso
-            return loc_dict
-
             return loc_dict
 
     async def save_route_history(self, user_id: str, route_points: list):
+        """
+        Saves offline queued breadcrumb points without accidentally
+        overwriting newer live location fixes.
+        """
         if not route_points:
             return
 
@@ -336,7 +604,6 @@ class LocationService:
         latest_ts = datetime.min
 
         async with get_db_context() as session:
-            # Resolve canonical user ID
             u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
             u_res = await session.execute(u_stmt)
             user_obj = u_res.scalars().first()
@@ -348,22 +615,11 @@ class LocationService:
                 if lat is None or lng is None:
                     continue
 
-                ts = pt.get("timestamp")
-                if isinstance(ts, str):
-                    try:
-                        ts_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                        if ts_dt.tzinfo is not None:
-                            ts_dt = ts_dt.astimezone(timezone.utc).replace(tzinfo=None)
-                    except Exception:
-                        ts_dt = datetime.utcnow()
-                elif isinstance(ts, datetime):
-                    ts_dt = ts
-                else:
-                    ts_dt = datetime.utcnow()
+                ts_dt = _parse_utc_datetime(pt.get("timestamp") or pt.get("captured_at"))
 
                 if ts_dt > latest_ts:
                     latest_ts = ts_dt
-                    latest_pt = (lat, lng, pt.get("battery", 100), pt.get("speed"), pt.get("accuracy"))
+                    latest_pt = (lat, lng, pt.get("battery", 100), pt.get("speed"), pt.get("accuracy"), pt.get("bearing"))
 
                 entry = LocationHistory(
                     user_id=canonical_uid,
@@ -376,9 +632,12 @@ class LocationService:
                 )
                 session.add(entry)
 
-            # If we found a latest valid point from the batch, refresh LiveLocation
-            if latest_pt:
-                lat, lng, bat, spd, acc = latest_pt
+            # Check if this batch contains a point NEWER than active cached live location
+            cached = await self._get_cached_state(canonical_uid)
+            cached_captured = _parse_utc_datetime(cached.get("captured_at")) if cached else datetime.min
+
+            if latest_pt and latest_ts > cached_captured:
+                lat, lng, bat, spd, acc, bearing = latest_pt
                 loc_stmt = select(LiveLocation).where(LiveLocation.user_id == canonical_uid)
                 loc_res = await session.execute(loc_stmt)
                 loc_entry = loc_res.scalars().first()
@@ -388,6 +647,8 @@ class LocationService:
                     loc_entry.battery = bat
                     loc_entry.speed = spd
                     loc_entry.accuracy = acc
+                    loc_entry.bearing = bearing
+                    loc_entry.captured_at = latest_ts
                     loc_entry.last_seen = latest_ts
                     loc_entry.updated_at = datetime.utcnow()
                 else:
@@ -398,6 +659,8 @@ class LocationService:
                         battery=bat,
                         speed=spd,
                         accuracy=acc,
+                        bearing=bearing,
+                        captured_at=latest_ts,
                         expires_at=datetime.utcnow() + timedelta(hours=2),
                         last_seen=latest_ts,
                         created_at=datetime.utcnow(),
@@ -407,19 +670,7 @@ class LocationService:
 
             await session.commit()
 
-        if latest_pt:
-            lat, lng, bat, spd, acc = latest_pt
-            asyncio.create_task(self._broadcast_to_receivers(canonical_uid, lat, lng, bat, spd, acc, latest_ts))
-
     def _smooth_location_points(self, raw_entries: list) -> list:
-        def _calc_dist(lat1, lon1, lat2, lon2):
-            R = 6371000
-            phi1, phi2 = math.radians(lat1), math.radians(lat2)
-            dphi = math.radians(lat2 - lat1)
-            dlambda = math.radians(lon2 - lon1)
-            a = math.sin(dphi / 2)**2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2)**2
-            return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-
         filtered = []
         last_kept = None
 
@@ -434,8 +685,8 @@ class LocationService:
                 last_kept = entry
                 continue
 
-            dist = _calc_dist(last_kept["latitude"], last_kept["longitude"], lat, lng)
-            if dist < 12.0:
+            dist = _haversine_distance_meters(last_kept["latitude"], last_kept["longitude"], lat, lng)
+            if dist < 10.0:  # Noise threshold: 10m
                 continue
 
             filtered.append(entry)

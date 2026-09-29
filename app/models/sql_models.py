@@ -8,6 +8,7 @@ from sqlalchemy import (
     Column,
     String,
     Integer,
+    BigInteger,
     Float,
     Boolean,
     DateTime,
@@ -296,6 +297,11 @@ class LiveLocation(Base):
     battery = Column(Integer, default=100)
     speed = Column(Float, nullable=True)
     accuracy = Column(Float, nullable=True)
+    bearing = Column(Float, nullable=True)
+    status = Column(String(32), default="live")  # 'live', 'stale', 'offline', 'reconnecting', 'location_unavailable'
+    sequence = Column(BigInteger, default=0)
+    tracking_session_id = Column(String(128), nullable=True)
+    captured_at = Column(DateTime, nullable=True)
     is_live = Column(Boolean, default=True)
     expires_at = Column(DateTime, nullable=True)
     last_seen = Column(DateTime, default=datetime.utcnow, nullable=True)
@@ -311,12 +317,20 @@ class LiveLocation(Base):
             "battery": self.battery,
             "speed": self.speed,
             "accuracy": self.accuracy,
+            "bearing": self.bearing,
+            "status": self.status or "live",
+            "sequence": self.sequence or 0,
+            "tracking_session_id": self.tracking_session_id,
+            "captured_at": self.captured_at.isoformat() if self.captured_at else None,
             "is_live": bool(self.is_live),
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "last_seen": (self.last_seen or self.updated_at).isoformat() if (self.last_seen or self.updated_at) else None,
-            "timestamp": self.updated_at.isoformat() if self.updated_at else None,
+            "last_seen_at": (self.last_seen or self.updated_at).isoformat() if (self.last_seen or self.updated_at) else None,
+            "server_received_at": self.updated_at.isoformat() if self.updated_at else None,
+            "timestamp": (self.captured_at or self.updated_at).isoformat() if (self.captured_at or self.updated_at) else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+
 
 class LocationHistory(Base):
     __tablename__ = "location_history"

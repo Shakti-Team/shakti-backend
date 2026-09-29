@@ -63,6 +63,14 @@ class Settings(BaseSettings):
     CACHE_TTL_SOS_STATE: int = Field(default=300)          # 5 mins for temporary SOS / threat alert state
     CACHE_TTL_DEFAULT: int = Field(default=300)            # 5 mins default
 
+    # Location Freshness & Validation Thresholds
+    LOCATION_LIVE_THRESHOLD_SECONDS: int = Field(default=60)      # < 60s is considered LIVE
+    LOCATION_STALE_THRESHOLD_SECONDS: int = Field(default=180)    # 60s-180s is STALE, >180s is OFFLINE
+    LOCATION_HEARTBEAT_INTERVAL_SECONDS: int = Field(default=25)  # WS ping/presence heartbeat
+    LOCATION_UPDATE_INTERVAL_SECONDS: int = Field(default=5)      # Normal moving update interval
+    LOCATION_MAX_ACCEPTABLE_ACCURACY: float = Field(default=100.0)# Max GPS accuracy radius in meters
+    LOCATION_MAX_SPEED_MPS: float = Field(default=60.0)           # 60 m/s (~216 km/h) max realistic speed filter
+
     # App Config
     HOST: str = Field(default="0.0.0.0")
     PORT: int = Field(default=8000)

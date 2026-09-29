@@ -58,16 +58,32 @@ class LiveLocationUpdate(BaseModel):
     battery: int = 100
     speed: Optional[float] = None
     accuracy: Optional[float] = None
+    bearing: Optional[float] = None
+    captured_at: Optional[str] = None
+    status: Optional[str] = "live"
+    sequence: Optional[int] = 0
+    tracking_session_id: Optional[str] = None
     expires_in_minutes: int = 60
 
 
 @router.post("/live")
 async def update_live_location(req: LiveLocationUpdate, uid: str = Depends(get_current_user)):
-    await location_service.update_live_location(
-        uid, req.latitude, req.longitude, req.battery,
-        req.expires_in_minutes, req.speed, req.accuracy
+    result = await location_service.update_live_location(
+        user_id=uid,
+        lat=req.latitude,
+        lng=req.longitude,
+        battery=req.battery,
+        expires_in_minutes=req.expires_in_minutes,
+        speed=req.speed,
+        accuracy=req.accuracy,
+        bearing=req.bearing,
+        captured_at=req.captured_at,
+        status=req.status,
+        sequence=req.sequence,
+        tracking_session_id=req.tracking_session_id,
     )
-    return {"status": "updated"}
+    return {"status": "updated", "location": result}
+
 
 
 @router.get("/shared")
