@@ -48,14 +48,20 @@ async def run_all_migrations():
         "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
 
         # Live locations
-        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS accuracy DOUBLE PRECISION",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS bearing DOUBLE PRECISION",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS battery INTEGER DEFAULT 100",
         "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS speed DOUBLE PRECISION",
-        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS heading DOUBLE PRECISION",
-        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS battery_level INTEGER",
-        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS is_moving BOOLEAN DEFAULT FALSE",
-        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS activity_type VARCHAR(32)",
-        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS address TEXT",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS accuracy DOUBLE PRECISION",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'live'",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS sequence BIGINT DEFAULT 0",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS tracking_session_id VARCHAR(128)",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS captured_at TIMESTAMP",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS is_live BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP",
+        "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT NOW()",
         "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+        "UPDATE live_locations SET bearing = heading WHERE bearing IS NULL AND heading IS NOT NULL",
+
 
         # Community Posts & Ads
         "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS city_id VARCHAR(64)",

@@ -135,6 +135,26 @@ async def init_db() -> bool:
             "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS is_anonymous BOOLEAN DEFAULT FALSE",
             "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
             "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+
+            # Live Locations table columns
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS bearing DOUBLE PRECISION",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS battery INTEGER DEFAULT 100",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS speed DOUBLE PRECISION",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS accuracy DOUBLE PRECISION",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'live'",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS sequence BIGINT DEFAULT 0",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS tracking_session_id VARCHAR(128)",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS captured_at TIMESTAMP",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS is_live BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS last_seen TIMESTAMP DEFAULT NOW()",
+            "ALTER TABLE live_locations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+            "UPDATE live_locations SET bearing = heading WHERE bearing IS NULL AND heading IS NOT NULL",
+
+            # Location Permissions
+            "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS shared_with JSON DEFAULT '[]'::json",
+            "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS enabled BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
         ]
         try:
             async with engine.begin() as m_conn:
