@@ -99,11 +99,14 @@ async def send_message(sid, data):
             await db_session.commit()
             msg_id = msg_obj.id
 
+        iso_now = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
         data["sender_id"] = sender_id
         data["sender_name"] = sender_name
         data["message_id"] = msg_id
         data["id"] = msg_id
-        data["created_at"] = datetime.datetime.utcnow().isoformat()
+        data["client_message_id"] = data.get("client_message_id") or data.get("clientGeneratedId") or ""
+        data["created_at"] = iso_now
+        data["timestamp"] = iso_now
         data["status"] = "sent"
 
         await sio.emit("receive_message", data, room=room_id, skip_sid=sid)

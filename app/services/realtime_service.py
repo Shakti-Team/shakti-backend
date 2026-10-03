@@ -165,6 +165,93 @@ class RealtimeService:
                 except Exception as e:
                     logger.debug(f"Subscribe location error: {e}")
 
+        elif msg_type in ("webrtc_call_start", "webrtc_signal") and (message.get("type") == "webrtc_call_start" or message.get("action") == "start" or "sdp" in message and message.get("type") != "webrtc_call_answer"):
+            # WebRTC Call Initiation (1-on-1 or Group)
+            caller_id = user_id
+            message["caller_id"] = caller_id
+            message["type"] = "webrtc_call_start"
+            
+            targets = message.get("target_user_ids") or []
+            if not targets and message.get("receiver_id"):
+                targets = [message.get("receiver_id")]
+            if not targets and message.get("target_user_id"):
+                targets = [message.get("target_user_id")]
+                
+            room_id = message.get("room_id") or f"call_{user_id}_{int(datetime.utcnow().timestamp())}"
+            caller_name = message.get("caller_name") or "Friend"
+            is_emergency = bool(message.get("is_emergency", False))
+            sdp_offer = message.get("sdp", "")
+
+            # 1. Forward to active WebSocket connections
+            for target_id in targets:
+                if str(target_id) != str(user_id):
+                    await self.send_personal_message(str(target_id), message)
+                    
+                    # 2. Trigger high-priority FCM VoIP push notification (wakes up receiver even if app is closed)
+                    try:
+                        from app.services.parental_service import send_fcm_call_notification
+                        asyncio.create_task(
+                            send_fcm_call_notification(
+                                user_id=str(target_id),
+                                caller_id=caller_id,
+                                caller_name=caller_name,
+                                room_id=room_id,
+                                sdp_offer=sdp_offer,
+                                is_emergency=is_emergency,
+                            )
+                        )
+                    except Exception as e:
+                        logger.warning(f"Error triggering Call FCM: {e}")
+
+        elif msg_type in ("webrtc_call_answer", "webrtc_answer"):
+            # WebRTC SDP Answer from receiver to caller
+            message["type"] = "webrtc_call_answer"
+            message["responder_id"] = user_id
+            targets = message.get("target_user_ids") or []
+            if not targets and message.get("caller_id"):
+                targets = [message.get("caller_id")]
+            if not targets and message.get("receiver_id"):
+                targets = [message.get("receiver_id")]
+            for target_id in targets:
+                if str(target_id) != str(user_id):
+                    await self.send_personal_message(str(target_id), message)
+
+        elif msg_type in ("webrtc_ice", "webrtc_candidate"):
+            # WebRTC ICE Candidate exchange
+            message["type"] = "webrtc_ice"
+            message["sender_id"] = user_id
+            targets = message.get("target_user_ids") or []
+            if not targets and message.get("target_user_id"):
+                targets = [message.get("target_user_id")]
+            if not targets and message.get("receiver_id"):
+                targets = [message.get("receiver_id")]
+            if not targets and message.get("caller_id"):
+                targets = [message.get("caller_id")]
+            for target_id in targets:
+                if str(target_id) != str(user_id):
+                    await self.send_personal_message(str(target_id), message)
+
+        elif msg_type in ("webrtc_call_end", "webrtc_call_reject", "webrtc_end"):
+            # WebRTC Call End / Reject
+            message["type"] = "webrtc_call_end"
+            message["sender_id"] = user_id
+            targets = message.get("target_user_ids") or []
+            if not targets and message.get("target_user_id"):
+                targets = [message.get("target_user_id")]
+            if not targets and message.get("receiver_id"):
+                targets = [message.get("receiver_id")]
+            if not targets and message.get("caller_id"):
+                targets = [message.get("caller_id")]
+            for target_id in targets:
+                if str(target_id) != str(user_id):
+                    await self.send_personal_message(str(target_id), message)
+
+        elif msg_type in ("webrtc_ringing",):
+            # Acknowledge caller that receiver device is ringing
+            caller_id = message.get("caller_id")
+            if caller_id and str(caller_id) != str(user_id):
+                await self.send_personal_message(str(caller_id), message)
+
         elif msg_type in ("ping", "heartbeat"):
             await self.send_personal_message(
                 user_id,
@@ -177,6 +264,7 @@ class RealtimeService:
 
     # Alias for compatibility
     process_message = handle_message
+
 
 realtime_service = RealtimeService()
 

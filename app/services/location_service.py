@@ -141,11 +141,12 @@ class LocationService:
             prev_captured_str = existing_state.get("captured_at")
             if prev_captured_str:
                 prev_captured_dt = _parse_utc_datetime(prev_captured_str)
-                # Check for delayed out-of-order packets:
-                if captured_dt < prev_captured_dt:
-                    logger.warning(
-                        f"⚠️ Discarding outdated live GPS packet for {canonical_uid}: "
-                        f"captured_at ({captured_dt}) < existing ({prev_captured_dt})"
+                # Check for delayed out-of-order packets (allow 2.5s jitter tolerance for rapid parallel bursts)
+                time_lag_seconds = (prev_captured_dt - captured_dt).total_seconds()
+                if time_lag_seconds > 2.5:
+                    logger.debug(
+                        f"Discarding genuinely outdated live GPS packet for {canonical_uid}: "
+                        f"captured_at ({captured_dt}) < existing ({prev_captured_dt}) by {time_lag_seconds:.2f}s"
                     )
                     # Write to history only, do NOT overwrite active live state!
                     await self._append_to_history(canonical_uid, lat, lng, speed, battery, captured_dt, recorded_date)

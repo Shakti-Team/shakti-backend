@@ -190,34 +190,114 @@ async def get_guardian_relationships(user_id: str) -> list:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# FCM push notification
-# ─────────────────────────────────────────────────────────────────────────────
-
 async def send_fcm_notification(user_id: str, title: str, body: str, data: Optional[dict] = None):
-    """Send FCM push to all tokens registered for user_id. Best-effort."""
+    """Send FCM push to all tokens registered for user_id. Best-effort and non-blocking."""
     if not _fcm_ready:
         return
-    async with get_db_context() as session:
-        stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
-        res = await session.execute(stmt)
-        user = res.scalars().first()
-        if not user or not user.fcm_tokens:
-            return
-        tokens = user.fcm_tokens
-        if isinstance(tokens, str):
-            tokens = [tokens]
-        try:
-            # pyrefly: ignore [missing-import]
+    try:
+        async with get_db_context() as session:
+            stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+            res = await session.execute(stmt)
+            user = res.scalars().first()
+            if not user or not user.fcm_tokens:
+                return
+            tokens = user.fcm_tokens
+            if isinstance(tokens, str):
+                tokens = [tokens]
+            
+            import asyncio
             from firebase_admin import messaging
-            for token in tokens:
-                msg = messaging.Message(
-                    notification=messaging.Notification(title=title, body=body),
-                    data={k: str(v) for k, v in (data or {}).items()},
-                    token=token,
-                )
-                messaging.send(msg)
-        except Exception as exc:
-            logger.warning(f"FCM send failed for {user_id}: {exc}")
+
+            def _send_sync(t_list):
+                for token in t_list:
+                    try:
+                        msg = messaging.Message(
+                            notification=messaging.Notification(title=title, body=body),
+                            data={k: str(v) for k, v in (data or {}).items()},
+                            token=token,
+                        )
+                        messaging.send(msg)
+                    except Exception as e:
+                        logger.warning(f"Failed to send FCM to token {token}: {e}")
+
+            await asyncio.to_thread(_send_sync, tokens)
+    except Exception as exc:
+        logger.warning(f"FCM send failed for {user_id}: {exc}")
+
+
+async def send_fcm_call_notification(
+    user_id: str,
+    caller_id: str,
+    caller_name: str,
+    room_id: str,
+    sdp_offer: Optional[str] = None,
+    is_emergency: bool = False,
+):
+    """Send high-priority VoIP call notification via FCM to wake up device."""
+    if not _fcm_ready:
+        return
+    try:
+        async with get_db_context() as session:
+            stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+            res = await session.execute(stmt)
+            user = res.scalars().first()
+            if not user or not user.fcm_tokens:
+                return
+            tokens = user.fcm_tokens
+            if isinstance(tokens, str):
+                tokens = [tokens]
+
+            import asyncio
+            from firebase_admin import messaging
+
+            call_type_label = "🚨 EMERGENCY CALL" if is_emergency else "📞 Incoming Voice Call"
+            title = f"{call_type_label} from {caller_name}"
+            body = "Tap to accept call"
+            data_payload = {
+                "type": "webrtc_call_start",
+                "call_id": room_id,
+                "room_id": room_id,
+                "caller_id": caller_id,
+                "caller_name": caller_name,
+                "is_emergency": str(is_emergency).lower(),
+                "sdp": sdp_offer or "",
+                "timestamp": str(int(datetime.utcnow().timestamp())),
+            }
+
+            def _send_call_sync(t_list):
+                for token in t_list:
+                    try:
+                        msg = messaging.Message(
+                            notification=messaging.Notification(title=title, body=body),
+                            data=data_payload,
+                            token=token,
+                            android=messaging.AndroidConfig(
+                                priority="high",
+                                notification=messaging.AndroidNotification(
+                                    channel_id="incoming_calls_channel",
+                                    priority="max",
+                                    default_vibrate_timings=True,
+                                    default_sound=True,
+                                ),
+                            ),
+                            apns=messaging.ApnsConfig(
+                                headers={"apns-priority": "10"},
+                                payload=messaging.APNSPayload(
+                                    aps=messaging.Aps(
+                                        sound="default",
+                                        content_available=True,
+                                    )
+                                ),
+                            ),
+                        )
+                        messaging.send(msg)
+                    except Exception as e:
+                        logger.warning(f"Failed to send Call FCM to token {token}: {e}")
+
+            await asyncio.to_thread(_send_call_sync, tokens)
+    except Exception as exc:
+        logger.warning(f"Call FCM send failed for {user_id}: {exc}")
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────

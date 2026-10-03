@@ -41,14 +41,20 @@ async def get_chat_history(
 
     formatted_msgs = []
     for m in messages:
+        dt = m.created_at
+        if dt and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        iso_str = dt.isoformat() if dt else None
         formatted_msgs.append({
             "message_id": m.id,
+            "id": m.id,
             "sender_id": m.sender_id,
             "recipient_id": m.recipient_id,
             "content": m.content,
             "message_type": m.message_type,
             "media_url": m.media_url,
-            "timestamp": m.created_at.isoformat() if m.created_at else None,
+            "timestamp": iso_str,
+            "created_at": iso_str,
             "status": "sent"
         })
 
@@ -84,14 +90,20 @@ async def sync_chat_history(
 
     formatted_msgs = []
     for m in messages:
+        dt = m.created_at
+        if dt and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        iso_str = dt.isoformat() if dt else None
         formatted_msgs.append({
             "message_id": m.id,
+            "id": m.id,
             "sender_id": m.sender_id,
             "recipient_id": m.recipient_id,
             "content": m.content,
             "message_type": m.message_type,
             "media_url": m.media_url,
-            "timestamp": m.created_at.isoformat() if m.created_at else None,
+            "timestamp": iso_str,
+            "created_at": iso_str,
             "status": "sent"
         })
 

@@ -6,11 +6,10 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 GROQ_CANDIDATE_MODELS = [
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
-    "groq/compound-mini",
-    "groq/compound",
-    "qwen/qwen3.6-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "gemma2-9b-it",
+    "mixtral-8x7b-32768",
 ]
 
 def clean_llm_text(text: str) -> str:

@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
     GROQ_API_KEY: str = Field(default="")
-    GROQ_CHAT_MODEL: str = Field(default="openai/gpt-oss-120b")
+    GROQ_CHAT_MODEL: str = Field(default="llama-3.3-70b-versatile")
     GROQ_TTS_MODEL: str = Field(default="canopylabs/orpheus-v1-english")
     GROQ_TTS_VOICE_FEMALE: str = Field(default="hannah")
     GROQ_TTS_VOICE_MALE: str = Field(default="austin")
