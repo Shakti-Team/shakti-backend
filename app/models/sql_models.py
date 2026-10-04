@@ -298,6 +298,12 @@ class LiveLocation(Base):
     speed = Column(Float, nullable=True)
     accuracy = Column(Float, nullable=True)
     bearing = Column(Float, nullable=True)
+    heading = Column(Float, nullable=True)
+    network_type = Column(String(32), default="unknown")
+    activity = Column(String(32), default="unknown")
+    client_ts = Column(BigInteger, nullable=True)
+    address_short = Column(String(255), nullable=True)
+    place_label = Column(String(64), nullable=True)
     status = Column(String(32), default="live")  # 'live', 'stale', 'offline', 'reconnecting', 'location_unavailable'
     sequence = Column(BigInteger, default=0)
     tracking_session_id = Column(String(128), nullable=True)
@@ -314,10 +320,18 @@ class LiveLocation(Base):
             "user_id": self.user_id,
             "latitude": self.latitude,
             "longitude": self.longitude,
+            "lat": self.latitude,
+            "lng": self.longitude,
             "battery": self.battery,
-            "speed": self.speed,
-            "accuracy": self.accuracy,
-            "bearing": self.bearing,
+            "speed": self.speed or 0.0,
+            "accuracy": self.accuracy or 0.0,
+            "bearing": self.bearing or self.heading or 0.0,
+            "heading": self.heading or self.bearing or 0.0,
+            "network_type": self.network_type or "unknown",
+            "activity": self.activity or "unknown",
+            "client_ts": self.client_ts or (int(self.captured_at.timestamp() * 1000) if self.captured_at else None),
+            "address_short": self.address_short,
+            "place_label": self.place_label,
             "status": self.status or "live",
             "sequence": self.sequence or 0,
             "tracking_session_id": self.tracking_session_id,
@@ -330,6 +344,7 @@ class LiveLocation(Base):
             "timestamp": (self.captured_at or self.updated_at).isoformat() if (self.captured_at or self.updated_at) else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+
 
 
 class LocationHistory(Base):

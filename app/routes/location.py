@@ -184,17 +184,61 @@ class ToggleFriendLocationRequest(BaseModel):
 
 @router.post("/permissions/toggle-friend")
 async def toggle_friend_location_sharing(req: ToggleFriendLocationRequest, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    stmt = select(LocationPermission).where(LocationPermission.owner_id == uid)
+    # 1. Resolve canonical owner identifiers
+    u_stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    u_res = await db.execute(u_stmt)
+    u_obj = u_res.scalars().first()
+    canonical_uid = (u_obj.firebase_uid or u_obj.id) if u_obj else uid
+    owner_uids = {uid, canonical_uid}
+    if u_obj:
+        if u_obj.firebase_uid:
+            owner_uids.add(u_obj.firebase_uid)
+        if u_obj.id:
+            owner_uids.add(u_obj.id)
+
+    # 2. Resolve friend canonical identifiers
+    f_stmt = select(User).where(or_(User.firebase_uid == req.friend_id, User.id == req.friend_id))
+    f_res = await db.execute(f_stmt)
+    f_obj = f_res.scalars().first()
+    canonical_friend_id = (f_obj.firebase_uid or f_obj.id) if f_obj else req.friend_id
+    friend_uids = {req.friend_id, canonical_friend_id}
+    if f_obj:
+        if f_obj.firebase_uid:
+            friend_uids.add(f_obj.firebase_uid)
+        if f_obj.id:
+            friend_uids.add(f_obj.id)
+
+    # 3. Verify active connection or guardian relationship exists
+    conn_stmt = select(Connection).where(
+        or_(
+            and_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(friend_uids)),
+            and_(Connection.user_id_1.in_(friend_uids), Connection.user_id_2.in_(owner_uids)),
+        )
+    )
+    has_conn = (await db.execute(conn_stmt)).scalars().first() is not None
+
+    if not has_conn:
+        g_stmt = select(Guardian).where(
+            or_(
+                and_(Guardian.guardian_id.in_(owner_uids), Guardian.child_id.in_(friend_uids)),
+                and_(Guardian.guardian_id.in_(friend_uids), Guardian.child_id.in_(owner_uids)),
+            )
+        )
+        has_conn = (await db.execute(g_stmt)).scalars().first() is not None
+
+    if not has_conn and req.share:
+        raise HTTPException(status_code=400, detail="Cannot share location with a user who is not a confirmed friend or connection")
+
+    stmt = select(LocationPermission).where(LocationPermission.owner_id.in_(owner_uids))
     res = await db.execute(stmt)
     perm = res.scalars().first()
     current_shared = list(perm.shared_with) if (perm and perm.shared_with) else []
 
     if req.share:
-        if req.friend_id not in current_shared:
-            current_shared.append(req.friend_id)
+        if canonical_friend_id not in current_shared and req.friend_id not in current_shared:
+            current_shared.append(canonical_friend_id)
     else:
-        if req.friend_id in current_shared:
-            current_shared.remove(req.friend_id)
+        current_shared = [x for x in current_shared if x not in friend_uids]
 
     if perm:
         perm.shared_with = current_shared
@@ -202,7 +246,7 @@ async def toggle_friend_location_sharing(req: ToggleFriendLocationRequest, uid: 
         perm.updated_at = datetime.utcnow()
     else:
         perm = LocationPermission(
-            owner_id=uid,
+            owner_id=canonical_uid,
             shared_with=current_shared,
             enabled=True
         )
@@ -213,7 +257,17 @@ async def toggle_friend_location_sharing(req: ToggleFriendLocationRequest, uid: 
 
 @router.get("/sharing")
 async def get_sharing_status(uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    stmt = select(LocationPermission).where(LocationPermission.owner_id == uid)
+    u_stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    u_res = await db.execute(u_stmt)
+    u_obj = u_res.scalars().first()
+    owner_uids = {uid}
+    if u_obj:
+        if u_obj.firebase_uid:
+            owner_uids.add(u_obj.firebase_uid)
+        if u_obj.id:
+            owner_uids.add(u_obj.id)
+
+    stmt = select(LocationPermission).where(LocationPermission.owner_id.in_(owner_uids))
     res = await db.execute(stmt)
     perm = res.scalars().first()
     if not perm:

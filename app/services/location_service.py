@@ -397,8 +397,19 @@ class LocationService:
         """Returns list of user_ids authorized to receive owner_id's location."""
         authorized = []
         async with get_db_context() as session:
-            # 1. Guardians (Parents always authorized for safety)
-            g_stmt = select(Guardian).where(Guardian.child_id == owner_id)
+            # Resolve owner canonical UIDs and aliases
+            u_stmt = select(User).where(or_(User.firebase_uid == owner_id, User.id == owner_id))
+            u_res = await session.execute(u_stmt)
+            owner_user = u_res.scalars().first()
+            owner_uids = {owner_id}
+            if owner_user:
+                if owner_user.firebase_uid:
+                    owner_uids.add(owner_user.firebase_uid)
+                if owner_user.id:
+                    owner_uids.add(owner_user.id)
+
+            # 1. Guardians (Parents always authorized to see child's location)
+            g_stmt = select(Guardian).where(Guardian.child_id.in_(owner_uids))
             g_res = await session.execute(g_stmt)
             for g in g_res.scalars().all():
                 authorized.append(g.guardian_id)
@@ -406,33 +417,64 @@ class LocationService:
             # 2. Family / Parent Connections (always authorized)
             c_stmt = select(Connection).where(
                 and_(
-                    or_(Connection.user_id_1 == owner_id, Connection.user_id_2 == owner_id),
+                    or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids)),
                     Connection.connection_type.in_(["parent", "guardian", "family"])
                 )
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
-                other = c.user_id_2 if c.user_id_1 == owner_id else c.user_id_1
+                other = c.user_id_2 if c.user_id_1 in owner_uids else c.user_id_1
                 authorized.append(other)
 
-            # 3. Friends explicitly granted permission in location_permissions
+            # 3. Friends who have an ACTIVE Connection AND are in LocationPermission.shared_with
             p_stmt = select(LocationPermission).where(
-                LocationPermission.owner_id == owner_id,
+                LocationPermission.owner_id.in_(owner_uids),
                 LocationPermission.enabled == True
             )
             p_res = await session.execute(p_stmt)
             perm = p_res.scalars().first()
             if perm and perm.shared_with:
-                authorized.extend(perm.shared_with)
+                conn_stmt = select(Connection).where(
+                    or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids))
+                )
+                conn_res = await session.execute(conn_stmt)
+                active_connections = conn_res.scalars().all()
+                active_connected_user_ids = set()
+                for c in active_connections:
+                    other_id = c.user_id_2 if c.user_id_1 in owner_uids else c.user_id_1
+                    active_connected_user_ids.add(other_id)
+                    ou_stmt = select(User).where(or_(User.firebase_uid == other_id, User.id == other_id))
+                    ou = (await session.execute(ou_stmt)).scalars().first()
+                    if ou:
+                        if ou.firebase_uid:
+                            active_connected_user_ids.add(ou.firebase_uid)
+                        if ou.id:
+                            active_connected_user_ids.add(ou.id)
 
-        return list(set(authorized))
+                for peer in perm.shared_with:
+                    if peer in active_connected_user_ids:
+                        authorized.append(peer)
+
+        # Exclude self and deduplicate
+        return list(set(r for r in authorized if r not in owner_uids))
 
     async def get_allowed_locations(self, requester_id: str) -> List[Dict[str, Any]]:
         """Returns live/last-known locations of users who have authorized requester_id."""
         allowed_targets = []
         async with get_db_context() as session:
+            # Resolve requester canonical UIDs and aliases
+            u_stmt = select(User).where(or_(User.firebase_uid == requester_id, User.id == requester_id))
+            u_res = await session.execute(u_stmt)
+            requester_user = u_res.scalars().first()
+            requester_uids = {requester_id}
+            if requester_user:
+                if requester_user.firebase_uid:
+                    requester_uids.add(requester_user.firebase_uid)
+                if requester_user.id:
+                    requester_uids.add(requester_user.id)
+
             # 1. Children where requester_id is guardian (Parents see 24x7)
-            g_stmt = select(Guardian).where(Guardian.guardian_id == requester_id)
+            g_stmt = select(Guardian).where(Guardian.guardian_id.in_(requester_uids))
             g_res = await session.execute(g_stmt)
             for g in g_res.scalars().all():
                 allowed_targets.append(g.child_id)
@@ -440,23 +482,43 @@ class LocationService:
             # 2. Family / Parent Connections
             c_stmt = select(Connection).where(
                 and_(
-                    or_(Connection.user_id_1 == requester_id, Connection.user_id_2 == requester_id),
+                    or_(Connection.user_id_1.in_(requester_uids), Connection.user_id_2.in_(requester_uids)),
                     Connection.connection_type.in_(["parent", "guardian", "family"])
                 )
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
-                other = c.user_id_2 if c.user_id_1 == requester_id else c.user_id_1
+                other = c.user_id_2 if c.user_id_1 in requester_uids else c.user_id_1
                 allowed_targets.append(other)
 
-            # 3. Friends who explicitly granted permission to requester_id
-            p_stmt = select(LocationPermission).where(LocationPermission.enabled == True)
-            p_res = await session.execute(p_stmt)
-            for p in p_res.scalars().all():
-                if p.shared_with and requester_id in p.shared_with:
-                    allowed_targets.append(p.owner_id)
+            # 3. Friends who have an ACTIVE Connection AND explicitly granted permission to requester
+            conn_stmt = select(Connection).where(
+                or_(Connection.user_id_1.in_(requester_uids), Connection.user_id_2.in_(requester_uids))
+            )
+            conn_res = await session.execute(conn_stmt)
+            for c in conn_res.scalars().all():
+                friend_id = c.user_id_2 if c.user_id_1 in requester_uids else c.user_id_1
+                fu_stmt = select(User).where(or_(User.firebase_uid == friend_id, User.id == friend_id))
+                fu = (await session.execute(fu_stmt)).scalars().first()
+                friend_uids = {friend_id}
+                if fu:
+                    if fu.firebase_uid:
+                        friend_uids.add(fu.firebase_uid)
+                    if fu.id:
+                        friend_uids.add(fu.id)
 
-            allowed_targets = list(set(allowed_targets))
+                p_stmt = select(LocationPermission).where(
+                    LocationPermission.owner_id.in_(friend_uids),
+                    LocationPermission.enabled == True
+                )
+                p_res = await session.execute(p_stmt)
+                perm = p_res.scalars().first()
+                if perm and perm.shared_with:
+                    if any(r in perm.shared_with for r in requester_uids):
+                        allowed_targets.append(friend_id)
+
+            # Ensure requester themself is never included
+            allowed_targets = list(set(t for t in allowed_targets if t not in requester_uids))
             locations = []
 
             from app.services.realtime_service import realtime_service
@@ -476,18 +538,24 @@ class LocationService:
                     continue
 
                 # 2. DB Fallback
-                loc_stmt = select(LiveLocation).where(LiveLocation.user_id == target_id)
+                tu_stmt = select(User).where(or_(User.firebase_uid == target_id, User.id == target_id))
+                tu = (await session.execute(tu_stmt)).scalars().first()
+                tu_uids = {target_id}
+                if tu:
+                    if tu.firebase_uid:
+                        tu_uids.add(tu.firebase_uid)
+                    if tu.id:
+                        tu_uids.add(tu.id)
+
+                loc_stmt = select(LiveLocation).where(LiveLocation.user_id.in_(tu_uids))
                 loc_res = await session.execute(loc_stmt)
                 loc = loc_res.scalars().first()
                 if loc:
                     loc_dict = loc.to_dict()
-                    u_stmt = select(User).where(or_(User.firebase_uid == loc.user_id, User.id == loc.user_id))
-                    u_res = await session.execute(u_stmt)
-                    u = u_res.scalars().first()
-                    if u:
-                        loc_dict["name"] = u.name or f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username or "Protected User"
-                        loc_dict["username"] = u.username or loc_dict["name"]
-                        loc_dict["profile_picture_url"] = u.profile_picture_url or ""
+                    if tu:
+                        loc_dict["name"] = tu.name or f"{tu.first_name or ''} {tu.last_name or ''}".strip() or tu.username or "Protected User"
+                        loc_dict["username"] = tu.username or loc_dict["name"]
+                        loc_dict["profile_picture_url"] = tu.profile_picture_url or ""
 
                     is_online = realtime_service.is_user_online(target_id)
                     last_dt = loc.captured_at or loc.last_seen or loc.updated_at
@@ -507,23 +575,35 @@ class LocationService:
         Strictly verifies authorization and computes active freshness.
         """
         async with get_db_context() as session:
-            # Resolve canonical user IDs
+            # Resolve canonical user IDs and all aliases
             t_stmt = select(User).where(or_(User.firebase_uid == target_user_id, User.id == target_user_id))
             t_user = (await session.execute(t_stmt)).scalars().first()
             canonical_target = (t_user.firebase_uid or t_user.id) if t_user else target_user_id
+            t_uids = {target_user_id, canonical_target}
+            if t_user:
+                if t_user.firebase_uid:
+                    t_uids.add(t_user.firebase_uid)
+                if t_user.id:
+                    t_uids.add(t_user.id)
 
             r_stmt = select(User).where(or_(User.firebase_uid == requester_id, User.id == requester_id))
             r_user = (await session.execute(r_stmt)).scalars().first()
             canonical_requester = (r_user.firebase_uid or r_user.id) if r_user else requester_id
+            r_uids = {requester_id, canonical_requester}
+            if r_user:
+                if r_user.firebase_uid:
+                    r_uids.add(r_user.firebase_uid)
+                if r_user.id:
+                    r_uids.add(r_user.id)
 
-            is_authorized = (canonical_target == canonical_requester)
+            is_authorized = bool(t_uids.intersection(r_uids))
 
             if not is_authorized:
                 # Check guardian link (Parents always authorized)
                 g_stmt = select(Guardian).where(
                     or_(
-                        and_(Guardian.guardian_id == canonical_requester, Guardian.child_id == canonical_target),
-                        and_(Guardian.guardian_id == canonical_target, Guardian.child_id == canonical_requester),
+                        and_(Guardian.guardian_id.in_(r_uids), Guardian.child_id.in_(t_uids)),
+                        and_(Guardian.guardian_id.in_(t_uids), Guardian.child_id.in_(r_uids)),
                     )
                 )
                 if (await session.execute(g_stmt)).scalars().first():
@@ -534,8 +614,8 @@ class LocationService:
                 c_stmt = select(Connection).where(
                     and_(
                         or_(
-                            and_(Connection.user_id_1 == canonical_requester, Connection.user_id_2 == canonical_target),
-                            and_(Connection.user_id_1 == canonical_target, Connection.user_id_2 == canonical_requester),
+                            and_(Connection.user_id_1.in_(r_uids), Connection.user_id_2.in_(t_uids)),
+                            and_(Connection.user_id_1.in_(t_uids), Connection.user_id_2.in_(r_uids)),
                         ),
                         Connection.connection_type.in_(["parent", "guardian", "family"])
                     )
@@ -544,17 +624,25 @@ class LocationService:
                     is_authorized = True
 
             if not is_authorized:
-                # Check explicit friend location permission
-                p_stmt = select(LocationPermission).where(
-                    LocationPermission.owner_id == canonical_target,
-                    LocationPermission.enabled == True
+                # Check confirmed active friend connection AND explicit location permission
+                c_stmt = select(Connection).where(
+                    or_(
+                        and_(Connection.user_id_1.in_(r_uids), Connection.user_id_2.in_(t_uids)),
+                        and_(Connection.user_id_1.in_(t_uids), Connection.user_id_2.in_(r_uids)),
+                    )
                 )
-                perm = (await session.execute(p_stmt)).scalars().first()
-                if perm and perm.shared_with and (canonical_requester in perm.shared_with or requester_id in perm.shared_with):
-                    is_authorized = True
+                conn = (await session.execute(c_stmt)).scalars().first()
+                if conn:
+                    p_stmt = select(LocationPermission).where(
+                        LocationPermission.owner_id.in_(t_uids),
+                        LocationPermission.enabled == True
+                    )
+                    perm = (await session.execute(p_stmt)).scalars().first()
+                    if perm and perm.shared_with and any(r in perm.shared_with for r in r_uids):
+                        is_authorized = True
 
             if not is_authorized:
-                raise ValueError("Location sharing is currently off for this connection")
+                raise ValueError("Location sharing is currently off or unauthorized for this user")
 
             from app.services.realtime_service import realtime_service
             is_online = realtime_service.is_user_online(canonical_target)

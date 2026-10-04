@@ -551,9 +551,42 @@ async def unfriend_user(
     )
     await db.execute(del_req_stmt)
 
+    # 4. Strictly revoke and clean up LocationPermission for both users
+    curr_lookup = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    curr_u = (await db.execute(curr_lookup)).scalars().first()
+    curr_uids = {user_id}
+    if curr_u:
+        if curr_u.firebase_uid:
+            curr_uids.add(curr_u.firebase_uid)
+        if curr_u.id:
+            curr_uids.add(curr_u.id)
+
+    target_uids = {target_id}
+    if found_u:
+        if found_u.firebase_uid:
+            target_uids.add(found_u.firebase_uid)
+        if found_u.id:
+            target_uids.add(found_u.id)
+
+    # Remove target from caller's shared_with
+    p_stmt1 = select(LocationPermission).where(LocationPermission.owner_id.in_(curr_uids))
+    p_res1 = await db.execute(p_stmt1)
+    for p in p_res1.scalars().all():
+        if p.shared_with:
+            p.shared_with = [uid for uid in p.shared_with if uid not in target_uids]
+            p.updated_at = datetime.datetime.utcnow()
+
+    # Remove caller from target's shared_with
+    p_stmt2 = select(LocationPermission).where(LocationPermission.owner_id.in_(target_uids))
+    p_res2 = await db.execute(p_stmt2)
+    for p in p_res2.scalars().all():
+        if p.shared_with:
+            p.shared_with = [uid for uid in p.shared_with if uid not in curr_uids]
+            p.updated_at = datetime.datetime.utcnow()
+
     await db.commit()
 
-    # 4. Notify other user in real time
+    # 5. Notify other user in real time
     try:
         await realtime_service.send_personal_message(target_id, {
             "type": "friend_removed",
