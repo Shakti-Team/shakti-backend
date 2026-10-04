@@ -350,62 +350,6 @@ async def pause_location_for_parent(req: PauseRequest, uid: str = Depends(get_cu
     return {"status": "success", "paused": req.paused}
 
 
-# ── Remote Ring My Child's Phone (T3-6) ────────────────────────────────────
-
-@router.post("/ring/{child_id}")
-async def remote_ring_child(child_id: str, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """
-    T3-6: Remote 'Ring my child's phone' from parent app.
-    Verifies valid guardian relationship and active unrevoked consent,
-    then dispatches maximum priority FCM on alarm audio stream.
-    """
-    g_stmt = select(Guardian).where(Guardian.guardian_id == uid, Guardian.child_id == child_id)
-    g_res = await db.execute(g_stmt)
-    if not g_res.scalars().first():
-        raise HTTPException(status_code=403, detail="Unauthorized: You are not a linked guardian of this child.")
-
-    from app.models.sql_models import ConsentRecord, DeviceToken
-    c_stmt = select(ConsentRecord).where(
-        ConsentRecord.child_id == child_id,
-        ConsentRecord.guardian_id == uid,
-        ConsentRecord.revoked_at.is_(None)
-    )
-    c_res = await db.execute(c_stmt)
-    consent = c_res.scalars().first()
-
-    dt_stmt = select(DeviceToken).where(DeviceToken.user_id == child_id)
-    dt_res = await db.execute(dt_stmt)
-    tokens = [t.token for t in dt_res.scalars().all()]
-
-    u_stmt = select(User).where(or_(User.firebase_uid == child_id, User.id == child_id))
-    u_res = await db.execute(u_stmt)
-    child_u = u_res.scalars().first()
-    if child_u and child_u.fcm_tokens:
-        if isinstance(child_u.fcm_tokens, list):
-            tokens.extend(child_u.fcm_tokens)
-        elif isinstance(child_u.fcm_tokens, str):
-            tokens.append(child_u.fcm_tokens)
-
-    unique_tokens = list(set([t for t in tokens if t]))
-    if not unique_tokens:
-        raise HTTPException(status_code=404, detail="Child's phone is unreachable or has no registered push tokens.")
-
-    p_stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
-    p_res = await db.execute(p_stmt)
-    p_user = p_res.scalars().first()
-    parent_name = (p_user.name or p_user.first_name or "Your Parent") if p_user else "Your Parent"
-
-    from app.services.event_pipeline import send_fcm_payload
-    delivered = await send_fcm_payload(
-        tokens=unique_tokens,
-        title="🔔 Parent Ringing Your Phone",
-        body=f"{parent_name} is ringing your phone to locate you.",
-        data={"action": "remote_ring", "caller_id": uid, "caller_name": parent_name},
-        event_type="SOS",
-    )
-    return {"status": "success", "message": "Ring request sent to child device", "delivered": delivered}
-
-
 # ── "I'm Safe" One-Tap Check-in (T3-9) ────────────────────────────────────
 
 class CheckInRequest(BaseModel):
