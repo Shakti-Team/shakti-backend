@@ -3,6 +3,7 @@ Production Community Routes (PostgreSQL + SQLAlchemy Async)
 Handles Cities, Paginated Feed, Posts, Likes, Comments, Saves, Reposts,
 Media Uploads, Jobs, Events, Trusted Places, Safety Reporting & Moderation.
 """
+from googleapiclient.model import BaseModel
 import os
 import io
 import uuid
