@@ -70,6 +70,14 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Background Redis initialization warning: {e}")
 
+        # 🛡️ Launch Safety Watchdog Task (T2-5 Silent phone, T2-6 Late arrival)
+        try:
+            from app.services.watchdog_service import run_watchdog_loop
+            watchdog_task = asyncio.create_task(run_watchdog_loop(interval_seconds=90))
+            bg_tasks.append(watchdog_task)
+        except Exception as e:
+            logger.warning(f"Failed to start safety watchdog task: {e}")
+
         # 🕒 24-Hour Post Expiry Background Worker (Purges expired posts every 15 mins)
         try:
             from app.routes.community import _cleanup_expired_posts
