@@ -15,7 +15,7 @@ import json
 import logging
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, and_, or_, not_, desc, func
+from sqlalchemy import select, update, delete, and_, or_, not_, desc, func, case
 import re
 
 from app.database import get_db
@@ -475,7 +475,12 @@ async def search_users(
         if exclude_conds:
             conditions.append(not_(or_(*exclude_conds)))
 
-        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(40)
+        stmt = select(User).where(and_(*conditions)).order_by(
+            case((func.lower(User.username) == search_term.lower(), 1), else_=2),
+            case((func.lower(User.username).startswith(search_term.lower()), 1), else_=2),
+            desc(User.last_login_at).nulls_last(),
+            desc(User.created_at).nulls_last()
+        ).limit(40)
 
         res = await db.execute(stmt)
         users = res.scalars().all()
