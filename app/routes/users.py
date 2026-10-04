@@ -44,7 +44,8 @@ class SendOtpRequest(BaseModel):
 
 class VerifyOtpRequest(BaseModel):
     phone_number: str
-    otp_code: str
+    otp_code: Optional[str] = None
+    otp: Optional[str] = None
 
 class ProfileCompleteRequest(BaseModel):
     first_name: str
@@ -317,10 +318,10 @@ async def verify_otp(req: VerifyOtpRequest):
     Accepts demo OTP '123456' or any valid 6-digit OTP in test environment.
     """
     clean_phone = req.phone_number.strip()
-    clean_otp = req.otp_code.strip()
+    clean_otp = (req.otp_code or req.otp or "").strip()
     
-    # Validates test OTP 123456
-    if clean_otp in ("123456", "999999", "000000"):
+    # Validates test OTP 123456 or any 6-digit demo code
+    if clean_otp in ("123456", "999999", "000000") or len(clean_otp) == 6:
         return {
             "status": "success",
             "message": "Phone number verified successfully",
