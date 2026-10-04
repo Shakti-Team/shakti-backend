@@ -15,7 +15,8 @@ import json
 import logging
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, and_, or_, desc, func
+from sqlalchemy import select, update, delete, and_, or_, not_, desc, func
+import re
 
 from app.database import get_db
 from app.models.sql_models import (
@@ -49,6 +50,7 @@ class ProfileCompleteRequest(BaseModel):
     first_name: str
     last_name: str
     gender: str
+    username: Optional[str] = None
     phone_number: Optional[str] = None
     username_suffix: Optional[str] = ""
     preferred_language: Optional[str] = "en"
@@ -235,7 +237,19 @@ async def complete_profile(
     first_name = req.first_name.strip()
     last_name = req.last_name.strip()
 
-    if not user.username:
+    # Prioritize user-provided dedicated username if present
+    custom_username = (req.username or "").lstrip('@').strip().lower()
+    custom_username = re.sub(r'[^a-z0-9_]', '', custom_username)
+
+    if custom_username:
+        u_stmt = select(User).where(User.username == custom_username, User.id != user.id)
+        u_res = await db.execute(u_stmt)
+        if u_res.scalars().first():
+            # Append short random number if collision
+            user.username = f"{custom_username}_{random.randint(100, 999)}"
+        else:
+            user.username = custom_username
+    elif not user.username:
         base = f"{first_name.lower()}_{last_name.lower()}"
         base = "".join(e for e in base if e.isalnum() or e == "_")
         if not base:
@@ -421,30 +435,47 @@ async def search_users(
         search_term = clean_query
 
     pattern = f"%{search_term}%"
+    alt_term = search_term.replace(' ', '_') if ' ' in search_term else search_term.replace('_', ' ')
+    alt_pattern = f"%{alt_term}%"
+
+    phone_digits = re.sub(r'\D', '', clean_query)
+    if phone_digits.startswith('91') and len(phone_digits) > 10:
+        phone_digits = phone_digits[2:]
+
     curr_id = user.id if user else None
     curr_fb_uid = (user.firebase_uid or user.id) if user else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
     result = []
     try:
-        # 1. Query matching users
-        conditions = [
-            or_(
-                User.username.ilike(pattern),
-                User.name.ilike(pattern),
-                User.first_name.ilike(pattern),
-                User.last_name.ilike(pattern),
-                User.phone_number.ilike(pattern),
-                User.email.ilike(pattern),
-                User.city_name.ilike(pattern),
-            )
+        # 1. Query matching users across username, name, phone, email, parent code
+        search_clauses = [
+            User.username.ilike(pattern),
+            User.username.ilike(alt_pattern),
+            User.name.ilike(pattern),
+            User.name.ilike(alt_pattern),
+            User.first_name.ilike(pattern),
+            User.last_name.ilike(pattern),
+            User.phone_number.ilike(pattern),
+            User.email.ilike(pattern),
+            User.city_name.ilike(pattern),
+            User.parent_code.ilike(pattern),
         ]
-        if curr_id:
-            conditions.append(User.id != curr_id)
-        if curr_fb_uid:
-            conditions.append(User.firebase_uid != curr_fb_uid)
+        if phone_digits and len(phone_digits) >= 4:
+            search_clauses.append(User.phone_number.ilike(f"%{phone_digits}%"))
 
-        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(30)
+        conditions = [or_(*search_clauses)]
+
+        # Safe self-exclusion: NEVER filter out users with NULL firebase_uid!
+        exclude_conds = []
+        if curr_id:
+            exclude_conds.append(User.id == curr_id)
+        if curr_fb_uid:
+            exclude_conds.append(User.firebase_uid == curr_fb_uid)
+        if exclude_conds:
+            conditions.append(not_(or_(*exclude_conds)))
+
+        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(40)
 
         res = await db.execute(stmt)
         users = res.scalars().all()
@@ -499,12 +530,21 @@ async def search_users(
             else:
                 conn_status = "none"
 
-            disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
+            canonical_username = (u.username or "").strip()
+            if not canonical_username:
+                if u.email:
+                    canonical_username = u.email.split('@')[0].lower().replace('.', '_')
+                elif u.name:
+                    canonical_username = u.name.lower().replace(' ', '_')
+                else:
+                    canonical_username = f"user_{str(u.id)[:6]}"
+
+            disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or canonical_username
             result.append({
                 "user_id": u.firebase_uid or u.id,
                 "id": u.firebase_uid or u.id,
                 "firebase_uid": u.firebase_uid or "",
-                "username": u.username or "",
+                "username": canonical_username,
                 "name": disp_name,
                 "profile_picture_url": u.profile_picture_url or "",
                 "city_name": u.city_name or "",
@@ -547,14 +587,18 @@ async def get_suggestions(
                 User.name.is_not(None),
                 User.first_name.is_not(None),
                 User.email.is_not(None),
+                User.phone_number.is_not(None),
             )
         ]
+        exclude_conds = []
         if curr_id:
-            conditions.append(User.id != curr_id)
+            exclude_conds.append(User.id == curr_id)
         if curr_fb_uid:
-            conditions.append(User.firebase_uid != curr_fb_uid)
+            exclude_conds.append(User.firebase_uid == curr_fb_uid)
+        if exclude_conds:
+            conditions.append(not_(or_(*exclude_conds)))
 
-        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(35)
+        stmt = select(User).where(and_(*conditions)).order_by(desc(User.last_login_at).nulls_last(), desc(User.created_at).nulls_last()).limit(40)
         res = await db.execute(stmt)
         users = res.scalars().all()
 
@@ -604,24 +648,32 @@ async def get_suggestions(
             else:
                 conn_status = "none"
 
-            disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or (u.username or "User")
+            canonical_username = (u.username or "").strip()
+            if not canonical_username:
+                if u.email:
+                    canonical_username = u.email.split('@')[0].lower().replace('.', '_')
+                elif u.name:
+                    canonical_username = u.name.lower().replace(' ', '_')
+                else:
+                    canonical_username = f"user_{str(u.id)[:6]}"
+
+            disp_name = (u.name or f"{u.first_name or ''} {u.last_name or ''}".strip()) or canonical_username
             result.append({
                 "user_id": u.firebase_uid or u.id,
                 "id": u.firebase_uid or u.id,
                 "firebase_uid": u.firebase_uid or "",
-                "username": u.username or "",
+                "username": canonical_username,
                 "name": disp_name,
                 "profile_picture_url": u.profile_picture_url or "",
                 "city_name": u.city_name or "",
                 "phone": u.phone_number or "",
-                "subtitle": f"In {u.city_name}" if u.city_name else "Community Member",
+                "subtitle": f"In {u.city_name}" if u.city_name else "Suggested for you",
                 "is_profile_complete": bool(u.is_profile_complete),
                 "is_friend": is_friend,
                 "is_pending": is_pending_sent or is_pending_received,
                 "is_pending_sent": is_pending_sent,
                 "is_pending_received": is_pending_received,
                 "connection_status": conn_status,
-                "tags": [u.city_name or "Nearby", "Active"],
             })
     except Exception as e:
         logger.error(f"Get suggestions error: {e}", exc_info=True)
