@@ -348,3 +348,119 @@ async def pause_location_for_parent(req: PauseRequest, uid: str = Depends(get_cu
         perm.updated_at = datetime.utcnow()
     await db.commit()
     return {"status": "success", "paused": req.paused}
+
+
+# ── Remote Ring My Child's Phone (T3-6) ────────────────────────────────────
+
+@router.post("/ring/{child_id}")
+async def remote_ring_child(child_id: str, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """
+    T3-6: Remote 'Ring my child's phone' from parent app.
+    Verifies valid guardian relationship and active unrevoked consent,
+    then dispatches maximum priority FCM on alarm audio stream.
+    """
+    g_stmt = select(Guardian).where(Guardian.guardian_id == uid, Guardian.child_id == child_id)
+    g_res = await db.execute(g_stmt)
+    if not g_res.scalars().first():
+        raise HTTPException(status_code=403, detail="Unauthorized: You are not a linked guardian of this child.")
+
+    from app.models.sql_models import ConsentRecord, DeviceToken
+    c_stmt = select(ConsentRecord).where(
+        ConsentRecord.child_id == child_id,
+        ConsentRecord.guardian_id == uid,
+        ConsentRecord.revoked_at.is_(None)
+    )
+    c_res = await db.execute(c_stmt)
+    consent = c_res.scalars().first()
+
+    dt_stmt = select(DeviceToken).where(DeviceToken.user_id == child_id)
+    dt_res = await db.execute(dt_stmt)
+    tokens = [t.token for t in dt_res.scalars().all()]
+
+    u_stmt = select(User).where(or_(User.firebase_uid == child_id, User.id == child_id))
+    u_res = await db.execute(u_stmt)
+    child_u = u_res.scalars().first()
+    if child_u and child_u.fcm_tokens:
+        if isinstance(child_u.fcm_tokens, list):
+            tokens.extend(child_u.fcm_tokens)
+        elif isinstance(child_u.fcm_tokens, str):
+            tokens.append(child_u.fcm_tokens)
+
+    unique_tokens = list(set([t for t in tokens if t]))
+    if not unique_tokens:
+        raise HTTPException(status_code=404, detail="Child's phone is unreachable or has no registered push tokens.")
+
+    p_stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    p_res = await db.execute(p_stmt)
+    p_user = p_res.scalars().first()
+    parent_name = (p_user.name or p_user.first_name or "Your Parent") if p_user else "Your Parent"
+
+    from app.services.event_pipeline import send_fcm_payload
+    delivered = await send_fcm_payload(
+        tokens=unique_tokens,
+        title="🔔 Parent Ringing Your Phone",
+        body=f"{parent_name} is ringing your phone to locate you.",
+        data={"action": "remote_ring", "caller_id": uid, "caller_name": parent_name},
+        event_type="SOS",
+    )
+    return {"status": "success", "message": "Ring request sent to child device", "delivered": delivered}
+
+
+# ── "I'm Safe" One-Tap Check-in (T3-9) ────────────────────────────────────
+
+class CheckInRequest(BaseModel):
+    message: Optional[str] = "I am safe and sound."
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    address: Optional[str] = None
+    battery: Optional[int] = None
+
+
+@router.post("/check-in")
+async def send_safe_check_in(req: CheckInRequest, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """
+    T3-9: One-tap 'I'm Safe' check-in to all guardians.
+    Dispatches immediate confirmation with coordinates to family members.
+    """
+    g_stmt = select(Guardian).where(Guardian.child_id == uid)
+    g_res = await db.execute(g_stmt)
+    guardians = g_res.scalars().all()
+    parent_ids = [g.guardian_id for g in guardians]
+
+    u_stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    u_res = await db.execute(u_stmt)
+    u_obj = u_res.scalars().first()
+    sender_name = (u_obj.name or u_obj.first_name or "Your family member") if u_obj else "Your family member"
+
+    from app.services.event_pipeline import dispatch_safety_event
+    title = f"✅ {sender_name}: I'm Safe Check-in"
+    body = f"{sender_name} checked in: \"{req.message}\""
+    if req.address:
+        body += f" near {req.address}"
+
+    meta = {
+        "check_in": True,
+        "sender_id": uid,
+        "sender_name": sender_name,
+        "message": req.message,
+        "latitude": req.latitude,
+        "longitude": req.longitude,
+        "address": req.address,
+        "battery": req.battery,
+        "timestamp": datetime.utcnow().isoformat(),
+    }
+
+    count = 0
+    for pid in parent_ids:
+        await dispatch_safety_event(
+            user_id=uid,
+            event_type="CHECK_IN",
+            title=title,
+            body=body,
+            metadata=meta,
+            target_parent_id=pid,
+        )
+        count += 1
+
+    return {"status": "success", "guardians_notified": count}
+

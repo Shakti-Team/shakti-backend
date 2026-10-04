@@ -551,29 +551,103 @@ async def check_active_trip(child_id: str, lat: float, lng: float, speed: Option
                         trip.deviation_state = dev_state
                         await session.commit()
 
+        # ── Unusual halt / stoppage detection (> 4 min / 240s) (T3-5) ──────────
+        speed_mps = speed if speed is not None else 0.0
+        now_dt = datetime.utcnow()
+        dev_state = dict(trip.deviation_state or {})
+        if speed_mps < 0.6:  # stationary
+            halt_started = dev_state.get("halt_started_at")
+            if not halt_started:
+                dev_state["halt_started_at"] = now_dt.isoformat()
+                trip.deviation_state = dev_state
+                await session.commit()
+            else:
+                try:
+                    halt_dt = datetime.fromisoformat(halt_started)
+                    halt_seconds = (now_dt - halt_dt).total_seconds()
+                    if halt_seconds >= 240 and not dev_state.get("halt_notified"):  # > 4 min
+                        dev_state["halt_notified"] = True
+                        trip.deviation_state = dev_state
+                        await session.commit()
+
+                        # 1. Alert parent via event pipeline
+                        await notify_parent(
+                            parent_id, child_id, "unusual_stop",
+                            f"⚠️ Unusual halt detected: {child_name}",
+                            f"{child_name} has remained stopped for > 4 minutes along journey route.",
+                            {"trip_id": trip_id, "halt_seconds": int(halt_seconds), "lat": lat, "lng": lng}
+                        )
+
+                        # 2. Prompt rider with safety check
+                        try:
+                            from app.services.realtime_service import realtime_service
+                            await realtime_service.send_personal_message(child_id, {
+                                "type": "safety_check_prompt",
+                                "title": "Are you safe?",
+                                "body": "Your cab/vehicle has been stopped for over 4 minutes. Please tap to confirm you are safe.",
+                                "trip_id": trip_id,
+                            })
+                        except Exception as ws_err:
+                            logger.debug(f"Safety check prompt fallback: {ws_err}")
+                except Exception as e:
+                    logger.debug(f"Halt timestamp parse error: {e}")
+        else:
+            # Moving again: reset halt state
+            if dev_state.get("halt_started_at"):
+                dev_state.pop("halt_started_at", None)
+                dev_state.pop("halt_notified", None)
+                trip.deviation_state = dev_state
+                await session.commit()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Battery monitoring
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def check_battery(child_id: str, battery: int):
+async def check_battery(
+    child_id: str,
+    battery: int,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    address: Optional[str] = None,
+    **kwargs: Any,
+):
     """Send low/critical battery alerts to all parents of this child."""
     if battery < 0:
         return
 
     async with get_db_context() as session:
-        loc_stmt = select(LiveLocation).where(LiveLocation.user_id == child_id)
-        loc_res = await session.execute(loc_stmt)
-        loc = loc_res.scalars().first()
+        loc_lat = lat
+        loc_lng = lng
+        loc_addr = address
+
+        if loc_lat is None or loc_lng is None:
+            loc_stmt = select(LiveLocation).where(LiveLocation.user_id == child_id)
+            loc_res = await session.execute(loc_stmt)
+            loc = loc_res.scalars().first()
+            if loc:
+                loc_lat = loc.latitude
+                loc_lng = loc.longitude
+                loc_addr = loc_addr or loc.address_short
 
         guardians_stmt = select(Guardian).where(Guardian.child_id == child_id)
         guardians_res = await session.execute(guardians_stmt)
         guardians = guardians_res.scalars().all()
+        if not guardians:
+            return
 
-        user_stmt = select(User).where(User.firebase_uid == child_id)
+        user_stmt = select(User).where(or_(User.firebase_uid == child_id, User.id == child_id))
         user_res = await session.execute(user_stmt)
         child_user = user_res.scalars().first()
-        child_name = child_user.name if child_user and child_user.name else "Your child"
+        child_name = (child_user.name or child_user.first_name) if child_user else "Your child"
+
+        alert_data = {
+            "battery": battery,
+            "child_id": child_id,
+            "latitude": loc_lat,
+            "longitude": loc_lng,
+            "address": loc_addr,
+        }
 
         if battery <= 10:
             for g in guardians:
@@ -581,7 +655,7 @@ async def check_battery(child_id: str, battery: int):
                     g.guardian_id, child_id, "battery_critical",
                     f"Critical: {child_name}'s battery is low",
                     f"Critical: {child_name}'s phone battery is at {battery}%. Live location may become unavailable soon.",
-                    {"battery": battery},
+                    alert_data,
                 )
         elif battery <= 20:
             for g in guardians:
@@ -589,7 +663,7 @@ async def check_battery(child_id: str, battery: int):
                     g.guardian_id, child_id, "battery_low",
                     f"{child_name}'s battery is low",
                     f"{child_name}'s phone battery is low ({battery}%). Their location sharing may stop soon.",
-                    {"battery": battery},
+                    alert_data,
                 )
 
 
