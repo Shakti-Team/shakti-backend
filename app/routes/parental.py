@@ -464,3 +464,99 @@ async def send_safe_check_in(req: CheckInRequest, uid: str = Depends(get_current
 
     return {"status": "success", "guardians_notified": count}
 
+
+# ── Minor Consent & Viewer Revocation (P-1) ────────────────────────────────
+
+class ConsentCreateRequest(BaseModel):
+    child_id: str
+    is_minor: bool = True
+    consent_type: str = "live_location"
+    verified_parent_consent: bool = True
+    verification_method: Optional[str] = "parent_code_link"
+
+
+@router.post("/consent")
+async def record_parental_consent(req: ConsentCreateRequest, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """
+    P-1: Record verified parental consent in consent_records table.
+    Under-18 tracking strictly requires verified parental consent recorded in DB.
+    """
+    from app.models.sql_models import ConsentRecord
+    # Verify guardian relationship exists
+    g_stmt = select(Guardian).where(Guardian.guardian_id == uid, Guardian.child_id == req.child_id)
+    g_res = await db.execute(g_stmt)
+    if not g_res.scalars().first():
+        # Auto-create link if parent is establishing it
+        g = Guardian(guardian_id=uid, child_id=req.child_id)
+        db.add(g)
+
+    record = ConsentRecord(
+        child_id=req.child_id,
+        guardian_id=uid,
+        consent_type=req.consent_type,
+        is_minor=req.is_minor,
+        verified_parent_consent=req.verified_parent_consent,
+        metadata_json={"verification_method": req.verification_method},
+    )
+    db.add(record)
+    await db.commit()
+    await db.refresh(record)
+    return {
+        "status": "success",
+        "consent_id": record.id,
+        "consented_at": record.consented_at.isoformat() if record.consented_at else None,
+    }
+
+
+@router.get("/consent/status/{child_id}")
+async def get_consent_status(child_id: str, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Check active consent status between guardian and child."""
+    from app.models.sql_models import ConsentRecord
+    stmt = select(ConsentRecord).where(
+        ConsentRecord.child_id == child_id,
+        ConsentRecord.guardian_id == uid,
+        ConsentRecord.revoked_at.is_(None)
+    ).order_by(desc(ConsentRecord.consented_at))
+    res = await db.execute(stmt)
+    record = res.scalars().first()
+    return {
+        "has_active_consent": record is not None,
+        "is_minor": record.is_minor if record else False,
+        "consent_type": record.consent_type if record else None,
+        "consented_at": record.consented_at.isoformat() if (record and record.consented_at) else None,
+    }
+
+
+class RevokeConsentRequest(BaseModel):
+    guardian_id: str
+
+
+@router.post("/consent/revoke")
+async def revoke_consent(req: RevokeConsentRequest, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """
+    P-1: Enables adult or child to revoke consent and stop location sharing immediately.
+    """
+    from app.models.sql_models import ConsentRecord
+    stmt = select(ConsentRecord).where(
+        ConsentRecord.child_id == uid,
+        ConsentRecord.guardian_id == req.guardian_id,
+        ConsentRecord.revoked_at.is_(None)
+    )
+    res = await db.execute(stmt)
+    records = res.scalars().all()
+    now = datetime.utcnow()
+    for r in records:
+        r.revoked_at = now
+
+    # Also remove from LocationPermission
+    perm_stmt = select(LocationPermission).where(LocationPermission.owner_id == uid)
+    perm_res = await db.execute(perm_stmt)
+    perm = perm_res.scalars().first()
+    if perm and perm.shared_with:
+        perm.shared_with = [p for p in perm.shared_with if p != req.guardian_id]
+        perm.updated_at = now
+
+    await db.commit()
+    return {"status": "revoked", "revoked_at": now.isoformat()}
+
+

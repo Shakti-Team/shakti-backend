@@ -1564,3 +1564,64 @@ async def create_banner_campaign(
         "promo": promo.to_dict(),
     }
 
+
+# ── 15. Community Safety Map Unsafe Spot Reports (U-4) ──
+
+class UnsafeSpotReport(BaseModel):
+    title: str
+    description: str
+    latitude: float
+    longitude: float
+    category: Optional[str] = "poor_lighting"  # poor_lighting, harassment, isolated, other
+
+
+@router.post("/unsafe-spots", status_code=status.HTTP_201_CREATED)
+async def report_unsafe_spot(
+    payload: UnsafeSpotReport,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    U-4: Community Safety Map report.
+    Allows users to report poorly lit, isolated, or unsafe spots with moderation flag.
+    """
+    from app.services.content_moderation_service import content_moderation_service
+    mod_result = await content_moderation_service.check_content(
+        f"{payload.title} {payload.description}"
+    )
+
+    is_flagged = bool(mod_result.get("is_abusive") or mod_result.get("flagged"))
+
+    post = CommunityPost(
+        user_id=user_id,
+        category="Safety Alerts",
+        content=f"⚠️ [Community Unsafe Spot: {payload.category}]\n{payload.title}\n{payload.description}",
+        location=f"{payload.latitude:.4f}, {payload.longitude:.4f}",
+        is_verified=not is_flagged,
+    )
+    db.add(post)
+    await db.commit()
+    await db.refresh(post)
+    return {
+        "status": "success",
+        "post_id": post.id,
+        "moderation_status": "flagged_for_review" if is_flagged else "published",
+    }
+
+
+@router.get("/unsafe-spots")
+async def get_unsafe_spots(
+    lat: Optional[float] = Query(None),
+    lng: Optional[float] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetches recent community safety alerts and unsafe spots for map display."""
+    stmt = select(CommunityPost).where(
+        CommunityPost.category == "Safety Alerts",
+        CommunityPost.status == "active"
+    ).order_by(desc(CommunityPost.created_at)).limit(25)
+    res = await db.execute(stmt)
+    posts = [p.to_dict() for p in res.scalars().all()]
+    return {"status": "success", "spots": posts}
+
+

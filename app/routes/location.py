@@ -177,6 +177,24 @@ async def get_history(target_id: str, date: Optional[str] = Query(None, descript
         raise HTTPException(status_code=403, detail=str(e))
 
 
+@router.delete("/history")
+async def delete_user_location_history(uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """
+    P-2 / DPDP Act Compliance: Right to Erasure.
+    Enables user to permanently delete their own recorded location history and high-res points.
+    """
+    from app.models.sql_models import LocationHistory, LocationPoint
+    del_hist = delete(LocationHistory).where(LocationHistory.user_id == uid)
+    del_pts = delete(LocationPoint).where(LocationPoint.user_id == uid)
+    await db.execute(del_hist)
+    await db.execute(del_pts)
+    await db.commit()
+    return {
+        "status": "success",
+        "message": "All location history deleted successfully in compliance with privacy retention policies."
+    }
+
+
 class ShareLocationRequest(BaseModel):
     friend_ids: List[str]
 
