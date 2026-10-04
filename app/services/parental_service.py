@@ -416,98 +416,70 @@ async def notify_parent(parent_id: str, child_id: str, event_type: str, title: s
 # Geofence state machine
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def check_geofences(child_id: str, lat: float, lng: float):
+async def check_geofences(child_id: str, lat: float, lng: float, accuracy: Optional[float] = None):
     """
-    Evaluate all geofences for child_id. Detect enter/exit transitions
-    using a debounce mechanism (2 consecutive updates required).
+    Evaluate all geofences and zones for child_id using strict boundary hysteresis (T1-6, T2-3):
+    - INSIDE only if distance + accuracy <= radius
+    - OUTSIDE only if distance - accuracy >= radius
+    - Ambiguous fixes ignored
+    - 2 consecutive confident readings required
+    - Initial UNKNOWN -> state transition suppressed from alerting
     """
-    async with get_db_context() as session:
-        stmt = select(Geofence).where(Geofence.child_user_id == child_id)
-        res = await session.execute(stmt)
-        geofences = res.scalars().all()
+    try:
+        from app.services.geofence_engine import evaluate_geofences_for_user
+        async with get_db_context() as session:
+            events = await evaluate_geofences_for_user(session, child_id, lat, lng, accuracy)
+            await session.commit()
 
-        for geo in geofences:
-            geo_id = geo.id
-            dist = _haversine_meters(lat, lng, geo.latitude, geo.longitude)
-            is_inside = dist <= (geo.radius_meters or 100.0)
+            for ev in events:
+                parent_id = ev.get("parent_id")
+                if not parent_id:
+                    g_stmt = select(Guardian).where(Guardian.child_id == child_id)
+                    g_res = await session.execute(g_stmt)
+                    guardians = g_res.scalars().all()
+                    parent_ids = [g.guardian_id for g in guardians]
+                else:
+                    parent_ids = [parent_id]
 
-            # Load persisted state
-            state_stmt = select(GeofenceState).where(
-                GeofenceState.geofence_id == geo_id,
-                GeofenceState.child_user_id == child_id
-            )
-            state_res = await session.execute(state_stmt)
-            state_doc = state_res.scalars().first()
+                zone_name = ev.get("zone_name", "Safe Zone")
+                ev_type = ev.get("event_type")
+                category = ev.get("category", "safe")
 
-            if not state_doc:
-                state_doc = GeofenceState(
-                    geofence_id=geo_id,
-                    child_user_id=child_id,
-                    is_inside=is_inside,
-                    last_status_change=datetime.utcnow()
-                )
-                session.add(state_doc)
-                await session.commit()
-                continue
+                u_stmt = select(User).where(or_(User.firebase_uid == child_id, User.id == child_id))
+                u_res = await session.execute(u_stmt)
+                child_u = u_res.scalars().first()
+                child_name = (child_u.name or child_u.first_name or "Your child") if child_u else "Your child"
 
-            prev_inside = state_doc.is_inside
-            if prev_inside != is_inside:
-                state_doc.is_inside = is_inside
-                state_doc.last_status_change = datetime.utcnow()
-                await session.commit()
-
-                event_type = "enter" if is_inside else "exit"
-                geo_name = geo.name or "Safe Zone"
-
-                ev = GeofenceEvent(
-                    geofence_id=geo_id,
-                    child_user_id=child_id,
-                    zone_name=geo_name,
-                    event_type=event_type,
-                    latitude=lat,
-                    longitude=lng,
-                )
-                session.add(ev)
-                await session.commit()
-
-                parent_id = geo.parent_user_id
-                if parent_id:
-                    user_stmt = select(User).where(User.firebase_uid == child_id)
-                    user_res = await session.execute(user_stmt)
-                    child_user = user_res.scalars().first()
-                    child_name = child_user.name if child_user and child_user.name else "Your child"
-
-                    zone_type = geo.zone_type or "safe"
-                    if zone_type == "restricted":
-                        if event_type == "enter" and geo.notify_on_enter:
-                            await notify_parent(
-                                parent_id, child_id, "danger_zone",
-                                "⚠️ DANGER: Entered Restricted Area",
-                                f"⚠️ ALERT: {child_name} has entered restricted/danger zone '{geo_name}'. Please check on them immediately!",
-                                {"geofence_id": geo_id, "geofence_name": geo_name, "zone_type": "restricted"},
-                            )
-                        elif event_type == "exit" and geo.notify_on_exit:
-                            await notify_parent(
-                                parent_id, child_id, "safe_exit",
-                                "Left Restricted Area",
-                                f"{child_name} has left restricted zone '{geo_name}'.",
-                                {"geofence_id": geo_id, "geofence_name": geo_name, "zone_type": "restricted"},
-                            )
+                if ev_type == "ZONE_ENTER":
+                    if category == "danger":
+                        title = "⚠️ DANGER: Entered Restricted Area"
+                        body = f"⚠️ ALERT: {child_name} has entered restricted/danger zone '{zone_name}'. Please check on them immediately!"
+                        alert_type = "danger_zone"
                     else:
-                        if event_type == "enter" and geo.notify_on_enter:
-                            await notify_parent(
-                                parent_id, child_id, "geofence_enter",
-                                f"Arrived at {geo_name}",
-                                f"{child_name} has arrived at {geo_name}.",
-                                {"geofence_id": geo_id, "geofence_name": geo_name},
-                            )
-                        elif event_type == "exit" and geo.notify_on_exit:
-                            await notify_parent(
-                                parent_id, child_id, "geofence_exit",
-                                f"Left {geo_name}",
-                                f"{child_name} has left {geo_name}.",
-                                {"geofence_id": geo_id, "geofence_name": geo_name},
-                            )
+                        title = f"Arrived at {zone_name}"
+                        body = f"{child_name} has safely reached {zone_name}."
+                        alert_type = "geofence_enter"
+                else:
+                    if category == "danger":
+                        title = "Left Restricted Area"
+                        body = f"{child_name} has left restricted zone '{zone_name}'."
+                        alert_type = "safe_exit"
+                    else:
+                        title = f"Left {zone_name}"
+                        body = f"{child_name} has left {zone_name}."
+                        alert_type = "geofence_exit"
+
+                for pid in parent_ids:
+                    await notify_parent(
+                        parent_id=pid,
+                        child_id=child_id,
+                        event_type=alert_type,
+                        title=title,
+                        body=body,
+                        data=ev
+                    )
+    except Exception as e:
+        logger.warning(f"Error checking geofences for {child_id}: {e}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

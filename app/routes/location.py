@@ -23,7 +23,9 @@ from app.models.sql_models import (
     Geofence,
     GeofenceState,
     LiveLocation,
-    LocationPermission
+    LocationPermission,
+    Zone,
+    ZoneState
 )
 
 logger = logging.getLogger(__name__)
@@ -341,8 +343,22 @@ async def create_geofence(req: GeofenceCreate, uid: str = Depends(get_current_us
         notify_on_exit=req.notify_on_exit,
     )
     db.add(geo)
+    
+    # Mirror into zones table for hysteresis engine
+    zone = Zone(
+        user_id=req.child_user_id,
+        created_by=uid,
+        name=req.name,
+        category="danger" if req.zone_type == "restricted" else "safe",
+        latitude=req.latitude,
+        longitude=req.longitude,
+        radius_meters=req.radius_meters,
+        notify_on_enter=req.notify_on_enter,
+        notify_on_exit=req.notify_on_exit,
+    )
+    db.add(zone)
     await db.commit()
-    return {"status": "success", "geofence_id": geo.id, "id": geo.id}
+    return {"status": "success", "geofence_id": geo.id, "id": geo.id, "zone_id": zone.id}
 
 
 @router.get("/geofences")
@@ -395,3 +411,139 @@ async def delete_geofence(geofence_id: str, uid: str = Depends(get_current_user)
     await db.delete(geo)
     await db.commit()
     return {"status": "success"}
+
+
+# ── Safety Core Zones CRUD (T1-6, T2-3) ──────────────────────────────────
+
+class ZoneCreate(BaseModel):
+    user_id: Optional[str] = None
+    child_user_id: Optional[str] = None
+    name: str
+    category: Optional[str] = "safe" # safe, school, coaching, danger
+    latitude: float
+    longitude: float
+    radius_meters: Optional[float] = 100.0
+    notify_on_enter: Optional[bool] = True
+    notify_on_exit: Optional[bool] = True
+
+
+class ZoneUpdate(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    radius_meters: Optional[float] = None
+    notify_on_enter: Optional[bool] = None
+    notify_on_exit: Optional[bool] = None
+
+
+@router.post("/zones")
+async def create_zone(req: ZoneCreate, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    target_user_id = req.user_id or req.child_user_id or uid
+    zone = Zone(
+        user_id=target_user_id,
+        created_by=uid,
+        name=req.name,
+        category=req.category or "safe",
+        latitude=req.latitude,
+        longitude=req.longitude,
+        radius_meters=req.radius_meters or 100.0,
+        notify_on_enter=req.notify_on_enter if req.notify_on_enter is not None else True,
+        notify_on_exit=req.notify_on_exit if req.notify_on_exit is not None else True,
+    )
+    db.add(zone)
+    await db.commit()
+    await db.refresh(zone)
+    return {
+        "status": "success",
+        "zone": {
+            "id": zone.id,
+            "user_id": zone.user_id,
+            "name": zone.name,
+            "category": zone.category,
+            "latitude": zone.latitude,
+            "longitude": zone.longitude,
+            "radius_meters": zone.radius_meters,
+            "notify_on_enter": zone.notify_on_enter,
+            "notify_on_exit": zone.notify_on_exit,
+            "created_at": zone.created_at.isoformat() if zone.created_at else None,
+        }
+    }
+
+
+@router.get("/zones")
+async def get_zones(child_id: Optional[str] = None, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    target_user_id = child_id or uid
+    stmt = select(Zone).where(
+        or_(
+            Zone.user_id == target_user_id,
+            Zone.created_by == uid
+        )
+    )
+    res = await db.execute(stmt)
+    zones = res.scalars().all()
+    return [
+        {
+            "id": z.id,
+            "user_id": z.user_id,
+            "created_by": z.created_by,
+            "name": z.name,
+            "category": z.category,
+            "latitude": z.latitude,
+            "longitude": z.longitude,
+            "radius_meters": z.radius_meters,
+            "notify_on_enter": z.notify_on_enter,
+            "notify_on_exit": z.notify_on_exit,
+            "created_at": z.created_at.isoformat() if z.created_at else None,
+        }
+        for z in zones
+    ]
+
+
+@router.put("/zones/{zone_id}")
+async def update_zone(zone_id: str, req: ZoneUpdate, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(Zone).where(
+        Zone.id == zone_id,
+        or_(Zone.created_by == uid, Zone.user_id == uid)
+    )
+    res = await db.execute(stmt)
+    zone = res.scalars().first()
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zone not found or unauthorized")
+
+    if req.name is not None:
+        zone.name = req.name
+    if req.category is not None:
+        zone.category = req.category
+    if req.latitude is not None:
+        zone.latitude = req.latitude
+    if req.longitude is not None:
+        zone.longitude = req.longitude
+    if req.radius_meters is not None:
+        zone.radius_meters = req.radius_meters
+    if req.notify_on_enter is not None:
+        zone.notify_on_enter = req.notify_on_enter
+    if req.notify_on_exit is not None:
+        zone.notify_on_exit = req.notify_on_exit
+
+    await db.commit()
+    return {"status": "success", "zone_id": zone.id}
+
+
+@router.delete("/zones/{zone_id}")
+async def delete_zone(zone_id: str, uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    stmt = select(Zone).where(
+        Zone.id == zone_id,
+        or_(Zone.created_by == uid, Zone.user_id == uid)
+    )
+    res = await db.execute(stmt)
+    zone = res.scalars().first()
+    if not zone:
+        raise HTTPException(status_code=404, detail="Zone not found or unauthorized")
+
+    del_states = delete(ZoneState).where(ZoneState.zone_id == zone_id)
+    await db.execute(del_states)
+    await db.delete(zone)
+    await db.commit()
+    return {"status": "success", "zone_id": zone_id}
+
