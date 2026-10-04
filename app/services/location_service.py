@@ -20,10 +20,17 @@ from app.models.sql_models import (
     Connection,
     LiveLocation,
     LocationHistory,
-    LocationPermission
+    LocationPermission,
+    LocationPoint,
+    Zone,
+    ZoneState,
+    ConsentRecord,
+    EventLog
 )
+from app.services.geocoding_service import geocoding_service
 
 logger = logging.getLogger(__name__)
+
 
 
 def _haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -100,6 +107,21 @@ class LocationService:
             mins = max(1, int(diff // 60))
             return "offline", False, f"⚪ Offline — Last seen {mins}m ago"
 
+    async def _resolve_place_label(self, child_id: str, lat: float, lng: float) -> Optional[str]:
+        """Matches current location against child's configured Safe/Restricted zones."""
+        try:
+            async with get_db_context() as session:
+                stmt = select(Zone).where(Zone.child_user_id == child_id)
+                res = await session.execute(stmt)
+                zones = res.scalars().all()
+                for z in zones:
+                    dist = _haversine_distance_meters(lat, lng, z.latitude, z.longitude)
+                    if dist <= (z.radius_meters or 100.0):
+                        return z.place_label or z.name
+        except Exception:
+            pass
+        return None
+
     async def update_live_location(
         self,
         user_id: str,
@@ -110,14 +132,22 @@ class LocationService:
         speed: Optional[float] = None,
         accuracy: Optional[float] = None,
         bearing: Optional[float] = None,
+        heading: Optional[float] = None,
+        network_type: Optional[str] = "unknown",
+        activity: Optional[str] = "unknown",
+        client_ts: Optional[int] = None,
+        address_short: Optional[str] = None,
+        place_label: Optional[str] = None,
         captured_at: Optional[Union[datetime, str]] = None,
         status: Optional[str] = "live",
         sequence: Optional[int] = 0,
-        tracking_session_id: Optional[str] = None
+        tracking_session_id: Optional[str] = None,
+        is_mock: Optional[bool] = False,
     ) -> Dict[str, Any]:
         """
-        Authoritative entry point for live GPS samples.
+        Authoritative entry point for live GPS samples (T1-1, T1-4, T4-3).
         Validates timestamps, monotonic sequence, and GPS plausibility.
+        Enriches with server-side reverse geocoding & place labels.
         Updates in-memory/Redis state for 0-latency live streaming,
         then asynchronously persists to durable storage.
         """
@@ -125,6 +155,9 @@ class LocationService:
         captured_dt = _parse_utc_datetime(captured_at)
         expires_at = server_received_at + timedelta(minutes=expires_in_minutes)
         recorded_date = server_received_at.strftime("%Y-%m-%d")
+
+        resolved_heading = float(heading) if heading is not None else (float(bearing) if bearing is not None else 0.0)
+        resolved_client_ts = int(client_ts) if client_ts is not None else int(captured_dt.timestamp() * 1000)
 
         # Resolve canonical user ID & user metadata
         async with get_db_context() as session:
@@ -137,6 +170,10 @@ class LocationService:
 
         # ── 1. Check existing state for Monotonicity & GPS Jump validation ──
         existing_state = await self._get_cached_state(canonical_uid)
+        prev_lat = existing_state.get("latitude") if existing_state else None
+        prev_lng = existing_state.get("longitude") if existing_state else None
+        prev_addr = existing_state.get("address_short") if existing_state else None
+
         if existing_state:
             prev_captured_str = existing_state.get("captured_at")
             if prev_captured_str:
@@ -164,8 +201,6 @@ class LocationService:
                     return existing_state
 
             # GPS Teleportation / Jump validation:
-            prev_lat = existing_state.get("latitude")
-            prev_lng = existing_state.get("longitude")
             if prev_lat is not None and prev_lng is not None and prev_captured_str:
                 prev_captured_dt = _parse_utc_datetime(prev_captured_str)
                 delta_seconds = max(0.5, (captured_dt - prev_captured_dt).total_seconds())
@@ -178,14 +213,26 @@ class LocationService:
                         f"⚠️ GPS Jump rejected for {canonical_uid}: {dist_meters:.1f}m in {delta_seconds:.1f}s "
                         f"({implied_speed_mps:.1f} m/s) with poor accuracy ({accuracy}m)"
                     )
-                    # Don't update live state with wild GPS jump; wait for stable fix
                     return existing_state
+
+        # ── 2. Reverse Geocoding with Geohash Cache & Zone Place Matching (T1-4) ──
+        if not address_short:
+            try:
+                address_short = await geocoding_service.get_address(
+                    lat, lng, prev_lat=prev_lat, prev_lng=prev_lng, prev_address=prev_addr
+                )
+            except Exception as ge:
+                logger.debug(f"Reverse geocode lookup warning: {ge}")
+                address_short = prev_addr or f"Near {lat:.4f}, {lng:.4f}"
+
+        if not place_label:
+            place_label = await self._resolve_place_label(canonical_uid, lat, lng)
 
         from app.services.realtime_service import realtime_service
         is_online = realtime_service.is_user_online(canonical_uid)
         computed_status, is_live, status_text = self._determine_freshness_status(captured_dt, is_online)
 
-        # ── 2. Construct Canonical Location Record ──
+        # ── 3. Construct Canonical Location Record (T1-1) ──
         loc_record = {
             "user_id": canonical_uid,
             "name": name,
@@ -193,13 +240,22 @@ class LocationService:
             "profile_picture_url": profile_pic,
             "latitude": float(lat),
             "longitude": float(lng),
+            "lat": float(lat),
+            "lng": float(lng),
             "battery": int(battery) if battery is not None else 100,
             "speed": float(speed) if speed is not None else 0.0,
             "accuracy": float(accuracy) if accuracy is not None else 0.0,
-            "bearing": float(bearing) if bearing is not None else 0.0,
+            "bearing": resolved_heading,
+            "heading": resolved_heading,
+            "network_type": network_type or "unknown",
+            "activity": activity or "unknown",
+            "client_ts": resolved_client_ts,
+            "address_short": address_short,
+            "place_label": place_label,
             "status": computed_status,
             "sequence": int(sequence) if sequence is not None else 0,
             "tracking_session_id": tracking_session_id,
+            "is_mock": bool(is_mock),
             "captured_at": captured_dt.isoformat(),
             "server_received_at": server_received_at.isoformat(),
             "last_seen_at": server_received_at.isoformat(),
@@ -210,29 +266,34 @@ class LocationService:
             "timestamp": captured_dt.isoformat(),
         }
 
-        # ── 3. Update Redis & Local Memory (Fast In-Memory State) ──
+        # ── 4. Update Redis & Local Memory (Fast In-Memory State) ──
         await self._set_cached_state(canonical_uid, loc_record)
 
-        # ── 4. Asynchronous DB Writes (Non-blocking for real-time responsiveness) ──
+        # ── 5. Asynchronous DB Writes (Non-blocking for real-time responsiveness) ──
         asyncio.create_task(
             self._persist_to_db(
-                canonical_uid, lat, lng, battery, speed, accuracy, bearing,
-                computed_status, sequence, tracking_session_id,
+                canonical_uid, lat, lng, battery, speed, accuracy, resolved_heading,
+                network_type, activity, resolved_client_ts, address_short, place_label,
+                computed_status, sequence, tracking_session_id, is_mock,
                 captured_dt, expires_at, server_received_at, recorded_date
             )
         )
 
-        # ── 5. Parental Geofence, Active Trip & Battery Alerts (Non-blocking) ──
+        # ── 6. Parental Geofence, Active Trip & Battery Alerts (Non-blocking) ──
         from app.services.parental_service import check_geofences, check_active_trip, check_battery
-        asyncio.create_task(check_geofences(canonical_uid, lat, lng))
+        asyncio.create_task(check_geofences(canonical_uid, lat, lng, accuracy))
         asyncio.create_task(check_active_trip(canonical_uid, lat, lng, speed))
         if battery is not None and battery >= 0:
-            asyncio.create_task(check_battery(canonical_uid, battery))
+            asyncio.create_task(check_battery(canonical_uid, battery, lat=lat, lng=lng, address=address_short))
 
-        # ── 6. WebSocket Real-time Broadcast to Authorized Viewers ──
+        # ── 7. Real-time Broadcast to Socket.IO room & WebSocket Receivers ──
         asyncio.create_task(self._broadcast_to_receivers(canonical_uid, loc_record))
 
         return loc_record
+
+    async def get_cached_location(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves active live location from Redis, falling back to local memory."""
+        return await self._get_cached_state(user_id)
 
     async def _get_cached_state(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Retrieves active live location from Redis, falling back to memory."""
@@ -286,10 +347,16 @@ class LocationService:
         battery: int,
         speed: Optional[float],
         accuracy: Optional[float],
-        bearing: Optional[float],
+        heading: Optional[float],
+        network_type: Optional[str],
+        activity: Optional[str],
+        client_ts: Optional[int],
+        address_short: Optional[str],
+        place_label: Optional[str],
         status: str,
         sequence: Optional[int],
         tracking_session_id: Optional[str],
+        is_mock: Optional[bool],
         captured_dt: datetime,
         expires_at: datetime,
         now: datetime,
@@ -297,7 +364,30 @@ class LocationService:
     ):
         try:
             async with get_db_context() as session:
-                # 1. Upsert LiveLocation
+                # 1. Insert into location_points telemetry table (T1-1, T4-3)
+                point_entry = LocationPoint(
+                    user_id=canonical_uid,
+                    lat=lat,
+                    lng=lng,
+                    accuracy=accuracy or 0.0,
+                    speed=speed or 0.0,
+                    heading=heading or 0.0,
+                    battery=battery,
+                    network_type=network_type or "unknown",
+                    activity=activity or "unknown",
+                    client_ts=client_ts or int(captured_dt.timestamp() * 1000),
+                    address_short=address_short,
+                    place_label=place_label,
+                    sequence=sequence or 0,
+                    tracking_session_id=tracking_session_id,
+                    is_mock=bool(is_mock),
+                    server_received_at=now,
+                    recorded_date=recorded_date,
+                    created_at=now
+                )
+                session.add(point_entry)
+
+                # 2. Upsert LiveLocation
                 stmt = select(LiveLocation).where(LiveLocation.user_id == canonical_uid)
                 res = await session.execute(stmt)
                 loc = res.scalars().first()
@@ -307,7 +397,13 @@ class LocationService:
                     loc.battery = battery
                     loc.speed = speed
                     loc.accuracy = accuracy
-                    loc.bearing = bearing
+                    loc.bearing = heading
+                    loc.heading = heading
+                    loc.network_type = network_type
+                    loc.activity = activity
+                    loc.client_ts = client_ts
+                    loc.address_short = address_short
+                    loc.place_label = place_label
                     loc.status = status
                     loc.sequence = sequence or 0
                     loc.tracking_session_id = tracking_session_id
@@ -324,7 +420,13 @@ class LocationService:
                         battery=battery,
                         speed=speed,
                         accuracy=accuracy,
-                        bearing=bearing,
+                        bearing=heading,
+                        heading=heading,
+                        network_type=network_type,
+                        activity=activity,
+                        client_ts=client_ts,
+                        address_short=address_short,
+                        place_label=place_label,
                         status=status,
                         sequence=sequence or 0,
                         tracking_session_id=tracking_session_id,
@@ -336,7 +438,7 @@ class LocationService:
                     )
                     session.add(loc)
 
-                # 2. Add to Location History
+                # 3. Add to Location History
                 history_entry = LocationHistory(
                     user_id=canonical_uid,
                     latitude=lat,
@@ -350,6 +452,91 @@ class LocationService:
                 await session.commit()
         except Exception as e:
             logger.warning(f"DB persist error in location_service: {e}")
+
+    async def ingest_batch_locations(self, user_id: str, points: List[Dict[str, Any]]) -> int:
+        """
+        Batch ingest for SQLite offline queue (T4-3).
+        Validates, sorts points by client_ts ascending, persists all points into location_points and history,
+        and sets latest point as current live state.
+        """
+        if not points:
+            return 0
+
+        # Sort chronologically by client_ts
+        sorted_points = sorted(points, key=lambda p: p.get("client_ts") or 0)
+        now = datetime.utcnow()
+        recorded_date = now.strftime("%Y-%m-%d")
+
+        # Resolve user
+        async with get_db_context() as session:
+            u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+            u_res = await session.execute(u_stmt)
+            user_obj = u_res.scalars().first()
+            canonical_uid = (user_obj.firebase_uid or user_obj.id) if user_obj else user_id
+
+            for p in sorted_points:
+                lat = float(p.get("lat") or p.get("latitude") or 0.0)
+                lng = float(p.get("lng") or p.get("longitude") or 0.0)
+                if lat == 0.0 and lng == 0.0:
+                    continue
+
+                c_ts = p.get("client_ts") or int(now.timestamp() * 1000)
+                dt = datetime.utcfromtimestamp(c_ts / 1000.0) if c_ts > 1e11 else now
+                
+                point_entry = LocationPoint(
+                    user_id=canonical_uid,
+                    lat=lat,
+                    lng=lng,
+                    accuracy=float(p.get("accuracy") or 0.0),
+                    speed=float(p.get("speed") or 0.0),
+                    heading=float(p.get("heading") or p.get("bearing") or 0.0),
+                    battery=int(p.get("battery") or 100),
+                    network_type=p.get("network_type") or "offline",
+                    activity=p.get("activity") or "unknown",
+                    client_ts=c_ts,
+                    address_short=p.get("address_short"),
+                    place_label=p.get("place_label"),
+                    sequence=int(p.get("sequence") or 0),
+                    tracking_session_id=p.get("tracking_session_id"),
+                    is_mock=bool(p.get("is_mock")),
+                    server_received_at=now,
+                    recorded_date=recorded_date,
+                    created_at=dt
+                )
+                session.add(point_entry)
+
+                history_entry = LocationHistory(
+                    user_id=canonical_uid,
+                    latitude=lat,
+                    longitude=lng,
+                    speed=float(p.get("speed") or 0.0),
+                    battery=int(p.get("battery") or 100),
+                    timestamp=dt,
+                    recorded_date=recorded_date
+                )
+                session.add(history_entry)
+
+            await session.commit()
+
+        # Update live location with the latest point
+        latest = sorted_points[-1]
+        await self.update_live_location(
+            user_id=canonical_uid,
+            lat=float(latest.get("lat") or latest.get("latitude") or 0.0),
+            lng=float(latest.get("lng") or latest.get("longitude") or 0.0),
+            battery=int(latest.get("battery") or 100),
+            speed=float(latest.get("speed") or 0.0),
+            accuracy=float(latest.get("accuracy") or 0.0),
+            heading=float(latest.get("heading") or latest.get("bearing") or 0.0),
+            network_type=latest.get("network_type") or "unknown",
+            activity=latest.get("activity") or "unknown",
+            client_ts=latest.get("client_ts"),
+            sequence=int(latest.get("sequence") or 0),
+            tracking_session_id=latest.get("tracking_session_id"),
+            status="live"
+        )
+
+        return len(sorted_points)
 
     async def mark_user_offline(self, user_id: str):
         """Called when a user's WebSocket disconnects or presence drops."""
@@ -378,6 +565,14 @@ class LocationService:
 
     async def _broadcast_to_receivers(self, user_id: str, loc_record: Dict[str, Any]):
         try:
+            # 1. Broadcast to Socket.IO room child:{user_id} (Phase 1)
+            try:
+                from app.services.chat_socket import sio
+                await sio.emit("location_update", loc_record, room=f"child:{user_id}")
+            except Exception as se:
+                logger.debug(f"Socket.IO room broadcast error: {se}")
+
+            # 2. Personal WebSocket delivery to individual authorized connections
             from app.services.realtime_service import realtime_service
             receivers = await self.get_authorized_receivers(user_id)
             if not receivers:
@@ -392,6 +587,7 @@ class LocationService:
                 await realtime_service.send_personal_message(r_id, broadcast_msg)
         except Exception as e:
             logger.warning(f"Error broadcasting location to receivers: {e}")
+
 
     async def get_authorized_receivers(self, owner_id: str) -> List[str]:
         """Returns list of user_ids authorized to receive owner_id's location."""

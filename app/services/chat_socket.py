@@ -39,6 +39,112 @@ async def disconnect(sid):
             del connected_users[user_id]
 
 @sio.event
+async def join_child_tracking(sid, data):
+    """
+    Parent joins real-time child location room `child:{id}`.
+    Rule: Parent joins only if a valid, non-revoked consent or guardian link exists.
+    """
+    child_id = data.get("child_id")
+    session = await sio.get_session(sid)
+    parent_id = session.get("user_id") if session else None
+
+    if not child_id or not parent_id:
+        await sio.emit("tracking_error", {"error": "Invalid child_id or authentication missing"}, to=sid)
+        return
+
+    # Check authorization & consent
+    from app.models.sql_models import Guardian, ConsentRecord, Connection, LocationPermission
+    from sqlalchemy import select, or_, and_
+    import datetime
+
+    authorized = (parent_id == child_id)
+    if not authorized:
+        try:
+            async with get_db_context() as db_session:
+                # 1. Guardian link
+                g_stmt = select(Guardian).where(
+                    or_(
+                        and_(Guardian.guardian_id == parent_id, Guardian.child_id == child_id),
+                        and_(Guardian.guardian_id == child_id, Guardian.child_id == parent_id),
+                    )
+                )
+                if (await db_session.execute(g_stmt)).scalars().first():
+                    authorized = True
+
+                # 2. ConsentRecord
+                if not authorized:
+                    c_stmt = select(ConsentRecord).where(
+                        ConsentRecord.child_user_id == child_id,
+                        ConsentRecord.parent_user_id == parent_id,
+                        ConsentRecord.status == "active",
+                        ConsentRecord.revoked_at.is_(None)
+                    )
+                    cr = (await db_session.execute(c_stmt)).scalars().first()
+                    if cr:
+                        now_utc = datetime.datetime.utcnow()
+                        if cr.expires_at is None or cr.expires_at > now_utc:
+                            authorized = True
+
+                # 3. Connection (parent/family)
+                if not authorized:
+                    conn_stmt = select(Connection).where(
+                        or_(
+                            and_(Connection.user_id_1 == parent_id, Connection.user_id_2 == child_id),
+                            and_(Connection.user_id_1 == child_id, Connection.user_id_2 == parent_id),
+                        ),
+                        Connection.connection_type.in_(["parent", "guardian", "family"])
+                    )
+                    if (await db_session.execute(conn_stmt)).scalars().first():
+                        authorized = True
+
+                # 4. LocationPermission
+                if not authorized:
+                    p_stmt = select(LocationPermission).where(
+                        LocationPermission.owner_id == child_id,
+                        LocationPermission.enabled == True
+                    )
+                    perm = (await db_session.execute(p_stmt)).scalars().first()
+                    if perm and perm.shared_with and parent_id in perm.shared_with:
+                        authorized = True
+        except Exception as e:
+            logger.warning(f"Error checking tracking authorization: {e}")
+            authorized = False
+
+    if not authorized:
+        logger.warning(f"Unauthorized child tracking attempt: parent {parent_id} -> child {child_id}")
+        await sio.emit("tracking_error", {
+            "error": "Unauthorized: No active parent consent or guardian link found for this child",
+            "child_id": child_id
+        }, to=sid)
+        return
+
+    room = f"child:{child_id}"
+    await sio.enter_room(sid, room)
+    logger.info(f"Socket {sid} (parent {parent_id}) joined room {room}")
+
+    # Immediately push latest cached location if available
+    try:
+        from app.services.location_service import location_service
+        cached_loc = await location_service.get_cached_location(child_id)
+        if cached_loc:
+            await sio.emit("location_update", cached_loc, to=sid)
+    except Exception as e:
+        logger.debug(f"Error sending initial cached location: {e}")
+
+    await sio.emit("tracking_joined", {"status": "success", "room": room, "child_id": child_id}, to=sid)
+
+
+@sio.event
+async def leave_child_tracking(sid, data):
+    child_id = data.get("child_id")
+    if child_id:
+        room = f"child:{child_id}"
+        await sio.leave_room(sid, room)
+        logger.info(f"Socket {sid} left room {room}")
+        await sio.emit("tracking_left", {"status": "success", "room": room, "child_id": child_id}, to=sid)
+
+
+@sio.event
 async def join_chat(sid, data):
     room_id = data.get("room_id")
     if room_id:
@@ -51,6 +157,7 @@ async def leave_chat(sid, data):
     if room_id:
         await sio.leave_room(sid, room_id)
         logger.info(f"Socket {sid} left room {room_id}")
+
 
 @sio.event
 async def send_message(sid, data):

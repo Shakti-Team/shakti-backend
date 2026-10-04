@@ -53,36 +53,70 @@ def get_current_user(
 
 
 class LiveLocationUpdate(BaseModel):
-    latitude: float
-    longitude: float
+    # Support both lat/lng (new standard) and latitude/longitude (legacy)
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     battery: int = 100
     speed: Optional[float] = None
     accuracy: Optional[float] = None
     bearing: Optional[float] = None
+    heading: Optional[float] = None
+    network_type: Optional[str] = "unknown"
+    activity: Optional[str] = "unknown"
+    client_ts: Optional[int] = None
+    address_short: Optional[str] = None
+    place_label: Optional[str] = None
     captured_at: Optional[str] = None
     status: Optional[str] = "live"
     sequence: Optional[int] = 0
     tracking_session_id: Optional[str] = None
+    is_mock: Optional[bool] = False
     expires_in_minutes: int = 60
 
 
 @router.post("/live")
 async def update_live_location(req: LiveLocationUpdate, uid: str = Depends(get_current_user)):
+    resolved_lat = req.lat if req.lat is not None else req.latitude
+    resolved_lng = req.lng if req.lng is not None else req.longitude
+    if resolved_lat is None or resolved_lng is None:
+        raise HTTPException(status_code=400, detail="Missing required coordinates (lat/lng or latitude/longitude)")
+
     result = await location_service.update_live_location(
         user_id=uid,
-        lat=req.latitude,
-        lng=req.longitude,
+        lat=resolved_lat,
+        lng=resolved_lng,
         battery=req.battery,
         expires_in_minutes=req.expires_in_minutes,
         speed=req.speed,
         accuracy=req.accuracy,
         bearing=req.bearing,
+        heading=req.heading or req.bearing,
+        network_type=req.network_type,
+        activity=req.activity,
+        client_ts=req.client_ts,
+        address_short=req.address_short,
+        place_label=req.place_label,
         captured_at=req.captured_at,
         status=req.status,
         sequence=req.sequence,
         tracking_session_id=req.tracking_session_id,
+        is_mock=req.is_mock,
     )
     return {"status": "updated", "location": result}
+
+
+class LocationBatchRequest(BaseModel):
+    points: List[dict]
+
+
+@router.post("/batch")
+async def ingest_batch_locations(req: LocationBatchRequest, uid: str = Depends(get_current_user)):
+    """Batch ingest for SQLite offline queue sync upon network reconnection (T4-3)."""
+    count = await location_service.ingest_batch_locations(uid, req.points)
+    return {"status": "synced", "count": count}
+
 
 
 

@@ -1107,3 +1107,258 @@ class SafetyAuditLog(Base):
             "moderator_notes": self.moderator_notes,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+# =============================================================================
+# SAFETY CORE DATA MODELS (PHASE 1)
+# =============================================================================
+
+class LocationPoint(Base):
+    """High-frequency location ingestion point history with network/activity context (T1-1, T4-3)."""
+    __tablename__ = "location_points"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), index=True, nullable=False)
+    lat = Column(Float, nullable=False)
+    lng = Column(Float, nullable=False)
+    accuracy = Column(Float, default=0.0)
+    speed = Column(Float, default=0.0)
+    heading = Column(Float, default=0.0)
+    battery = Column(Integer, default=100)
+    network_type = Column(String(32), default="unknown")  # 'wifi', 'cellular', 'offline', 'unknown'
+    activity = Column(String(32), default="unknown")  # 'still', 'walking', 'running', 'in_vehicle', 'on_bicycle', 'unknown'
+    client_ts = Column(BigInteger, index=True, nullable=False)
+    address_short = Column(String(255), nullable=True)
+    place_label = Column(String(64), nullable=True)
+    sequence = Column(BigInteger, default=0)
+    tracking_session_id = Column(String(128), nullable=True)
+    is_mock = Column(Boolean, default=False)
+    server_received_at = Column(DateTime, default=datetime.utcnow, index=True)
+    recorded_date = Column(String(32), index=True, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "lat": self.lat,
+            "lng": self.lng,
+            "accuracy": self.accuracy,
+            "speed": self.speed,
+            "heading": self.heading,
+            "battery": self.battery,
+            "network_type": self.network_type,
+            "activity": self.activity,
+            "client_ts": self.client_ts,
+            "address_short": self.address_short,
+            "place_label": self.place_label,
+            "sequence": self.sequence,
+            "tracking_session_id": self.tracking_session_id,
+            "is_mock": self.is_mock,
+            "server_received_at": self.server_received_at.isoformat() if self.server_received_at else None,
+            "recorded_date": self.recorded_date,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class Zone(Base):
+    """Parent-defined safe or restricted zones (Home, School, Coaching) (T1-6)."""
+    __tablename__ = "zones"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    child_user_id = Column(String(128), index=True, nullable=False)
+    parent_user_id = Column(String(128), index=True, nullable=False)
+    name = Column(String(128), nullable=False)
+    place_label = Column(String(64), default="Safe Zone")  # 'Home', 'School', 'Coaching', 'Danger'
+    latitude = Column(Float, nullable=False)
+    longitude = Column(Float, nullable=False)
+    radius_meters = Column(Float, default=100.0)
+    zone_type = Column(String(32), default="safe")  # 'safe' | 'restricted'
+    notify_on_enter = Column(Boolean, default=True)
+    notify_on_exit = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "_id": self.id,
+            "child_user_id": self.child_user_id,
+            "parent_user_id": self.parent_user_id,
+            "name": self.name,
+            "place_label": self.place_label,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "radius_meters": self.radius_meters,
+            "zone_type": self.zone_type,
+            "notify_on_enter": self.notify_on_enter,
+            "notify_on_exit": self.notify_on_exit,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class ZoneState(Base):
+    """State tracking for geofence hysteresis state machine (T1-6)."""
+    __tablename__ = "zone_state"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    zone_id = Column(String(64), index=True, nullable=False)
+    child_user_id = Column(String(128), index=True, nullable=False)
+    state = Column(String(32), default="UNKNOWN")  # 'INSIDE', 'OUTSIDE', 'UNKNOWN'
+    consecutive_inside_count = Column(Integer, default=0)
+    consecutive_outside_count = Column(Integer, default=0)
+    last_transition_at = Column(DateTime, nullable=True)
+    last_evaluated_at = Column(DateTime, default=datetime.utcnow)
+    last_lat = Column(Float, nullable=True)
+    last_lng = Column(Float, nullable=True)
+    last_accuracy = Column(Float, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "zone_id": self.zone_id,
+            "child_user_id": self.child_user_id,
+            "state": self.state,
+            "consecutive_inside_count": self.consecutive_inside_count,
+            "consecutive_outside_count": self.consecutive_outside_count,
+            "last_transition_at": self.last_transition_at.isoformat() if self.last_transition_at else None,
+            "last_evaluated_at": self.last_evaluated_at.isoformat() if self.last_evaluated_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class EventLog(Base):
+    """Unified safety and monitoring events delivery & audit log (T2-1)."""
+    __tablename__ = "events"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    event_type = Column(String(64), index=True, nullable=False)  # 'ZONE_ENTER', 'ZONE_EXIT', 'SOS', 'BATTERY_LOW', 'SILENT_PHONE', 'LATE_ARRIVAL', 'ROUTE_DEVIATION', 'STOPPAGE', 'SAFE_CHECKIN'
+    child_user_id = Column(String(128), index=True, nullable=False)
+    parent_user_id = Column(String(128), index=True, nullable=True)
+    title = Column(String(255), nullable=False)
+    body = Column(Text, nullable=False)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    accuracy = Column(Float, nullable=True)
+    metadata_json = Column(JSON, default=dict)
+    fcm_sent = Column(Boolean, default=False)
+    fcm_message_id = Column(String(128), nullable=True)
+    delivery_status = Column(String(32), default="sent")  # 'sent', 'suppressed_cooldown', 'suppressed_preference', 'failed'
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "event_type": self.event_type,
+            "child_user_id": self.child_user_id,
+            "parent_user_id": self.parent_user_id,
+            "title": self.title,
+            "body": self.body,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "accuracy": self.accuracy,
+            "metadata": self.metadata_json or {},
+            "fcm_sent": self.fcm_sent,
+            "fcm_message_id": self.fcm_message_id,
+            "delivery_status": self.delivery_status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class NotificationPref(Base):
+    """Parent notification preference matrix per child (T2-1)."""
+    __tablename__ = "notification_prefs"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    parent_user_id = Column(String(128), index=True, nullable=False)
+    child_user_id = Column(String(128), index=True, nullable=False)
+    disabled_types = Column(JSON, default=list)
+    sos_alerts_enabled = Column(Boolean, default=True)
+    battery_alerts_enabled = Column(Boolean, default=True)
+    zone_alerts_enabled = Column(Boolean, default=True)
+    deviation_alerts_enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "parent_user_id": self.parent_user_id,
+            "child_user_id": self.child_user_id,
+            "disabled_types": self.disabled_types or [],
+            "sos_alerts_enabled": self.sos_alerts_enabled,
+            "battery_alerts_enabled": self.battery_alerts_enabled,
+            "zone_alerts_enabled": self.zone_alerts_enabled,
+            "deviation_alerts_enabled": self.deviation_alerts_enabled,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class DeviceToken(Base):
+    """FCM and APNs device token registry for push delivery (T2-1, T2-2)."""
+    __tablename__ = "device_tokens"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    user_id = Column(String(128), index=True, nullable=False)
+    token = Column(String(512), unique=True, index=True, nullable=False)
+    platform = Column(String(32), default="android")  # 'android' | 'ios'
+    is_active = Column(Boolean, default=True)
+    device_model = Column(String(128), default="")
+    app_version = Column(String(64), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "token": self.token,
+            "platform": self.platform,
+            "is_active": self.is_active,
+            "device_model": self.device_model,
+            "app_version": self.app_version,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class ConsentRecord(Base):
+    """Verifiable consent tracking for minors (<18) and adults (P-1)."""
+    __tablename__ = "consent_records"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    child_user_id = Column(String(128), index=True, nullable=False)
+    parent_user_id = Column(String(128), index=True, nullable=False)
+    consent_type = Column(String(64), default="parental_live_location")  # 'parental_live_location', 'adult_temporary', 'adult_continuous'
+    is_minor = Column(Boolean, default=True)
+    parent_verified = Column(Boolean, default=True)
+    consented_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=True)  # Set for temporary shares
+    revoked_at = Column(DateTime, nullable=True)
+    revoked_by = Column(String(128), nullable=True)
+    status = Column(String(32), default="active")  # 'active', 'revoked', 'expired'
+    metadata_json = Column(JSON, default=dict)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "child_user_id": self.child_user_id,
+            "parent_user_id": self.parent_user_id,
+            "consent_type": self.consent_type,
+            "is_minor": self.is_minor,
+            "parent_verified": self.parent_verified,
+            "consented_at": self.consented_at.isoformat() if self.consented_at else None,
+            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+            "revoked_by": self.revoked_by,
+            "status": self.status,
+            "metadata": self.metadata_json or {},
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
