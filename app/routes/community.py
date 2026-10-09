@@ -3,6 +3,7 @@ Production Community Routes (PostgreSQL + SQLAlchemy Async)
 Handles Cities, Paginated Feed, Posts, Likes, Comments, Saves, Reposts,
 Media Uploads, Jobs, Events, Trusted Places, Safety Reporting & Moderation.
 """
+from sqlalchemy.ext import asyncio
 from pydantic import BaseModel
 import os
 import io
@@ -363,7 +364,7 @@ async def upload_community_media(
     if storage_service.initialized:
         try:
             r2_key = f"community/{unique_name}"
-            storage_service.upload_bytes(compressed_bytes, r2_key, content_type)
+            await asyncio.to_thread(storage_service.upload_bytes, compressed_bytes, r2_key, content_type)
         except Exception as r2_err:
             logger.warning(f"Cloudflare R2 upload warning: {r2_err}")
 

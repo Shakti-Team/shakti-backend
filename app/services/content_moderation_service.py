@@ -466,8 +466,12 @@ OR if explicit nudity/pornography:
         for img_url in valid_imgs:
             tasks.append(self.moderate_image_ai(img_url))
 
-        # Execute everything concurrently
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Execute everything concurrently with a strict 6.0s timeout to avoid blocking post creation
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=6.0)
+        except asyncio.TimeoutError:
+            logger.warning("AI Moderation check timed out after 6.0s, gracefully allowing submission.")
+            return True, "Content approved", {"safe": True, "action": "allow"}
         
         # Check text result
         text_result = results[0] if isinstance(results[0], dict) else {"safe": True, "action": "allow"}
