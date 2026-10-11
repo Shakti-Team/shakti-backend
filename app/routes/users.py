@@ -157,11 +157,21 @@ async def get_current_user(
                 await db.rollback()
 
     if not user:
+        # Auto-generate fallback username if missing
+        fallback_username = None
+        if claims.get("email"):
+            fallback_username = claims.get("email").split('@')[0].lower().replace('.', '_')
+        elif claims.get("name"):
+            fallback_username = claims.get("name").lower().replace(' ', '_')
+        else:
+            fallback_username = f"user_{str(uid)[:6]}"
+
         try:
             # Auto-provision new Shakti user from Google/Firebase claims
             user = User(
                 firebase_uid=uid,
                 email=claims.get("email"),
+                username=fallback_username,
                 name=claims.get("name") or "",
                 profile_picture_url=claims.get("picture") or "",
                 is_profile_complete=False,
@@ -178,13 +188,23 @@ async def get_current_user(
             res = await db.execute(stmt)
             user = res.scalars().first()
             if not user:
-                user = User(id=uid, firebase_uid=uid, name=claims.get("name") or "User", status="active")
+                user = User(id=uid, firebase_uid=uid, username=fallback_username, name=claims.get("name") or "User", status="active")
     else:
         # Sync latest metadata if changed
         try:
             updated = False
             if not user.firebase_uid:
                 user.firebase_uid = uid
+                updated = True
+            if not user.username or not user.username.strip():
+                fb_name = None
+                if claims.get("email"):
+                    fb_name = claims.get("email").split('@')[0].lower().replace('.', '_')
+                elif claims.get("name") or user.name:
+                    fb_name = (claims.get("name") or user.name).lower().replace(' ', '_')
+                else:
+                    fb_name = f"user_{str(uid)[:6]}"
+                user.username = fb_name
                 updated = True
             if claims.get("email") and not user.email:
                 user.email = claims.get("email")

@@ -72,6 +72,16 @@ async def init_db() -> bool:
                         pass
             logger.info("✅ Local SQLite database tables initialized.")
             return True
+        # Fast check if tables already exist to avoid locking on every startup/request
+        try:
+            async with engine.connect() as check_conn:
+                from sqlalchemy import text
+                await check_conn.execute(text("SELECT 1 FROM users LIMIT 1"))
+                logger.info("✅ PostgreSQL database tables verified.")
+                return True
+        except Exception:
+            logger.info("Tables not found. Proceeding with schema creation & migrations...")
+
         # Run lightweight migrations for any new columns across all PostgreSQL tables
         migrations = [
             # Community Posts columns
@@ -166,16 +176,6 @@ async def init_db() -> bool:
                         pass
         except Exception as e:
             logger.debug(f"Migration check: {e}")
-
-        # Fast check if tables already exist
-        try:
-            async with engine.connect() as check_conn:
-                from sqlalchemy import text
-                await check_conn.execute(text("SELECT 1 FROM users LIMIT 1"))
-                logger.info("✅ PostgreSQL database tables verified.")
-                return True
-        except Exception:
-            logger.info("Tables not found. Proceeding with schema creation...")
 
         async def _do_init():
             # 1. Base table creation
