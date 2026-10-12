@@ -545,9 +545,9 @@ async def get_community_home(
         except Exception as pref_err:
             logger.warning(f"User personalization lookup warning: {pref_err}")
 
-    # 3. Query Active Posts with server-side expiry & strict 24-36h lifetime
+    # 3. Query Active Posts with strict 2-day (48-hour) max lifetime
     now = datetime.utcnow()
-    cutoff_time = now - timedelta(hours=36)
+    cutoff_time = now - timedelta(hours=48)
     conditions = [
         CommunityPost.status == "active",
         CommunityPost.created_at >= cutoff_time,
@@ -892,8 +892,8 @@ async def create_post(
     real_avatar = db_user.profile_picture_url if (db_user and db_user.profile_picture_url) else ""
 
     now = datetime.utcnow()
-    # Posts strictly live for 24 hours (max 36 hours)
-    duration = min(payload.duration_hours, 36) if (payload.duration_hours and payload.duration_hours > 0) else 24
+    # Posts strictly live for 24 or 48 hours (max 2 days)
+    duration = 48 if (payload.duration_hours and payload.duration_hours >= 48) else 24
     expires_at = now + timedelta(hours=duration)
 
     # Resolve City ID if name passed
@@ -933,7 +933,7 @@ async def create_post(
         media_url=primary_img,
         media_type="image",
         image_urls=imgs,
-        tags=payload.tags or [f"#{payload.city}", f"#{payload.category.replace(' ', '')}"],
+        tags=payload.tags or [],
         is_anonymous=payload.anonymous,
         is_sensitive=is_sensitive,
         sensitivity_reason=sensitivity_reason,
@@ -1277,10 +1277,17 @@ async def block_user(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
-    b_stmt = select(BlockedUser).where(and_(BlockedUser.user_id == user_id, BlockedUser.blocked_user_id == target_user_id))
+    actual_target = target_user_id
+    # If target_user_id is actually a post ID, find the author
+    p_stmt = select(CommunityPost.user_id).where(CommunityPost.id == target_user_id)
+    p_author = (await db.execute(p_stmt)).scalar_one_or_none()
+    if p_author:
+        actual_target = p_author
+
+    b_stmt = select(BlockedUser).where(and_(BlockedUser.user_id == user_id, BlockedUser.blocked_user_id == actual_target))
     b_res = await db.execute(b_stmt)
     if not b_res.scalars().first():
-        block = BlockedUser(user_id=user_id, blocked_user_id=target_user_id)
+        block = BlockedUser(user_id=user_id, blocked_user_id=actual_target)
         db.add(block)
         await db.commit()
     return {"status": "success", "message": "User blocked successfully."}

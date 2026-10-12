@@ -57,13 +57,26 @@ def get_current_user(authorization: Optional[str] = Header(None), x_user_id: Opt
 @router.get("/guardians")
 async def list_guardians(uid: str = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """Return all guardian relationships for the current user."""
+    u_stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    u_res = await db.execute(u_stmt)
+    current_user = u_res.scalars().first()
+    canonical_uid = (current_user.firebase_uid or current_user.id) if current_user else uid
+    self_ids = {uid, canonical_uid}
+    if current_user:
+        if current_user.firebase_uid: self_ids.add(current_user.firebase_uid)
+        if current_user.id: self_ids.add(current_user.id)
+
     rows = await get_guardian_relationships(uid)
     enriched = []
     for row in rows:
-        other_id = row["child_id"] if row["guardian_id"] == uid else row["guardian_id"]
+        other_id = row["child_id"] if row["guardian_id"] in self_ids else row["guardian_id"]
+        if other_id in self_ids:
+            continue
         stmt = select(User).where(or_(User.firebase_uid == other_id, User.id == other_id))
         res = await db.execute(stmt)
         other_user = res.scalars().first()
+        if other_user and current_user and other_user.id == current_user.id:
+            continue
         name_str = (other_user.name or f"{(other_user.first_name or '')} {(other_user.last_name or '')}".strip()) if other_user else ""
         enriched.append({
             "guardian_id": row["guardian_id"],

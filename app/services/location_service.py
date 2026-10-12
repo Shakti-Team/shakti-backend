@@ -720,9 +720,15 @@ class LocationService:
             from app.services.realtime_service import realtime_service
 
             for target_id in allowed_targets:
+                if target_id in requester_uids:
+                    continue
+
                 # 1. Try in-memory / Redis state first
                 cached = await self._get_cached_state(target_id)
                 if cached:
+                    c_uid = cached.get("user_id") or cached.get("sender_id")
+                    if c_uid and c_uid in requester_uids:
+                        continue
                     is_online = realtime_service.is_user_online(target_id)
                     cap_dt = _parse_utc_datetime(cached.get("captured_at") or cached.get("last_seen"))
                     status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
@@ -742,6 +748,9 @@ class LocationService:
                         tu_uids.add(tu.firebase_uid)
                     if tu.id:
                         tu_uids.add(tu.id)
+
+                if tu_uids & requester_uids:
+                    continue
 
                 loc_stmt = select(LiveLocation).where(LiveLocation.user_id.in_(tu_uids))
                 loc_res = await session.execute(loc_stmt)

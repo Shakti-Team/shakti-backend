@@ -20,12 +20,13 @@ class StorageService:
         
         if has_keys and not is_placeholder:
             try:
-                # Cloudflare R2 requires standard signature version s3v4
+                # Cloudflare R2 requires standard signature version s3v4 and region_name='auto'
                 self.s3_client = boto3.client(
                     's3',
                     endpoint_url=self.endpoint_url,
                     aws_access_key_id=self.access_key,
                     aws_secret_access_key=self.secret_key,
+                    region_name='auto',
                     config=Config(signature_version='s3v4')
                 )
                 self.initialized = True

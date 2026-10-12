@@ -30,10 +30,14 @@ class SocialService:
             friends = []
             for c in conns:
                 other_id = c.user_id_2 if c.user_id_1 == user_id else c.user_id_1
+                if other_id == user_id:
+                    continue
                 u_stmt = select(User).where(or_(User.firebase_uid == other_id, User.id == other_id))
                 u_res = await session.execute(u_stmt)
                 u = u_res.scalars().first()
                 if u:
+                    if u.firebase_uid == user_id or u.id == user_id:
+                        continue
                     friends.append({
                         "friend_id": other_id,
                         "name": u.name or f"{u.first_name} {u.last_name}".strip(),
@@ -50,10 +54,14 @@ class SocialService:
             res = await session.execute(stmt)
             guardians = []
             for g in res.scalars().all():
+                if g.guardian_id == child_id:
+                    continue
                 u_stmt = select(User).where(or_(User.firebase_uid == g.guardian_id, User.id == g.guardian_id))
                 u_res = await session.execute(u_stmt)
                 u = u_res.scalars().first()
                 if u:
+                    if u.firebase_uid == child_id or u.id == child_id:
+                        continue
                     guardians.append({
                         "guardian_id": g.guardian_id,
                         "name": u.name or f"{u.first_name} {u.last_name}".strip(),

@@ -64,22 +64,35 @@ async def send_connection_request(
     s_res = await db.execute(s_stmt)
     sender_user = s_res.scalars().first()
     canonical_sender = (sender_user.firebase_uid or sender_user.id) if sender_user else user_id
+    sender_all_ids = {user_id, canonical_sender}
+    if sender_user:
+        if sender_user.firebase_uid: sender_all_ids.add(sender_user.firebase_uid)
+        if sender_user.id: sender_all_ids.add(sender_user.id)
+        if sender_user.phone_number: sender_all_ids.add(sender_user.phone_number)
 
-    # Look up canonical target user by UID, ID, or username
-    target_stmt = select(User).where(
-        or_(
-            User.firebase_uid == target_identifier,
-            User.id == target_identifier,
-            User.username == target_identifier,
-            User.email == target_identifier
-        )
-    )
+    import re
+    phone_digits = re.sub(r'\D', '', target_identifier)
+    if phone_digits.startswith('91') and len(phone_digits) > 10:
+        phone_digits = phone_digits[2:]
+
+    # Look up canonical target user by phone_number, UID, ID, username, or email
+    target_conditions = [
+        User.firebase_uid == target_identifier,
+        User.id == target_identifier,
+        User.username.ilike(target_identifier),
+        User.phone_number == target_identifier,
+        User.email.ilike(target_identifier)
+    ]
+    if phone_digits and len(phone_digits) >= 4:
+        target_conditions.append(User.phone_number.ilike(f"%{phone_digits}%"))
+
+    target_stmt = select(User).where(or_(*target_conditions))
     res = await db.execute(target_stmt)
     target_user = res.scalars().first()
 
     target_uid = (target_user.firebase_uid or target_user.id) if target_user else target_identifier
 
-    if target_uid == canonical_sender:
+    if target_uid in sender_all_ids or (sender_user and target_user and sender_user.id == target_user.id):
         raise HTTPException(status_code=400, detail="Cannot send request to yourself")
 
     # Check if active connection already exists
@@ -311,6 +324,12 @@ async def get_connections(
 
         canonical_other_id = (other_user.firebase_uid or other_user.id) if other_user else other_raw_id
 
+        # STRICT: Never return the user themselves as a connection / friend!
+        if canonical_other_id in (canonical_user_id, user_id) or other_raw_id in (canonical_user_id, user_id):
+            continue
+        if current_user and other_user and current_user.id == other_user.id:
+            continue
+
         # If user already processed, prefer 'parent' connection type
         if canonical_other_id in seen_users:
             if c.connection_type == "parent":
@@ -391,6 +410,8 @@ async def get_incoming_requests(
         from_res = await db.execute(from_stmt)
         from_user = from_res.scalars().first()
         canonical_from_id = (from_user.firebase_uid or from_user.id) if from_user else r.from_user_id
+        if canonical_from_id in (canonical_user_id, user_id):
+            continue
 
         result.append({
             "request_id": r.id,
@@ -429,6 +450,8 @@ async def get_sent_requests(
         to_res = await db.execute(to_stmt)
         to_user = to_res.scalars().first()
         canonical_to_id = (to_user.firebase_uid or to_user.id) if to_user else r.to_user_id
+        if canonical_to_id in (canonical_user_id, user_id):
+            continue
 
         result.append({
             "request_id": r.id,

@@ -6,13 +6,19 @@ Session Management, Search, Suggestions, Voice Setup, and Emergency Contacts.
 from google.protobuf import descriptor_pb2
 from google.ai.generativelanguage_v1beta.services import model_service
 from app.services import content_moderation_service
-from fastapi import APIRouter, HTTPException, Depends, Header, status
+from fastapi import APIRouter, HTTPException, Depends, Header, status, UploadFile, File
+from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import random
 import base64
 import json
 import logging
+import uuid
+import os
+import io
+import asyncio
+from PIL import Image, ImageOps
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, not_, desc, func, case
@@ -39,6 +45,32 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/users", tags=["Users"])
 
+
+def compress_avatar_image(raw_bytes: bytes, max_dim: int = 800, quality: int = 85) -> tuple[bytes, str]:
+    """Auto-compresses avatar photos to modern WebP format with EXIF orientation correction."""
+    try:
+        img = Image.open(io.BytesIO(raw_bytes))
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ("RGBA", "P"):
+            img = img.convert("RGBA")
+        else:
+            img = img.convert("RGB")
+        w, h = img.size
+        if w > max_dim or h > max_dim:
+            if w > h:
+                new_w = max_dim
+                new_h = int(h * (max_dim / float(w)))
+            else:
+                new_h = max_dim
+                new_w = int(w * (max_dim / float(h)))
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="WEBP", quality=quality, method=4, optimize=True)
+        return buf.getvalue(), "image/webp"
+    except Exception as e:
+        logger.warning(f"Avatar compression fallback: {e}")
+        return raw_bytes, "image/jpeg"
+
 class SendOtpRequest(BaseModel):
     phone_number: str
 
@@ -57,6 +89,7 @@ class ProfileCompleteRequest(BaseModel):
     preferred_language: Optional[str] = "en"
     city_id: Optional[str] = None
     city_name: Optional[str] = None
+    profile_picture_url: Optional[str] = None
 
 class ProfileUpdateRequest(BaseModel):
     first_name: Optional[str] = None
@@ -300,6 +333,8 @@ async def complete_profile(
 
     if req.phone_number:
         user.phone_number = req.phone_number.strip()
+    if req.profile_picture_url and req.profile_picture_url.strip():
+        user.profile_picture_url = req.profile_picture_url.strip()
     user.is_profile_complete = True
     user.profile_completed_at = datetime.utcnow()
     await db.commit()
@@ -383,6 +418,113 @@ async def update_my_profile(
         "message": "Profile updated successfully",
         "user": user.to_dict()
     }
+
+
+# ── 3.1 Direct Profile Photo Upload (Cloudflare R2 + WebP Compression) ──
+@router.post("/upload-photo")
+async def upload_profile_photo(
+    file: UploadFile = File(...),
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Direct profile avatar upload with automatic WebP compression (Cloudflare R2 + Local Fallback).
+    Updates user's profile_picture_url if authenticated, or returns media_url for new onboarding.
+    """
+    allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
+    if file.content_type and file.content_type.lower() not in allowed_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file type. Please upload a JPEG, PNG, or WebP photo.",
+        )
+
+    raw_bytes = await file.read()
+    compressed_bytes, content_type = compress_avatar_image(raw_bytes, max_dim=800, quality=85)
+    unique_name = f"avatar_{uuid.uuid4().hex}.webp"
+
+    # 1. Upload to Cloudflare R2 Cloud Storage
+    from app.services.storage_service import storage_service
+    if storage_service.initialized:
+        try:
+            r2_key = f"avatars/{unique_name}"
+            await asyncio.to_thread(storage_service.upload_bytes, compressed_bytes, r2_key, content_type)
+        except Exception as r2_err:
+            logger.warning(f"R2 avatar upload warning: {r2_err}")
+
+    # 2. Local container disk cache
+    parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    upload_folder = os.path.join(parent_dir, "uploads", "avatars")
+    os.makedirs(upload_folder, exist_ok=True)
+    file_path = os.path.join(upload_folder, unique_name)
+
+    tmp_folder = os.path.join("/tmp", "avatars")
+    os.makedirs(tmp_folder, exist_ok=True)
+    tmp_file_path = os.path.join(tmp_folder, unique_name)
+
+    for p in (file_path, tmp_file_path):
+        try:
+            with open(p, "wb") as buffer:
+                buffer.write(compressed_bytes)
+        except Exception:
+            pass
+
+    media_url = f"/api/users/media/{unique_name}"
+
+    # 3. If user context exists, sync profile_picture_url directly in DB
+    try:
+        claims = extract_firebase_claims(authorization, x_user_id)
+        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+        if uid:
+            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+            res = await db.execute(stmt)
+            user = res.scalars().first()
+            if user:
+                user.profile_picture_url = media_url
+                await db.commit()
+    except Exception as e:
+        logger.debug(f"Non-blocking user photo sync error: {e}")
+
+    return {
+        "status": "success",
+        "file_name": unique_name,
+        "media_url": media_url,
+        "profile_picture_url": media_url,
+        "original_size": len(raw_bytes),
+        "compressed_size": len(compressed_bytes),
+        "storage": "cloudflare_r2" if storage_service.initialized else "local",
+    }
+
+
+@router.get("/media/{file_name}")
+async def get_avatar_media(file_name: str):
+    """
+    Serves avatar images with Cloudflare R2 persistence fallback.
+    """
+    parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    local_path = os.path.join(parent_dir, "uploads", "avatars", file_name)
+    tmp_path = os.path.join("/tmp", "avatars", file_name)
+
+    if os.path.exists(local_path):
+        return FileResponse(local_path, media_type="image/webp")
+    if os.path.exists(tmp_path):
+        return FileResponse(tmp_path, media_type="image/webp")
+
+    from app.services.storage_service import storage_service
+    if storage_service.initialized:
+        try:
+            r2_key = f"avatars/{file_name}"
+            response = storage_service.s3_client.get_object(
+                Bucket=storage_service.bucket_name,
+                Key=r2_key
+            )
+            content = response['Body'].read()
+            content_type = response.get('ContentType', 'image/webp')
+            return Response(content=content, media_type=content_type)
+        except Exception as e:
+            logger.error(f"Error fetching avatar {file_name} from R2: {e}")
+
+    raise HTTPException(status_code=404, detail="Avatar image not found")
 
 
 # ── 4. Voice Setup Complete ──
