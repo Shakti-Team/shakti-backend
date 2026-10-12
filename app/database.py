@@ -27,24 +27,39 @@ if is_sqlite:
     engine: AsyncEngine = create_async_engine(
         database_url,
         echo=False,
+        connect_args={"timeout": 30.0},
     )
+    # Enable SQLite WAL (Write-Ahead Logging) mode and busy_timeout for multi-user concurrency
+    from sqlalchemy import event
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, connection_record):
+        try:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.close()
+        except Exception as e:
+            logger.debug(f"SQLite PRAGMA setup note: {e}")
 else:
     # Configure connection arguments for PostgreSQL
     connect_args = {
-        "timeout": 20.0,
-        "command_timeout": 20.0,
+        "timeout": 30.0,
+        "command_timeout": 30.0,
     }
     is_localhost = any(h in database_url.lower() for h in ["localhost", "127.0.0.1", "host.docker.internal"])
     if not settings.POSTGRES_SSL and is_localhost:
         connect_args["ssl"] = False
 
+    # High-concurrency async connection pool for handling many simultaneous users
     engine: AsyncEngine = create_async_engine(
         database_url,
         echo=False,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20,
-        pool_timeout=20.0,
+        pool_size=30,
+        max_overflow=50,
+        pool_timeout=30.0,
+        pool_recycle=1800,
         connect_args=connect_args,
     )
 

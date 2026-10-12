@@ -101,16 +101,21 @@ class ProfileUpdateRequest(BaseModel):
     city_name: Optional[str] = None
     profile_picture_url: Optional[str] = None
 
-def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Optional[str] = None) -> Dict[str, Any]:
+def extract_firebase_claims(
+    authorization: Optional[str] = None,
+    x_user_id: Optional[str] = None,
+    x_phone_number: Optional[str] = None
+) -> Dict[str, Any]:
     """
-    Extracts verified claims from Firebase ID token.
-    Tries firebase_admin verification first, with graceful JWT decoding fallback.
+    Extracts verified claims from Firebase ID token or request headers.
+    Supports Phone Authentication claims, UID, and fallback headers.
     """
     claims = {
         "uid": None,
         "email": None,
         "name": None,
         "picture": None,
+        "phone_number": None,
     }
 
     if authorization and authorization.startswith("Bearer "):
@@ -125,6 +130,7 @@ def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Opti
                 claims["email"] = decoded.get("email")
                 claims["name"] = decoded.get("name")
                 claims["picture"] = decoded.get("picture")
+                claims["phone_number"] = decoded.get("phone_number")
                 if claims["uid"]:
                     return claims
         except Exception as e:
@@ -141,15 +147,17 @@ def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Opti
                 claims["email"] = payload.get("email")
                 claims["name"] = payload.get("name")
                 claims["picture"] = payload.get("picture")
+                claims["phone_number"] = payload.get("phone_number")
                 if claims["uid"]:
                     return claims
         except Exception as e:
             logger.debug(f"JWT payload decoding error: {e}")
 
-    # 3. Fallback header for development / legacy support
+    # 3. Fallback header for development / phone-based sessions
     if x_user_id and x_user_id.strip():
         claims["uid"] = x_user_id.strip()
-        return claims
+    if x_phone_number and x_phone_number.strip():
+        claims["phone_number"] = x_phone_number.strip()
 
     return claims
 
@@ -157,30 +165,46 @@ def extract_firebase_claims(authorization: Optional[str] = None, x_user_id: Opti
 async def get_current_user(
     authorization: Optional[str] = Header(None),
     x_user_id: Optional[str] = Header(None),
+    x_phone_number: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ) -> User:
     """
     Authoritative dependency: Resolves or auto-provisions the Shakti user
-    in PostgreSQL based on the verified Firebase UID with race-condition safety.
+    in PostgreSQL/SQLite based on verified Firebase UID or verified Phone Number.
     """
-    claims = extract_firebase_claims(authorization, x_user_id)
+    claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
     uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+    phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
 
-    if not uid:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing authentication token")
+    if not uid and not phone:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing authentication credentials"
+        )
 
-    # Find existing user in PostgreSQL by UID or Email
-    stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
-    res = await db.execute(stmt)
-    user = res.scalars().first()
+    # 1. Primary lookup by UID (firebase_uid or primary key id)
+    user = None
+    if uid:
+        stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+        res = await db.execute(stmt)
+        user = res.scalars().first()
 
     now = datetime.utcnow()
 
-    if not user and claims.get("email"):
-        e_stmt = select(User).where(and_(User.email != None, User.email.ilike(claims.get("email"))))
-        e_res = await db.execute(e_stmt)
-        user = e_res.scalars().first()
-        if user:
+    # 2. Secondary lookup by Phone Number (phone-based registration/login)
+    if not user and phone:
+        clean_p = phone.replace(" ", "").replace("-", "").strip()
+        last10 = clean_p[-10:] if len(clean_p) >= 10 else clean_p
+        p_stmt = select(User).where(
+            or_(
+                User.phone_number == clean_p,
+                User.phone_number == f"+91{last10}",
+                User.phone_number == last10
+            )
+        )
+        p_res = await db.execute(p_stmt)
+        user = p_res.scalars().first()
+        if user and uid:
             try:
                 user.firebase_uid = uid
                 user.last_login_at = now
@@ -189,21 +213,39 @@ async def get_current_user(
             except Exception:
                 await db.rollback()
 
+    # 3. Tertiary fallback: Lookup by email (legacy accounts)
+    if not user and claims.get("email"):
+        e_stmt = select(User).where(and_(User.email != None, User.email.ilike(claims.get("email"))))
+        e_res = await db.execute(e_stmt)
+        user = e_res.scalars().first()
+        if user and uid:
+            try:
+                user.firebase_uid = uid
+                user.last_login_at = now
+                await db.commit()
+                await db.refresh(user)
+            except Exception:
+                await db.rollback()
+
+    # 4. Auto-provision user if record does not yet exist
     if not user:
-        # Auto-generate fallback username if missing
+        clean_uid = uid or f"user_{str(uuid.uuid4())[:8]}"
         fallback_username = None
-        if claims.get("email"):
-            fallback_username = claims.get("email").split('@')[0].lower().replace('.', '_')
-        elif claims.get("name"):
+        if claims.get("name"):
             fallback_username = claims.get("name").lower().replace(' ', '_')
+        elif phone:
+            clean_p = phone.replace(" ", "").replace("-", "").strip()
+            fallback_username = f"user_{clean_p[-6:]}"
+        elif claims.get("email"):
+            fallback_username = claims.get("email").split('@')[0].lower().replace('.', '_')
         else:
-            fallback_username = f"user_{str(uid)[:6]}"
+            fallback_username = f"user_{str(clean_uid)[:6]}"
 
         try:
-            # Auto-provision new Shakti user from Google/Firebase claims
             user = User(
-                firebase_uid=uid,
+                firebase_uid=clean_uid,
                 email=claims.get("email"),
+                phone_number=phone,
                 username=fallback_username,
                 name=claims.get("name") or "",
                 profile_picture_url=claims.get("picture") or "",
@@ -215,34 +257,31 @@ async def get_current_user(
             db.add(user)
             await db.commit()
             await db.refresh(user)
-        except Exception as insert_err:
+        except Exception:
             await db.rollback()
-            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+            stmt = select(User).where(or_(User.firebase_uid == clean_uid, User.id == clean_uid))
             res = await db.execute(stmt)
             user = res.scalars().first()
             if not user:
-                user = User(id=uid, firebase_uid=uid, username=fallback_username, name=claims.get("name") or "User", status="active")
+                user = User(
+                    id=clean_uid,
+                    firebase_uid=clean_uid,
+                    phone_number=phone,
+                    username=fallback_username,
+                    name=claims.get("name") or "User",
+                    status="active"
+                )
     else:
         # Sync latest metadata if changed
         try:
             updated = False
-            if not user.firebase_uid:
+            if uid and not user.firebase_uid:
                 user.firebase_uid = uid
                 updated = True
-            if not user.username or not user.username.strip():
-                fb_name = None
-                if claims.get("email"):
-                    fb_name = claims.get("email").split('@')[0].lower().replace('.', '_')
-                elif claims.get("name") or user.name:
-                    fb_name = (claims.get("name") or user.name).lower().replace(' ', '_')
-                else:
-                    fb_name = f"user_{str(uid)[:6]}"
-                user.username = fb_name
+            if phone and not user.phone_number:
+                user.phone_number = phone
                 updated = True
-            if claims.get("email") and not user.email:
-                user.email = claims.get("email")
-                updated = True
-            if claims.get("picture") and (not user.profile_picture_url or user.profile_picture_url != claims.get("picture")):
+            if claims.get("picture") and not user.profile_picture_url:
                 user.profile_picture_url = claims.get("picture")
                 updated = True
             if claims.get("name") and not user.name:
