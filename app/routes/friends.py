@@ -71,6 +71,7 @@ async def send_connection_request(
         if sender_user.phone_number: sender_all_ids.add(sender_user.phone_number)
 
     import re
+    clean_username = target_identifier.lstrip('@').strip()
     phone_digits = re.sub(r'\D', '', target_identifier)
     if phone_digits.startswith('91') and len(phone_digits) > 10:
         phone_digits = phone_digits[2:]
@@ -80,19 +81,27 @@ async def send_connection_request(
         User.firebase_uid == target_identifier,
         User.id == target_identifier,
         User.username.ilike(target_identifier),
+        User.username.ilike(clean_username),
         User.phone_number == target_identifier,
         User.email.ilike(target_identifier)
     ]
     if phone_digits and len(phone_digits) >= 4:
         target_conditions.append(User.phone_number.ilike(f"%{phone_digits}%"))
+        target_conditions.append(User.phone_number == f"+91{phone_digits[-10:]}")
 
     target_stmt = select(User).where(or_(*target_conditions))
     res = await db.execute(target_stmt)
     target_user = res.scalars().first()
 
-    target_uid = (target_user.firebase_uid or target_user.id) if target_user else target_identifier
+    if not target_user:
+        raise HTTPException(
+            status_code=404,
+            detail=f"User '{target_identifier}' is not registered on Shakti yet. Invite them to join your Circle!"
+        )
 
-    if target_uid in sender_all_ids or (sender_user and target_user and sender_user.id == target_user.id):
+    target_uid = target_user.firebase_uid or target_user.id
+
+    if target_uid in sender_all_ids or (sender_user and sender_user.id == target_user.id):
         raise HTTPException(status_code=400, detail="Cannot send request to yourself")
 
     # Check if active connection already exists

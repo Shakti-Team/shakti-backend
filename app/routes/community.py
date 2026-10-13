@@ -342,6 +342,7 @@ async def moderate_image_endpoint(
 @router.post("/upload")
 async def upload_community_media(
     file: UploadFile = File(...),
+    folder: Optional[str] = Query("community"),
     user_id: str = Depends(get_current_user_id),
 ):
     """Secure direct multipart image upload with automatic WebP compression (Cloudflare R2 Persistent + Cloud Run proxy)."""
@@ -357,24 +358,26 @@ async def upload_community_media(
     # Smart WebP Compression & EXIF Rotation (Reduces 8MB photos to ~150KB while keeping high visual quality)
     compressed_bytes, content_type = compress_and_optimize_image(raw_bytes)
 
-    unique_name = f"{uuid.uuid4().hex}.webp"
+    clean_folder = "avatars" if (folder and folder.lower() in ["avatars", "avatar", "profile"]) else "community"
+    prefix = "avatar_" if clean_folder == "avatars" else ""
+    unique_name = f"{prefix}{uuid.uuid4().hex}.webp"
 
     # 1. Save to Cloudflare R2 Cloud Storage (Primary persistent storage across Cloud Run instances)
     from app.services.storage_service import storage_service
     if storage_service.initialized:
         try:
-            r2_key = f"community/{unique_name}"
+            r2_key = f"{clean_folder}/{unique_name}"
             await asyncio.to_thread(storage_service.upload_bytes, compressed_bytes, r2_key, content_type)
         except Exception as r2_err:
             logger.warning(f"Cloudflare R2 upload warning: {r2_err}")
 
-    # 2. Local container disk cache (/tmp/community/ and uploads/community/)
+    # 2. Local container disk cache
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    upload_folder = os.path.join(parent_dir, "uploads", "community")
+    upload_folder = os.path.join(parent_dir, "uploads", clean_folder)
     os.makedirs(upload_folder, exist_ok=True)
     file_path = os.path.join(upload_folder, unique_name)
 
-    tmp_folder = os.path.join("/tmp", "community")
+    tmp_folder = os.path.join("/tmp", clean_folder)
     os.makedirs(tmp_folder, exist_ok=True)
     tmp_file_path = os.path.join(tmp_folder, unique_name)
 
@@ -390,11 +393,12 @@ async def upload_community_media(
     except Exception:
         pass
 
-    relative_url = f"/api/community/media/{unique_name}"
+    relative_url = f"/api/community/media/{unique_name}" if clean_folder == "community" else f"/api/users/media/{unique_name}"
     return {
         "status": "success",
         "file_name": unique_name,
         "media_url": relative_url,
+        "profile_picture_url": relative_url,
         "original_size": len(raw_bytes),
         "compressed_size": len(compressed_bytes),
         "storage": "cloudflare_r2" if storage_service.initialized else "local",
@@ -417,29 +421,38 @@ async def get_community_media_file(file_name: str):
     if os.path.exists(tmp_path):
         return FileResponse(tmp_path)
 
-    # Fetch from Cloudflare R2 bucket if not on local disk
+    # Also check avatars local folder if applicable
+    avatar_local_path = os.path.join(parent_dir, "uploads", "avatars", file_name)
+    avatar_tmp_path = os.path.join("/tmp", "avatars", file_name)
+    if os.path.exists(avatar_local_path):
+        return FileResponse(avatar_local_path)
+    if os.path.exists(avatar_tmp_path):
+        return FileResponse(avatar_tmp_path)
+
+    # Fetch from Cloudflare R2 bucket if not on local disk (checks community/ then avatars/)
     from app.services.storage_service import storage_service
     if storage_service.initialized:
-        try:
-            r2_key = f"community/{file_name}"
-            response = storage_service.s3_client.get_object(
-                Bucket=storage_service.bucket_name,
-                Key=r2_key
-            )
-            content = response['Body'].read()
-            content_type = response.get('ContentType', 'image/jpeg')
-
-            # Cache locally to /tmp for fast subsequent requests on this Cloud Run container instance
-            os.makedirs(os.path.dirname(tmp_path), exist_ok=True)
+        for folder_candidate in ("community", "avatars"):
             try:
-                with open(tmp_path, "wb") as f:
-                    f.write(content)
-            except Exception:
-                pass
+                r2_key = f"{folder_candidate}/{file_name}"
+                response = storage_service.s3_client.get_object(
+                    Bucket=storage_service.bucket_name,
+                    Key=r2_key
+                )
+                content = response['Body'].read()
+                content_type = response.get('ContentType', 'image/jpeg')
 
-            return Response(content=content, media_type=content_type)
-        except Exception as e:
-            logger.error(f"Error fetching media from R2 bucket ({file_name}): {e}")
+                # Cache locally to /tmp for fast subsequent requests on this Cloud Run container instance
+                os.makedirs(os.path.dirname(tmp_path), exist_ok=True)
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(content)
+                except Exception:
+                    pass
+
+                return Response(content=content, media_type=content_type)
+            except Exception:
+                continue
 
     raise HTTPException(status_code=404, detail="Media file not found.")
 
