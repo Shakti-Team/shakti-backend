@@ -35,6 +35,7 @@ class User(Base):
     first_name = Column(String(128), default="")
     last_name = Column(String(128), default="")
     gender = Column(String(32), default="Prefer not to say")
+    age = Column(Integer, nullable=True)
     profile_picture_url = Column(Text, default="")
     is_profile_complete = Column(Boolean, default=False)
     profile_completed_at = Column(DateTime, nullable=True)
@@ -67,6 +68,7 @@ class User(Base):
             "first_name": self.first_name or "",
             "last_name": self.last_name or "",
             "gender": self.gender or "Prefer not to say",
+            "age": self.age,
             "profile_picture_url": self.profile_picture_url or "",
             "is_profile_complete": bool(self.is_profile_complete) or bool((self.first_name and self.first_name.strip()) or (self.name and self.name.strip())),
             "profile_completed_at": self.profile_completed_at.isoformat() if self.profile_completed_at else None,

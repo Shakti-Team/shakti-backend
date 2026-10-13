@@ -1,11 +1,16 @@
+import sys
 import asyncio
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 from app.database import engine
 from app.models.sql_models import Base
 
-async def run_all_migrations():
-    print("[*] Running Base.metadata.create_all to create any missing tables...")
-    async with engine.begin() as conn:
+CLOUD_POSTGRES_URL = "postgresql+asyncpg://postgres:ShaktiPass2026@34.14.205.58:5432/shakti_db"
+
+async def run_all_migrations(target_engine=None):
+    use_engine = target_engine or engine
+    print(f"[*] Running Base.metadata.create_all on {use_engine.url.render_as_string(hide_password=True)}...")
+    async with use_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     print("[+] Base.metadata.create_all completed.")
 
@@ -18,6 +23,7 @@ async def run_all_migrations():
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(128) DEFAULT ''",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name VARCHAR(128) DEFAULT ''",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(32) DEFAULT 'Prefer not to say'",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS age INTEGER",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture_url TEXT DEFAULT ''",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_profile_complete BOOLEAN DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMP",
@@ -91,7 +97,7 @@ async def run_all_migrations():
     ]
 
     print(f"[*] Executing {len(migrations)} database migrations on PostgreSQL...")
-    async with engine.begin() as conn:
+    async with use_engine.begin() as conn:
         for stmt in migrations:
             try:
                 await conn.execute(text(stmt))
@@ -101,4 +107,8 @@ async def run_all_migrations():
     print("[+] All migrations finished successfully!")
 
 if __name__ == "__main__":
-    asyncio.run(run_all_migrations())
+    if "--cloud" in sys.argv:
+        cloud_eng = create_async_engine(CLOUD_POSTGRES_URL, echo=False)
+        asyncio.run(run_all_migrations(target_engine=cloud_eng))
+    else:
+        asyncio.run(run_all_migrations())

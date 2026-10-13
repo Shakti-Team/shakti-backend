@@ -87,6 +87,7 @@ class ProfileCompleteRequest(BaseModel):
     first_name: str
     last_name: str
     gender: str
+    age: Optional[int] = None
     username: Optional[str] = None
     phone_number: Optional[str] = None
     username_suffix: Optional[str] = ""
@@ -99,6 +100,7 @@ class ProfileUpdateRequest(BaseModel):
     first_name: Optional[str] = None
     last_name: Optional[str] = None
     gender: Optional[str] = None
+    age: Optional[int] = None
     phone_number: Optional[str] = None
     preferred_language: Optional[str] = None
     city_id: Optional[str] = None
@@ -368,6 +370,8 @@ async def complete_profile(
     user.last_name = last_name
     user.name = f"{first_name} {last_name}".strip()
     user.gender = req.gender
+    if req.age is not None:
+        user.age = req.age
     user.preferred_language = req.preferred_language or "en"
     if req.city_id:
         user.city_id = req.city_id
@@ -523,6 +527,7 @@ async def verify_otp(
             "last_name": existing_user.last_name or "",
             "profile_picture_url": existing_user.profile_picture_url or "",
             "is_profile_complete": bool(existing_user.is_profile_complete),
+            "age": existing_user.age,
             "emergency_contacts": existing_user.emergency_contacts or [],
         }
 
@@ -550,6 +555,8 @@ async def update_my_profile(
         user.name = f"{user.first_name} {user.last_name}".strip()
     if req.gender is not None:
         user.gender = req.gender
+    if req.age is not None:
+        user.age = req.age
     if req.preferred_language is not None:
         user.preferred_language = req.preferred_language
     if req.city_id is not None:
@@ -997,57 +1004,6 @@ async def get_suggestions(
             })
     except Exception as e:
         logger.error(f"Get suggestions error: {e}", exc_info=True)
-
-    # If database has few users, supplement with curated community safety leads
-    if len(result) < 6:
-        user_city = user.city_name if user else None
-        defaults = [
-            {
-                "user_id": "shakti_safety_team",
-                "id": "shakti_safety_team",
-                "username": "shakti_safety",
-                "name": "Shakti Safety Desk",
-                "profile_picture_url": "https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&fit=crop",
-                "city_name": user_city or "All Cities",
-                "subtitle": "24/7 Verified Emergency Support",
-                "is_profile_complete": True,
-                "is_friend": "shakti_safety_team" in friend_ids,
-                "is_pending": "shakti_safety_team" in sent_pending_ids,
-                "connection_status": "friend" if "shakti_safety_team" in friend_ids else ("pending_sent" if "shakti_safety_team" in sent_pending_ids else "none"),
-                "tags": ["🛡️ Verified", "Emergency Support"],
-            },
-            {
-                "user_id": "women_helpline_ambassador",
-                "id": "women_helpline_ambassador",
-                "username": "helpline_ambassador",
-                "name": "Pooja Sharma (Ambassador)",
-                "profile_picture_url": "https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150&fit=crop",
-                "city_name": user_city or "Mumbai",
-                "subtitle": "City Safety Ambassador",
-                "is_profile_complete": True,
-                "is_friend": "women_helpline_ambassador" in friend_ids,
-                "is_pending": "women_helpline_ambassador" in sent_pending_ids,
-                "connection_status": "friend" if "women_helpline_ambassador" in friend_ids else ("pending_sent" if "women_helpline_ambassador" in sent_pending_ids else "none"),
-                "tags": ["📍 Nearby", "Safety Lead"],
-            },
-            {
-                "user_id": "campus_safety_circle",
-                "id": "campus_safety_circle",
-                "username": "campus_safety",
-                "name": "Campus Safety Circle",
-                "profile_picture_url": "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&fit=crop",
-                "city_name": user_city or "Pune",
-                "subtitle": "Student & College Network",
-                "is_profile_complete": True,
-                "is_friend": "campus_safety_circle" in friend_ids,
-                "is_pending": "campus_safety_circle" in sent_pending_ids,
-                "connection_status": "friend" if "campus_safety_circle" in friend_ids else ("pending_sent" if "campus_safety_circle" in sent_pending_ids else "none"),
-                "tags": ["🎓 Campus", "Circle"],
-            }
-        ]
-        for d in defaults:
-            if not any(r["user_id"] == d["user_id"] for r in result):
-                result.append(d)
 
     return result
 
