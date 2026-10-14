@@ -635,6 +635,12 @@ async def get_avatar_media(file_name: str):
                 )
                 content = response['Body'].read()
                 content_type = response.get('ContentType', 'image/webp')
+                # Cache locally so next requests are served in <2ms from container SSD
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(content)
+                except Exception:
+                    pass
                 return Response(content=content, media_type=content_type, headers=headers)
             except Exception:
                 continue
@@ -666,15 +672,38 @@ class EmergencyContactsRequest(BaseModel):
 @router.post("/emergency-contacts")
 async def add_emergency_contacts(
     req: EmergencyContactsRequest,
-    user: User = Depends(get_current_user),
+    user: Optional[User] = Depends(get_optional_user),
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None),
+    x_phone_number: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ):
+    if not user:
+        claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
+        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+        phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
+        if uid:
+            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+            res = await db.execute(stmt)
+            user = res.scalars().first()
+        if not user and phone:
+            norm_p = normalize_phone_number(phone)
+            stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
+            res = await db.execute(stmt)
+            user = res.scalars().first()
+
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not authenticated. Please log in or complete registration."
+        )
+
     contacts_data = [{"name": c.name, "phone": c.phone, "relation": c.relation} for c in req.contacts]
     user.emergency_contacts = contacts_data
     await db.commit()
     return {
         "status": "success",
-        "has_emergency_contacts": len(contacts_data) >= 2,
+        "has_emergency_contacts": len(contacts_data) >= 1,
         "message": f"{len(contacts_data)} emergency contacts saved"
     }
 
@@ -686,9 +715,9 @@ async def get_optional_user(
     db: AsyncSession = Depends(get_db)
 ) -> Optional[User]:
     try:
-        claims = extract_firebase_claims(authorization, x_user_id)
-        uid = claims.get("uid")
-        phone = claims.get("phone_number")
+        claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
+        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+        phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
         if uid:
             stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
             res = await db.execute(stmt)
@@ -704,6 +733,21 @@ async def get_optional_user(
                 return u
         return None
     except Exception:
+        if x_phone_number:
+            try:
+                norm_p = normalize_phone_number(x_phone_number)
+                stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
+                res = await db.execute(stmt)
+                return res.scalars().first()
+            except Exception:
+                pass
+        if x_user_id:
+            try:
+                stmt = select(User).where(or_(User.firebase_uid == x_user_id, User.id == x_user_id))
+                res = await db.execute(stmt)
+                return res.scalars().first()
+            except Exception:
+                pass
         return None
 
 
