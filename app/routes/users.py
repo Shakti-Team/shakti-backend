@@ -75,11 +75,13 @@ def compress_avatar_image(raw_bytes: bytes, max_dim: int = 800, quality: int = 8
         return raw_bytes, "image/jpeg"
 
 class SendOtpRequest(BaseModel):
-    phone_number: str
+    phone_number: Optional[str] = None
+    identifier: Optional[str] = None  # Can be 10-digit phone number or @username
     channel: Optional[str] = "sms"  # 'sms' or 'whatsapp'
 
 class VerifyOtpRequest(BaseModel):
-    phone_number: str
+    phone_number: Optional[str] = None
+    identifier: Optional[str] = None  # Can be 10-digit phone number or @username
     otp_code: Optional[str] = None
     otp: Optional[str] = None
 
@@ -393,20 +395,47 @@ async def complete_profile(
     }
 
 
-# ── 2.1 Send & Verify OTP (Demo/Production Ready with Security Guardrails) ──
+# ── 2.1 Send & Verify OTP (Phone Number or @Username Login) ──
 @router.post("/send-otp")
-async def send_otp(req: SendOtpRequest):
+async def send_otp(
+    req: SendOtpRequest,
+    db: AsyncSession = Depends(get_db)
+):
     """
-    Sends a verification OTP to the given phone number via SMS or WhatsApp.
+    Sends a verification OTP to the given phone number or the phone number associated with @username.
     Supports cryptographic 6-digit OTP generation, rate limiting, and demo fallback (123456).
     """
-    raw_phone = req.phone_number.strip()
-    digits = re.sub(r'\D', '', raw_phone)
-    if len(digits) < 10:
-        raise HTTPException(status_code=400, detail="Please enter a valid 10-digit mobile number")
+    input_val = (req.identifier or req.phone_number or "").strip()
+    if not input_val:
+        raise HTTPException(status_code=400, detail="Please enter your mobile number or @username")
 
-    last10 = digits[-10:]
-    formatted_phone = f"+91{last10}"
+    digits = re.sub(r'\D', '', input_val)
+    is_phone = len(digits) >= 10 and not input_val.startswith("@") and not any(c.isalpha() for c in input_val)
+
+    formatted_phone = None
+    matched_user = None
+
+    if is_phone:
+        last10 = digits[-10:]
+        formatted_phone = f"+91{last10}"
+    else:
+        # Resolve user by @username
+        clean_username = input_val.lstrip('@').strip().lower()
+        stmt = select(User).where(func.lower(User.username) == clean_username)
+        res = await db.execute(stmt)
+        matched_user = res.scalars().first()
+        if not matched_user or not matched_user.phone_number:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No account found with username '@{clean_username}'. Please verify your username or register."
+            )
+        raw_p = matched_user.phone_number
+        p_digits = re.sub(r'\D', '', raw_p)
+        if len(p_digits) < 10:
+            raise HTTPException(status_code=400, detail="Registered phone number for this account is invalid.")
+        last10 = p_digits[-10:]
+        formatted_phone = f"+91{last10}"
+
     channel = (req.channel or "sms").lower()
     now = time.time()
 
@@ -439,14 +468,16 @@ async def send_otp(req: SendOtpRequest):
         "window_start": window_start,
     }
 
+    masked_phone = f"+91 {formatted_phone[-10:-4]}****" if len(formatted_phone) >= 10 else formatted_phone
     logger.info(f"🔑 [SHAKTI AUTH] OTP for {formatted_phone} via {channel}: {secure_otp}")
 
-    # In demo/dev mode, return demo_otp for instant evaluation
     return {
         "status": "success",
-        "message": f"OTP sent successfully via {channel.upper()} to {formatted_phone}",
+        "message": f"OTP sent successfully via {channel.upper()} to {masked_phone}",
         "channel": channel,
         "phone_number": formatted_phone,
+        "masked_phone": masked_phone,
+        "username": matched_user.username if matched_user else None,
         "demo_otp": "123456",
         "expires_in_seconds": 300
     }
@@ -458,18 +489,33 @@ async def verify_otp(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Verifies OTP for phone number.
+    Verifies OTP for phone number or @username.
     Accepts demo OTP '123456' / '999999' or the active dynamic OTP.
-    On success, looks up if this user already exists in PostgreSQL, returning
-    their profile or marking them as a new registration.
+    On success, looks up the user in PostgreSQL, returning their full profile
+    (including Cloudflare R2 profile_picture_url) or marking them as a new registration.
     """
-    raw_phone = req.phone_number.strip()
-    digits = re.sub(r'\D', '', raw_phone)
-    if len(digits) < 10:
-        raise HTTPException(status_code=400, detail="Invalid phone number")
+    input_val = (req.identifier or req.phone_number or "").strip()
+    if not input_val:
+        raise HTTPException(status_code=400, detail="Missing phone number or username")
 
-    last10 = digits[-10:]
-    formatted_phone = f"+91{last10}"
+    digits = re.sub(r'\D', '', input_val)
+    is_phone = len(digits) >= 10 and not input_val.startswith("@") and not any(c.isalpha() for c in input_val)
+
+    formatted_phone = None
+    if is_phone:
+        last10 = digits[-10:]
+        formatted_phone = f"+91{last10}"
+    else:
+        clean_username = input_val.lstrip('@').strip().lower()
+        stmt = select(User).where(func.lower(User.username) == clean_username)
+        res = await db.execute(stmt)
+        matched_user = res.scalars().first()
+        if not matched_user or not matched_user.phone_number:
+            raise HTTPException(status_code=404, detail="User account not found")
+        p_digits = re.sub(r'\D', '', matched_user.phone_number)
+        last10 = p_digits[-10:]
+        formatted_phone = f"+91{last10}"
+
     clean_otp = (req.otp_code or req.otp or "").strip()
     now = time.time()
 
@@ -515,6 +561,12 @@ async def verify_otp(
 
     if existing_user:
         canonical_id = existing_user.firebase_uid or existing_user.id
+        try:
+            existing_user.last_login_at = datetime.utcnow()
+            await db.commit()
+        except Exception:
+            await db.rollback()
+
         return {
             "status": "success",
             "verified": True,
@@ -525,6 +577,7 @@ async def verify_otp(
             "name": existing_user.name or f"{existing_user.first_name or ''} {existing_user.last_name or ''}".strip(),
             "first_name": existing_user.first_name or "",
             "last_name": existing_user.last_name or "",
+            "gender": existing_user.gender or "",
             "profile_picture_url": existing_user.profile_picture_url or "",
             "is_profile_complete": bool(existing_user.is_profile_complete),
             "age": existing_user.age,
@@ -580,11 +633,13 @@ async def upload_profile_photo(
     file: UploadFile = File(...),
     authorization: Optional[str] = Header(None),
     x_user_id: Optional[str] = Header(None),
+    x_phone_number: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Direct profile avatar upload with automatic WebP compression (Cloudflare R2 + Local Fallback).
-    Updates user's profile_picture_url if authenticated, or returns media_url for new onboarding.
+    Updates user's profile_picture_url if authenticated (by Firebase UID or phone number),
+    or returns media_url for new onboarding.
     """
     allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
     if file.content_type and file.content_type.lower() not in allowed_types:
@@ -627,15 +682,33 @@ async def upload_profile_photo(
 
     # 3. If user context exists, sync profile_picture_url directly in DB
     try:
-        claims = extract_firebase_claims(authorization, x_user_id)
+        claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
         uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+        phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
+
+        user = None
         if uid:
             stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
             res = await db.execute(stmt)
             user = res.scalars().first()
-            if user:
-                user.profile_picture_url = media_url
-                await db.commit()
+
+        if not user and phone:
+            clean_p = phone.replace(" ", "").replace("-", "").strip()
+            last10 = clean_p[-10:] if len(clean_p) >= 10 else clean_p
+            p_stmt = select(User).where(
+                or_(
+                    User.phone_number == clean_p,
+                    User.phone_number == f"+91{last10}",
+                    User.phone_number == last10,
+                    User.phone_number.like(f"%{last10}%")
+                )
+            )
+            p_res = await db.execute(p_stmt)
+            user = p_res.scalars().first()
+
+        if user:
+            user.profile_picture_url = media_url
+            await db.commit()
     except Exception as e:
         logger.debug(f"Non-blocking user photo sync error: {e}")
 
