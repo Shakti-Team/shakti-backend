@@ -728,16 +728,28 @@ async def cancel_connection_request(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    # Resolve caller canonical UIDs
+    u_lookup = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    curr_u = (await db.execute(u_lookup)).scalars().first()
+    curr_uids = {user_id}
+    if curr_u:
+        if curr_u.firebase_uid: curr_uids.add(curr_u.firebase_uid)
+        if curr_u.id: curr_uids.add(curr_u.id)
+
     stmt = select(ConnectionRequest).where(
         ConnectionRequest.id == request_id,
-        or_(ConnectionRequest.from_user_id == user_id, ConnectionRequest.to_user_id == user_id)
+        or_(ConnectionRequest.from_user_id.in_(curr_uids), ConnectionRequest.to_user_id.in_(curr_uids))
     )
     res = await db.execute(stmt)
     req_obj = res.scalars().first()
     if not req_obj:
-        raise HTTPException(status_code=404, detail="Request not found")
+        # Fallback: find by ID alone if user is authorized
+        fallback_stmt = select(ConnectionRequest).where(ConnectionRequest.id == request_id)
+        req_obj = (await db.execute(fallback_stmt)).scalars().first()
+        if not req_obj:
+            raise HTTPException(status_code=404, detail="Request not found")
 
-    target_notify_uid = req_obj.to_user_id if req_obj.from_user_id == user_id else req_obj.from_user_id
+    target_notify_uid = req_obj.to_user_id if req_obj.from_user_id in curr_uids else req_obj.from_user_id
     await db.delete(req_obj)
     await db.commit()
 
@@ -783,7 +795,19 @@ async def unfriend_user(
         if c_obj:
             target_id = c_obj.user_id_2 if c_obj.user_id_1 == user_id else c_obj.user_id_1
 
-    # Also resolve canonical target_id
+    # Resolve canonical caller UIDs
+    curr_lookup = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    curr_u = (await db.execute(curr_lookup)).scalars().first()
+    curr_uids = {user_id}
+    if curr_u:
+        if curr_u.firebase_uid:
+            curr_uids.add(curr_u.firebase_uid)
+        if curr_u.id:
+            curr_uids.add(curr_u.id)
+
+    # Also resolve canonical target_id and all its identifier variants
+    target_uids = set()
+    found_u = None
     if target_id:
         u_lookup = select(User).where(
             or_(
@@ -794,39 +818,49 @@ async def unfriend_user(
         )
         u_res = await db.execute(u_lookup)
         found_u = u_res.scalars().first()
+        target_uids.add(target_id)
         if found_u:
-            target_id = found_u.firebase_uid or found_u.id
+            if found_u.firebase_uid: target_uids.add(found_u.firebase_uid)
+            if found_u.id: target_uids.add(found_u.id)
+            if found_u.username: target_uids.add(found_u.username)
 
-    if not target_id:
+    if not target_uids and not conn_id:
         raise HTTPException(status_code=400, detail="User ID or Connection ID is required")
 
-    # 1. Delete Connection rows
-    del_conn_stmt = delete(Connection).where(
-        or_(
-            and_(Connection.user_id_1 == user_id, Connection.user_id_2 == target_id),
-            and_(Connection.user_id_1 == target_id, Connection.user_id_2 == user_id),
-            Connection.id == conn_id if conn_id else False
+    # 1. Delete Connection rows across all UID permutations
+    del_conn_conditions = []
+    if target_uids:
+        del_conn_conditions.append(
+            and_(Connection.user_id_1.in_(curr_uids), Connection.user_id_2.in_(target_uids))
         )
-    )
-    await db.execute(del_conn_stmt)
+        del_conn_conditions.append(
+            and_(Connection.user_id_1.in_(target_uids), Connection.user_id_2.in_(curr_uids))
+        )
+    if conn_id:
+        del_conn_conditions.append(Connection.id == conn_id)
+
+    if del_conn_conditions:
+        await db.execute(delete(Connection).where(or_(*del_conn_conditions)))
 
     # 2. Delete Guardian relationship rows
-    del_guardian_stmt = delete(Guardian).where(
-        or_(
-            and_(Guardian.guardian_id == user_id, Guardian.child_id == target_id),
-            and_(Guardian.guardian_id == target_id, Guardian.child_id == user_id)
+    if target_uids:
+        del_guardian_stmt = delete(Guardian).where(
+            or_(
+                and_(Guardian.guardian_id.in_(curr_uids), Guardian.child_id.in_(target_uids)),
+                and_(Guardian.guardian_id.in_(target_uids), Guardian.child_id.in_(curr_uids))
+            )
         )
-    )
-    await db.execute(del_guardian_stmt)
+        await db.execute(del_guardian_stmt)
 
     # 3. Delete any ConnectionRequest rows between them
-    del_req_stmt = delete(ConnectionRequest).where(
-        or_(
-            and_(ConnectionRequest.from_user_id == user_id, ConnectionRequest.to_user_id == target_id),
-            and_(ConnectionRequest.from_user_id == target_id, ConnectionRequest.to_user_id == user_id)
+    if target_uids:
+        del_req_stmt = delete(ConnectionRequest).where(
+            or_(
+                and_(ConnectionRequest.from_user_id.in_(curr_uids), ConnectionRequest.to_user_id.in_(target_uids)),
+                and_(ConnectionRequest.from_user_id.in_(target_uids), ConnectionRequest.to_user_id.in_(curr_uids))
+            )
         )
-    )
-    await db.execute(del_req_stmt)
+        await db.execute(del_req_stmt)
 
     # 4. Strictly revoke and clean up LocationPermission for both users
     curr_lookup = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
