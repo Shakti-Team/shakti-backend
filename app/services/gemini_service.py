@@ -1,11 +1,13 @@
 import logging
 import os
 import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", message=".*google.generativeai.*")
+
 import httpx
 import google.generativeai as genai
 from app.config import settings
-
-warnings.filterwarnings("ignore", category=FutureWarning)
 
 logger = logging.getLogger(__name__)
 

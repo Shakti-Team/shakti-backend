@@ -284,6 +284,50 @@ async def get_current_user_id(
     return user.firebase_uid or user.id
 
 
+async def get_optional_user(
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None),
+    x_phone_number: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db)
+) -> Optional[User]:
+    try:
+        claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
+        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
+        phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
+        if uid:
+            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+            res = await db.execute(stmt)
+            u = res.scalars().first()
+            if u:
+                return u
+        if phone:
+            norm_p = normalize_phone_number(phone)
+            stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
+            res = await db.execute(stmt)
+            u = res.scalars().first()
+            if u:
+                return u
+        return None
+    except Exception:
+        if x_phone_number:
+            try:
+                norm_p = normalize_phone_number(x_phone_number)
+                stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
+                res = await db.execute(stmt)
+                return res.scalars().first()
+            except Exception:
+                pass
+        if x_user_id:
+            try:
+                stmt = select(User).where(or_(User.firebase_uid == x_user_id, User.id == x_user_id))
+                res = await db.execute(stmt)
+                return res.scalars().first()
+            except Exception:
+                pass
+        return None
+
+
+
 # ── 1. Authoritative Current User Profile ──
 @router.get("/me")
 async def get_my_profile(
@@ -708,47 +752,6 @@ async def add_emergency_contacts(
     }
 
 
-async def get_optional_user(
-    authorization: Optional[str] = Header(None),
-    x_user_id: Optional[str] = Header(None),
-    x_phone_number: Optional[str] = Header(None),
-    db: AsyncSession = Depends(get_db)
-) -> Optional[User]:
-    try:
-        claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
-        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
-        phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
-        if uid:
-            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
-            res = await db.execute(stmt)
-            u = res.scalars().first()
-            if u:
-                return u
-        if phone:
-            norm_p = normalize_phone_number(phone)
-            stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
-            res = await db.execute(stmt)
-            u = res.scalars().first()
-            if u:
-                return u
-        return None
-    except Exception:
-        if x_phone_number:
-            try:
-                norm_p = normalize_phone_number(x_phone_number)
-                stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
-                res = await db.execute(stmt)
-                return res.scalars().first()
-            except Exception:
-                pass
-        if x_user_id:
-            try:
-                stmt = select(User).where(or_(User.firebase_uid == x_user_id, User.id == x_user_id))
-                res = await db.execute(stmt)
-                return res.scalars().first()
-            except Exception:
-                pass
-        return None
 
 
 # ── 6. Search Users ──

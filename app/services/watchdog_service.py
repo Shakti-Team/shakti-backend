@@ -122,8 +122,9 @@ async def check_late_arrivals():
     now = datetime.utcnow()
     async with get_db_context() as session:
         stmt = select(ActiveTrip).where(
-            ActiveTrip.status == "in_progress",
-            ActiveTrip.expected_arrival < now
+            ActiveTrip.status.in_(["active", "in_progress"]),
+            ActiveTrip.expected_arrival_time != None,
+            ActiveTrip.expected_arrival_time < now
         )
         res = await session.execute(stmt)
         overdue_trips = res.scalars().all()
@@ -137,7 +138,7 @@ async def check_late_arrivals():
             child_u = u_res.scalars().first()
             child_name = (child_u.name or child_u.first_name or "Your child") if child_u else "Your child"
 
-            delay_mins = int((now - trip.expected_arrival).total_seconds() / 60)
+            delay_mins = int((now - trip.expected_arrival_time).total_seconds() / 60) if trip.expected_arrival_time else 0
             title = f"⏱️ Late Arrival Alert: {child_name}"
             body = (
                 f"{child_name} has not arrived at destination "

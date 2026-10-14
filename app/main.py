@@ -2,6 +2,10 @@ import logging
 import time
 import os
 import asyncio
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", message=".*google.*")
 from typing import Optional
 from datetime import datetime
 from contextlib import asynccontextmanager
