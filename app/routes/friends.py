@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, desc
 
 from app.database import get_db, get_db_context
-from app.models.sql_models import User, Connection, ConnectionRequest, Guardian, ChatMessage, LocationPermission
+from app.models.sql_models import User, Connection, ConnectionRequest, Guardian, ChatMessage, LocationPermission, Notification
 from app.services.realtime_service import realtime_service
 from app.services.location_service import location_service
 from app.routes.users import get_current_user_id
@@ -24,6 +24,10 @@ router = APIRouter(prefix="/api/friends", tags=["Friends"])
 class FriendRequest(BaseModel):
     target_user_id: str
     connection_type: str = "friend"  # 'friend' or 'parent'
+
+class QrConnectRequest(BaseModel):
+    target_user_id: str
+    connection_type: str = "parent"  # 'parent' or 'friend'
 
 class AcceptRequest(BaseModel):
     request_id: str
@@ -368,6 +372,177 @@ async def reject_connection_request(
     request.updated_at = datetime.datetime.utcnow()
     await db.commit()
     return {"status": "success", "message": "Request rejected"}
+
+
+@router.post("/qr-connect")
+async def qr_instant_connect(
+    req: QrConnectRequest,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Direct instant connection endpoint for Parent/Friend QR code scanning.
+    Bypasses waiting for request acceptance since both parties are physically present.
+    Creates active connection, enables mutual location permission, creates guardian link if parent,
+    and dispatches instant notifications and real-time socket events.
+    """
+    target_identifier = req.target_user_id.strip()
+    if not target_identifier:
+        raise HTTPException(status_code=400, detail="Target user ID is required")
+
+    # Resolve canonical sender
+    s_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    s_res = await db.execute(s_stmt)
+    sender_user = s_res.scalars().first()
+    canonical_sender = (sender_user.firebase_uid or sender_user.id) if sender_user else user_id
+    sender_all_ids = {user_id, canonical_sender}
+    if sender_user:
+        if sender_user.firebase_uid: sender_all_ids.add(sender_user.firebase_uid)
+        if sender_user.id: sender_all_ids.add(sender_user.id)
+        if sender_user.phone_number: sender_all_ids.add(sender_user.phone_number)
+
+    import re
+    clean_username = target_identifier.lstrip('@').strip()
+    phone_digits = re.sub(r'\D', '', target_identifier)
+    if phone_digits.startswith('91') and len(phone_digits) > 10:
+        phone_digits = phone_digits[2:]
+
+    # Look up target user
+    target_conditions = [
+        User.firebase_uid == target_identifier,
+        User.id == target_identifier,
+        User.username.ilike(target_identifier),
+        User.username.ilike(clean_username),
+        User.phone_number == target_identifier,
+        User.email.ilike(target_identifier)
+    ]
+    if phone_digits and len(phone_digits) >= 4:
+        target_conditions.append(User.phone_number.ilike(f"%{phone_digits}%"))
+        target_conditions.append(User.phone_number == f"+91{phone_digits[-10:]}")
+
+    target_stmt = select(User).where(or_(*target_conditions))
+    t_res = await db.execute(target_stmt)
+    target_user = t_res.scalars().first()
+
+    if not target_user:
+        raise HTTPException(
+            status_code=404,
+            detail=f"User '{target_identifier}' was not found on Shakti."
+        )
+
+    target_uid = target_user.firebase_uid or target_user.id
+
+    if target_uid in sender_all_ids or (sender_user and sender_user.id == target_user.id):
+        raise HTTPException(status_code=400, detail="Cannot connect with yourself")
+
+    conn_type = req.connection_type
+    type_display = "Parent / Guardian" if conn_type in ("parent", "guardian") else "Friend"
+    sender_name = sender_user.name if sender_user and sender_user.name else (sender_user.username if sender_user else "Shakti User")
+
+    # 1. Create or update active Connection
+    exist_conn_stmt = select(Connection).where(
+        or_(
+            and_(Connection.user_id_1 == canonical_sender, Connection.user_id_2 == target_uid),
+            and_(Connection.user_id_1 == target_uid, Connection.user_id_2 == canonical_sender),
+        )
+    )
+    existing_conn = (await db.execute(exist_conn_stmt)).scalars().first()
+    if existing_conn:
+        if conn_type in ("parent", "guardian"):
+            existing_conn.connection_type = "parent"
+        existing_conn.created_at = datetime.datetime.utcnow()
+    else:
+        new_conn = Connection(
+            user_id_1=canonical_sender,
+            user_id_2=target_uid,
+            connection_type="parent" if conn_type in ("parent", "guardian") else "friend",
+        )
+        db.add(new_conn)
+
+    # 2. Mark any pending ConnectionRequests between them as accepted
+    pending_stmt = select(ConnectionRequest).where(
+        or_(
+            and_(ConnectionRequest.from_user_id == canonical_sender, ConnectionRequest.to_user_id == target_uid),
+            and_(ConnectionRequest.from_user_id == target_uid, ConnectionRequest.to_user_id == canonical_sender),
+        ),
+        ConnectionRequest.status == "pending"
+    )
+    pending_requests = (await db.execute(pending_stmt)).scalars().all()
+    for pr in pending_requests:
+        pr.status = "accepted"
+        pr.updated_at = datetime.datetime.utcnow()
+
+    # 3. Automatically ensure mutual location permissions
+    for owner, peer in [(canonical_sender, target_uid), (target_uid, canonical_sender)]:
+        p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
+        p_res = await db.execute(p_stmt)
+        perm = p_res.scalars().first()
+        if perm:
+            shared = list(perm.shared_with or [])
+            if peer not in shared:
+                shared.append(peer)
+                perm.shared_with = shared
+            perm.enabled = True
+            perm.updated_at = datetime.datetime.utcnow()
+        else:
+            perm = LocationPermission(
+                owner_id=owner,
+                shared_with=[peer],
+                enabled=True,
+            )
+            db.add(perm)
+
+    # 4. If parent connection, establish guardian link
+    if conn_type in ("parent", "guardian"):
+        try:
+            from app.services.parental_service import create_guardian_link
+            await create_guardian_link(guardian_id=canonical_sender, child_id=target_uid)
+        except Exception as e:
+            logger.debug(f"Guardian link note: {e}")
+
+    # 5. Insert Notification record for target user so it displays in Notifications screen
+    try:
+        notif = Notification(
+            user_id=target_uid,
+            title=f"🛡️ Connected as {type_display}",
+            message=f"{sender_name} scanned your QR code and joined your Safety Circle as {type_display}.",
+            type="parental_alert" if conn_type in ("parent", "guardian") else "friend_request",
+            is_read=False,
+        )
+        db.add(notif)
+    except Exception as e:
+        logger.debug(f"Notification insert note: {e}")
+
+    await db.commit()
+
+    # 6. Notify target user via WebSocket and FCM push notification
+    target_payload = {
+        "type": "friend_connected",
+        "title": f"🛡️ Connected as {type_display}",
+        "message": f"{sender_name} joined your Circle via QR Code as {type_display}.",
+        "connection_type": conn_type,
+        "user_id": canonical_sender,
+        "name": sender_name,
+        "timestamp": datetime.datetime.utcnow().isoformat(),
+    }
+    await _notify_user_connection_event(
+        target_user,
+        target_payload,
+        f"🛡️ Connected as {type_display}",
+        f"{sender_name} scanned your QR code and joined your Safety Circle on Shakti."
+    )
+
+    return {
+        "status": "success",
+        "message": f"Successfully connected with {target_user.name or target_user.username} as {type_display}!",
+        "connection_type": conn_type,
+        "target_user": {
+            "id": target_uid,
+            "name": target_user.name or target_user.username,
+            "username": target_user.username,
+            "profile_picture_url": target_user.profile_picture_url or "",
+        }
+    }
 
 
 @router.get("/list")
