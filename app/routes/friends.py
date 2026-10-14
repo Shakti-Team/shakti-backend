@@ -59,6 +59,50 @@ async def send_connection_request(
     if not target_identifier:
         raise HTTPException(status_code=400, detail="Target user ID is required")
 
+async def _notify_user_connection_event(target_user: User, payload: dict, fcm_title: str, fcm_body: str):
+    """
+    Sends a real-time event to all active WebSocket connections for target_user
+    and dispatches a high-priority FCM notification so the target's device receives it reliably.
+    """
+    notify_ids = set()
+    if target_user.firebase_uid:
+        notify_ids.add(str(target_user.firebase_uid))
+    if target_user.id:
+        notify_ids.add(str(target_user.id))
+    if target_user.phone_number:
+        notify_ids.add(str(target_user.phone_number))
+
+    for uid in notify_ids:
+        try:
+            await realtime_service.send_personal_message(uid, payload)
+        except Exception as e:
+            logger.debug(f"WS notify error for {uid}: {e}")
+
+    # Dispatch FCM push notification
+    try:
+        from app.services.parental_service import send_fcm_notification
+        for candidate_id in [target_user.firebase_uid, target_user.id]:
+            if candidate_id:
+                await send_fcm_notification(
+                    str(candidate_id),
+                    fcm_title,
+                    fcm_body,
+                    payload
+                )
+    except Exception as e:
+        logger.warning(f"FCM notify error for {target_user.id}: {e}")
+
+
+@router.post("/request")
+async def send_connection_request(
+    req: FriendRequest,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    target_identifier = req.target_user_id.strip()
+    if not target_identifier:
+        raise HTTPException(status_code=400, detail="Target user ID is required")
+
     # Resolve canonical sender user
     s_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
     s_res = await db.execute(s_stmt)
@@ -113,13 +157,25 @@ async def send_connection_request(
     )
     existing_conn = (await db.execute(exist_conn_stmt)).scalars().first()
     if existing_conn:
-        if req.connection_type == "parent" and existing_conn.connection_type != "parent":
-            existing_conn.connection_type = "parent"
+        if req.connection_type in ("parent", "child") and existing_conn.connection_type != req.connection_type:
+            existing_conn.connection_type = req.connection_type
             await db.commit()
         return {
             "status": "success",
             "message": "You are already connected with this user"
         }
+
+    sender_name = sender_user.name if sender_user and sender_user.name else (sender_user.username if sender_user else "Someone")
+    sender_username = sender_user.username if sender_user and sender_user.username else sender_name
+    sender_pic = sender_user.profile_picture_url or ""
+    conn_type = req.connection_type
+
+    if conn_type in ("parent", "guardian"):
+        type_display = "Parent / Guardian"
+    elif conn_type in ("child", "child_to_parent"):
+        type_display = "Child / Ward"
+    else:
+        type_display = "Friend"
 
     # Check if a pending request already exists
     stmt = select(ConnectionRequest).where(
@@ -134,20 +190,30 @@ async def send_connection_request(
         existing.updated_at = datetime.datetime.utcnow()
         await db.commit()
 
-        # Re-notify target user via WebSocket
-        sender_name = sender_user.name if sender_user and sender_user.name else (sender_user.username if sender_user else "Someone")
-        await realtime_service.send_personal_message(target_uid, {
+        req_payload = {
             "type": "friend_request",
-            "title": "New Request",
-            "message": f"{sender_name} sent you a {req.connection_type} request.",
+            "title": f"New {type_display} Request",
+            "message": f"{sender_name} sent you a {type_display} connection request.",
             "from_user_id": canonical_sender,
+            "from_username": sender_username,
+            "from_name": sender_name,
+            "username": sender_username,
+            "name": sender_name,
+            "profile_picture_url": sender_pic,
             "connection_type": req.connection_type,
-            "request_id": existing.id
-        })
+            "request_id": existing.id,
+            "timestamp": datetime.datetime.utcnow().isoformat(),
+        }
+        await _notify_user_connection_event(
+            target_user,
+            req_payload,
+            f"New {type_display} Request",
+            f"{sender_name} sent you a {type_display} connection request on Shakti."
+        )
 
         return {
             "status": "success",
-            "message": f"{req.connection_type.capitalize()} request refreshed & sent",
+            "message": f"{type_display} request refreshed & sent",
             "request_id": existing.id
         }
 
@@ -160,20 +226,30 @@ async def send_connection_request(
     db.add(conn_req)
     await db.commit()
 
-    # Notify target user via WebSocket
-    sender_name = sender_user.name if sender_user and sender_user.name else (sender_user.username if sender_user else "Someone")
-    await realtime_service.send_personal_message(target_uid, {
+    req_payload = {
         "type": "friend_request",
-        "title": "New Request",
-        "message": f"{sender_name} sent you a {req.connection_type} request.",
+        "title": f"New {type_display} Request",
+        "message": f"{sender_name} sent you a {type_display} connection request.",
         "from_user_id": canonical_sender,
+        "from_username": sender_username,
+        "from_name": sender_name,
+        "username": sender_username,
+        "name": sender_name,
+        "profile_picture_url": sender_pic,
         "connection_type": req.connection_type,
-        "request_id": conn_req.id
-    })
+        "request_id": conn_req.id,
+        "timestamp": datetime.datetime.utcnow().isoformat(),
+    }
+    await _notify_user_connection_event(
+        target_user,
+        req_payload,
+        f"New {type_display} Request",
+        f"{sender_name} sent you a {type_display} connection request on Shakti."
+    )
 
     return {
         "status": "success",
-        "message": f"{req.connection_type.capitalize()} request sent",
+        "message": f"{type_display} request sent",
         "request_id": conn_req.id
     }
 
@@ -265,19 +341,34 @@ async def accept_connection_request(
     except Exception as e:
         logger.debug(f"Could not retrieve latest location on accept: {e}")
 
-    # Notify requester via WebSocket
+    # Notify requester via WebSocket and FCM push
     try:
-        await realtime_service.send_personal_message(request.from_user_id, {
+        from_stmt = select(User).where(or_(User.firebase_uid == request.from_user_id, User.id == request.from_user_id))
+        from_res = await db.execute(from_stmt)
+        from_user = from_res.scalars().first()
+
+        accept_payload = {
             "type": "friend_accept",
             "title": "Request Accepted",
             "message": f"{acceptor_name} accepted your {request.connection_type} request.",
             "connection_type": request.connection_type,
             "user_id": canonical_user_id,
             "name": acceptor_name,
-            "latest_location": latest_loc
-        })
+            "latest_location": latest_loc,
+            "timestamp": datetime.datetime.utcnow().isoformat(),
+        }
+
+        if from_user:
+            await _notify_user_connection_event(
+                from_user,
+                accept_payload,
+                "Request Accepted",
+                f"{acceptor_name} accepted your {request.connection_type} request on Shakti."
+            )
+        else:
+            await realtime_service.send_personal_message(request.from_user_id, accept_payload)
     except Exception as e:
-        logger.warning(f"Failed to send WS friend_accept notification: {e}")
+        logger.warning(f"Failed to send friend_accept notification: {e}")
 
     return {"status": "success", "message": "Request accepted"}
 
