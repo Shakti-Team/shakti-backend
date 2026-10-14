@@ -33,6 +33,7 @@ Pillow>=10.0.0
 
 # Redis Caching Layer
 redis>=5.0.0
+phonenumbers>=8.13.0
 
 # Database Migrations
 alembic>=1.13.0

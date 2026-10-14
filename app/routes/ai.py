@@ -7,6 +7,7 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, HTTPException, Depends, Header
 from pydantic import BaseModel, Field
 from app.services.ai_service import ai_service
+from app.routes.users import extract_firebase_claims
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ai", tags=["Shakti AI Central"])
@@ -40,14 +41,17 @@ class AIAssistantResponse(BaseModel):
 @router.post("/assistant", response_model=AIAssistantResponse)
 async def assistant_endpoint(
     request: AIAssistantRequest,
-    x_user_id: Optional[str] = Header(None)
+    authorization: Optional[str] = Header(None),
 ):
     """
     Central AI Intelligence Endpoint for Shakti.
     Handles context loading, tool execution, safety intent, model routing,
     and structured response synthesis.
     """
-    effective_user_id = request.user_id if request.user_id and request.user_id != "anonymous" else (x_user_id or "anonymous")
+    # Anonymous safety guidance remains available, but a client-supplied ID
+    # must never select another person's AI context or memories.
+    claims = extract_firebase_claims(authorization=authorization)
+    effective_user_id = claims.get("uid") or "anonymous"
 
     try:
         result = await ai_service.process_request(

@@ -4,11 +4,9 @@ Covers: Sending friend/parent requests, accepting requests, listing connections,
 Canonical User ID architecture throughout.
 """
 import datetime
-import base64
-import json
 import logging
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, Depends, Header
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, desc
@@ -17,6 +15,7 @@ from app.database import get_db, get_db_context
 from app.models.sql_models import User, Connection, ConnectionRequest, Guardian, ChatMessage, LocationPermission
 from app.services.realtime_service import realtime_service
 from app.services.location_service import location_service
+from app.routes.users import get_current_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -28,26 +27,6 @@ class FriendRequest(BaseModel):
 
 class AcceptRequest(BaseModel):
     request_id: str
-
-async def get_current_user_id(authorization: Optional[str] = Header(None), x_user_id: Optional[str] = Header(None)) -> str:
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ")[1]
-        try:
-            payload_b64 = token.split(".")[1]
-            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-            if "user_id" in payload and payload["user_id"]:
-                return payload["user_id"]
-            if "uid" in payload and payload["uid"]:
-                return payload["uid"]
-            if "sub" in payload and payload["sub"]:
-                return payload["sub"]
-        except Exception:
-            pass
-    if x_user_id and x_user_id.strip():
-        return x_user_id.strip()
-    return "current_user_id"
-
 
 @router.post("/request")
 async def send_connection_request(

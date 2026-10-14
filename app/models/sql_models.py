@@ -351,6 +351,9 @@ class LiveLocation(Base):
 
 class LocationHistory(Base):
     __tablename__ = "location_history"
+    __table_args__ = (
+        Index("ix_location_history_user_timestamp", "user_id", "timestamp"),
+    )
 
     id = Column(String(64), primary_key=True, default=generate_uuid)
     user_id = Column(String(128), index=True, nullable=False)
@@ -528,6 +531,9 @@ class City(Base):
 
 class CommunityPost(Base):
     __tablename__ = "community_posts"
+    __table_args__ = (
+        Index("ix_community_posts_feed", "city_id", "status", "created_at"),
+    )
 
     id = Column(String(64), primary_key=True, default=generate_uuid)
     user_id = Column(String(128), index=True, nullable=False)

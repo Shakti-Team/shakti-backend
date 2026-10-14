@@ -7,6 +7,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 class Settings(BaseSettings):
+    # Runtime / security policy. Production must opt in to every external
+    # dependency rather than silently falling back to a single-process mode.
+    ENVIRONMENT: str = Field(default="development")
+    ALLOWED_ORIGINS: str = Field(default="")
+    TRUSTED_HOSTS: str = Field(default="")
+    ALLOW_INSECURE_DEV_AUTH: bool = Field(default=False)
+    AUTO_CREATE_SCHEMA: bool = Field(default=True)
     # PostgreSQL Config
     DATABASE_URL: str = Field(default="")
     POSTGRES_HOST: str = Field(default="localhost")
@@ -34,6 +41,9 @@ class Settings(BaseSettings):
     R2_SECRET_ACCESS_KEY: str = Field(default="")
     R2_ENDPOINT_URL: str = Field(default="")
     R2_BUCKET_NAME: str = Field(default="shakti-evidence")
+    R2_PUBLIC_BASE_URL: str = Field(default="")
+    MAX_UPLOAD_BYTES: int = Field(default=25 * 1024 * 1024)
+    PRESIGNED_URL_TTL_SECONDS: int = Field(default=900)
 
     # Voice Assistant Config
     MAX_CALL_DURATION_SECONDS: int = Field(default=1800)  # 30 minutes
@@ -55,6 +65,14 @@ class Settings(BaseSettings):
     REDIS_URL: str = Field(default="")
     REDIS_ENABLED: bool = Field(default=True)
     REDIS_SOCKET_TIMEOUT: float = Field(default=2.0)
+    REDIS_REQUIRED_FOR_OTP: bool = Field(default=False)
+    OTP_TTL_SECONDS: int = Field(default=300)
+    OTP_MAX_ATTEMPTS: int = Field(default=5)
+    OTP_RESEND_COOLDOWN_SECONDS: int = Field(default=30)
+    OTP_MAX_REQUESTS_PER_WINDOW: int = Field(default=5)
+    OTP_REQUEST_WINDOW_SECONDS: int = Field(default=600)
+    OTP_HASH_SECRET: str = Field(default="")
+    OTP_DEMO_MODE: bool = Field(default=False)
     CACHE_TTL_COMMUNITY_FEED: int = Field(default=60)      # 60s for public city feed
     CACHE_TTL_COMMUNITY_POST: int = Field(default=120)     # 2 mins for individual post
     CACHE_TTL_NEARBY_PLACES: int = Field(default=900)      # 15 mins for static places / emergency services
@@ -134,5 +152,13 @@ class Settings(BaseSettings):
         auth = f"{user}:{password}@" if password else f"{user}@"
         ssl_suffix = "?ssl=require" if self.POSTGRES_SSL else ""
         return f"postgresql+asyncpg://{auth}{host}:{port}/{db}{ssl_suffix}"
+
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT.strip().lower() in {"production", "prod"}
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
 
 settings = Settings()

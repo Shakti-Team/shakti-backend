@@ -1,18 +1,9 @@
-from fastapi import APIRouter, HTTPException, Depends, Header
-from typing import Optional
+from fastapi import APIRouter, HTTPException, Depends
 from app.services.social_service import social_service
 from app.models.social import CreateFriendRequest, RespondFriendRequest, SetupGuardianRequest
+from app.routes.users import get_current_user_id as get_current_user
 
 router = APIRouter(prefix="/api/social", tags=["Social"])
-
-# Simple dependency to extract user_id from authorization header for now.
-# Real implementation should decode JWT, but we maintain existing auth pattern.
-def get_current_user(authorization: Optional[str] = Header(None)):
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing Authorization Header")
-    # For simplicity assuming "Bearer <uid>"
-    token = authorization.replace("Bearer ", "").strip()
-    return token
 
 @router.post("/friends/request")
 async def send_request(req: CreateFriendRequest, uid: str = Depends(get_current_user)):

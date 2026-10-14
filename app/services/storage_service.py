@@ -45,9 +45,7 @@ class StorageService:
         Default expiration: 15 minutes.
         """
         if not self.initialized:
-            # Fallback mock upload URL
-            logger.warning("Mock mode: Returning simulated upload URL.")
-            return f"http://localhost:8000/mock-upload/{file_key}"
+            raise RuntimeError("R2 storage is not configured")
 
         try:
             url = self.s3_client.generate_presigned_url(
@@ -62,7 +60,7 @@ class StorageService:
             return url
         except Exception as e:
             logger.error(f"Failed to generate pre-signed upload URL: {e}")
-            return f"http://localhost:8000/mock-upload/{file_key}"
+            raise RuntimeError("Could not create R2 upload URL") from e
 
     def upload_bytes(self, file_bytes: bytes, file_key: str, content_type: str = "image/jpeg") -> str:
         """
@@ -91,9 +89,7 @@ class StorageService:
         Default expiration: 24 hours.
         """
         if not self.initialized:
-            # Fallback mock download URL
-            logger.warning("Mock mode: Returning simulated download URL.")
-            return f"http://localhost:8000/mock-download/{file_key}"
+            raise RuntimeError("R2 storage is not configured")
 
         try:
             url = self.s3_client.generate_presigned_url(
@@ -107,6 +103,15 @@ class StorageService:
             return url
         except Exception as e:
             logger.error(f"Failed to generate pre-signed download URL: {e}")
-            return f"https://mockstorage.local/{self.bucket_name}/{file_key}"
+            raise RuntimeError("Could not create R2 download URL") from e
+
+    def object_exists(self, file_key: str) -> bool:
+        if not self.initialized:
+            return False
+        try:
+            self.s3_client.head_object(Bucket=self.bucket_name, Key=file_key)
+            return True
+        except Exception:
+            return False
 
 storage_service = StorageService()

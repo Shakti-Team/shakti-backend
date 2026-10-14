@@ -43,7 +43,7 @@ spec:
               memory: "1Gi"
           livenessProbe:
             httpGet:
-              path: /api/monitoring/health
+              path: /api/monitoring/liveness
               port: 8080
             initialDelaySeconds: 15
             periodSeconds: 10
@@ -51,7 +51,7 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /api/monitoring/health
+              path: /api/monitoring/ready
               port: 8080
             initialDelaySeconds: 5
             periodSeconds: 5

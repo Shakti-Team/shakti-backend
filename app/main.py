@@ -7,6 +7,7 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
@@ -36,7 +37,9 @@ from app.routes import (
     ai,
 )
 from app.services.gemini_service import gemini_service
+from app.services.firebase_service import initialize_firebase_admin
 import socketio
+import uuid
 from app.services.chat_socket import sio
 
 
@@ -70,6 +73,10 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Background Redis initialization warning: {e}")
 
+        # Auth routes fail closed if this is unavailable; initialize early so
+        # every worker verifies the same Firebase project from startup.
+        initialize_firebase_admin()
+
         # 🛡️ Launch Safety Watchdog Task (T2-5 Silent phone, T2-6 Late arrival)
         try:
             from app.services.watchdog_service import run_watchdog_loop
@@ -78,7 +85,8 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start safety watchdog task: {e}")
 
-        # 🕒 24-Hour Post Expiry Background Worker (Purges expired posts every 15 mins)
+    async def _cleanup_loop():
+        """Non-critical post cleanup is deliberately separate from readiness."""
         try:
             from app.routes.community import _cleanup_expired_posts
             while True:
@@ -92,9 +100,9 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Cleanup loop stopped: {e}")
 
-    # Launch non-blocking background startup task immediately so Uvicorn binds to PORT without delay
-    startup_task = asyncio.create_task(_async_startup_tasks())
-    bg_tasks.append(startup_task)
+    # Establish required dependency state before readiness can return success.
+    await _async_startup_tasks()
+    bg_tasks.append(asyncio.create_task(_cleanup_loop()))
 
     yield
 
@@ -118,21 +126,28 @@ api_app = FastAPI(
 )
 
 # Configure CORS
+cors_origins = settings.allowed_origins
+if not cors_origins and not settings.is_production:
+    cors_origins = ["http://localhost", "http://localhost:3000", "http://localhost:5173"]
 api_app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+if settings.TRUSTED_HOSTS.strip():
+    api_app.add_middleware(TrustedHostMiddleware, allowed_hosts=[h.strip() for h in settings.TRUSTED_HOSTS.split(",") if h.strip()])
 
 # Performance Monitoring Middleware
 @api_app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
     start_time = time.time()
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     response = await call_next(request)
     process_time = time.time() - start_time
     response.headers["X-Process-Time"] = str(process_time)
+    response.headers["X-Request-ID"] = request_id
     if process_time > 2.0:
         logger.warning(f"Slow request: {request.method} {request.url.path} took {process_time:.2f}s")
     return response
@@ -179,7 +194,11 @@ UPLOAD_DIR = os.path.join(
 if not os.path.exists(UPLOAD_DIR):
     os.makedirs(UPLOAD_DIR)
 
-api_app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+# Community media is intentionally public. Evidence and avatars are served by
+# authenticated route handlers and must never be exposed by a broad static mount.
+COMMUNITY_UPLOAD_DIR = os.path.join(UPLOAD_DIR, "community")
+os.makedirs(COMMUNITY_UPLOAD_DIR, exist_ok=True)
+api_app.mount("/uploads/community", StaticFiles(directory=COMMUNITY_UPLOAD_DIR), name="community-uploads")
 
 @api_app.api_route("/", methods=["GET", "HEAD"], tags=["Root"])
 async def root():
@@ -249,8 +268,8 @@ async def api_info():
             "docs": "/api/docs",
             "redoc": "/api/redoc"
         },
-        "scalability": "Optimized for 1000+ concurrent users",
-        "status": "production-ready"
+        "scalability": "Horizontal-scaling design; capacity requires load testing",
+        "status": "operational"
     }
 
 @api_app.post("/chat", tags=["Chatbot"])

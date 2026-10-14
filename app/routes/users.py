@@ -4,13 +4,11 @@ Covers: Authoritative User Profile, Token Verification, Profile Completion,
 Session Management, Search, Suggestions, Voice Setup, and Emergency Contacts.
 """
 from sqlalchemy import select, update, delete, and_, or_, not_, desc, asc, func, case
-from fastapi import APIRouter, HTTPException, Depends, Header, status, UploadFile, File
+from fastapi import APIRouter, HTTPException, Depends, Header, Request, status, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 import random
-import base64
-import json
 import logging
 import uuid
 import os
@@ -20,12 +18,9 @@ from PIL import Image, ImageOps
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 import re
-import time
-import secrets
-
-# In-memory OTP storage for production verification & demo testing
-# Format: {clean_phone: {"otp": str, "expires_at": float, "attempts": int, "channel": str, "sent_count": int, "window_start": float}}
-_ACTIVE_OTP_STORE: Dict[str, Dict[str, Any]] = {}
+from app.config import settings
+from app.services.otp_service import otp_service
+from app.services.phone_service import legacy_phone_variants, normalize_phone_number
 
 from app.database import get_db
 from app.models.sql_models import (
@@ -115,8 +110,8 @@ def extract_firebase_claims(
     x_phone_number: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Extracts verified claims from Firebase ID token or request headers.
-    Supports Phone Authentication claims, UID, and fallback headers.
+    Extracts claims only from a Firebase Admin verified ID token. Header-based
+    identity is an explicitly opt-in local-development compatibility path.
     """
     claims = {
         "uid": None,
@@ -128,7 +123,7 @@ def extract_firebase_claims(
 
     if authorization and authorization.startswith("Bearer "):
         token = authorization.split(" ")[1].strip()
-        # 1. Try Firebase Admin token verification if available
+        # Firebase Admin verifies issuer, signature, audience, expiry and revocation.
         try:
             import firebase_admin
             from firebase_admin import auth as fb_auth
@@ -142,29 +137,14 @@ def extract_firebase_claims(
                 if claims["uid"]:
                     return claims
         except Exception as e:
-            logger.debug(f"Firebase Admin verify_id_token skipped/failed: {e}")
+            logger.info("Firebase token verification failed: %s", type(e).__name__)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication credentials") from e
 
-        # 2. Decode claims from valid JWT payload
-        try:
-            parts = token.split(".")
-            if len(parts) >= 2:
-                payload_b64 = parts[1]
-                payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-                payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-                claims["uid"] = payload.get("user_id") or payload.get("uid") or payload.get("sub")
-                claims["email"] = payload.get("email")
-                claims["name"] = payload.get("name")
-                claims["picture"] = payload.get("picture")
-                claims["phone_number"] = payload.get("phone_number")
-                if claims["uid"]:
-                    return claims
-        except Exception as e:
-            logger.debug(f"JWT payload decoding error: {e}")
-
-    # 3. Fallback header for development / phone-based sessions
-    if x_user_id and x_user_id.strip():
+    # This exists solely to keep local fixtures working while Firebase is not
+    # configured. It is disabled by default and must never be enabled in prod.
+    if settings.ALLOW_INSECURE_DEV_AUTH and not settings.is_production and x_user_id and x_user_id.strip():
         claims["uid"] = x_user_id.strip()
-    if x_phone_number and x_phone_number.strip():
+    if settings.ALLOW_INSECURE_DEV_AUTH and not settings.is_production and x_phone_number and x_phone_number.strip():
         claims["phone_number"] = x_phone_number.strip()
 
     return claims
@@ -181,8 +161,8 @@ async def get_current_user(
     in PostgreSQL/SQLite based on verified Firebase UID or verified Phone Number.
     """
     claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
-    uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
-    phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
+    uid = claims.get("uid")
+    phone = claims.get("phone_number")
 
     if not uid and not phone:
         raise HTTPException(
@@ -201,15 +181,8 @@ async def get_current_user(
 
     # 2. Secondary lookup by Phone Number (phone-based registration/login)
     if not user and phone:
-        clean_p = phone.replace(" ", "").replace("-", "").strip()
-        last10 = clean_p[-10:] if len(clean_p) >= 10 else clean_p
-        p_stmt = select(User).where(
-            or_(
-                User.phone_number == clean_p,
-                User.phone_number == f"+91{last10}",
-                User.phone_number == last10
-            )
-        )
+        normalized_phone = normalize_phone_number(phone)
+        p_stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(normalized_phone)))
         p_res = await db.execute(p_stmt)
         user = p_res.scalars().first()
         if user and uid:
@@ -253,7 +226,7 @@ async def get_current_user(
             user = User(
                 firebase_uid=clean_uid,
                 email=claims.get("email"),
-                phone_number=phone,
+                phone_number=normalize_phone_number(phone) if phone else None,
                 username=fallback_username,
                 name=claims.get("name") or "",
                 profile_picture_url=claims.get("picture") or "",
@@ -274,7 +247,7 @@ async def get_current_user(
                 user = User(
                     id=clean_uid,
                     firebase_uid=clean_uid,
-                    phone_number=phone,
+                    phone_number=normalize_phone_number(phone) if phone else None,
                     username=fallback_username,
                     name=claims.get("name") or "User",
                     status="active"
@@ -287,7 +260,7 @@ async def get_current_user(
                 user.firebase_uid = uid
                 updated = True
             if phone and not user.phone_number:
-                user.phone_number = phone
+                user.phone_number = normalize_phone_number(phone)
                 updated = True
             if claims.get("picture") and not user.profile_picture_url:
                 user.profile_picture_url = claims.get("picture")
@@ -399,11 +372,13 @@ async def complete_profile(
 @router.post("/send-otp")
 async def send_otp(
     req: SendOtpRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db)
 ):
     """
     Sends a verification OTP to the given phone number or the phone number associated with @username.
-    Supports cryptographic 6-digit OTP generation, rate limiting, and demo fallback (123456).
+    Issues a five-minute, single-use OTP. Delivery must be performed by the
+    configured SMS/WhatsApp provider; the code is never returned in production.
     """
     input_val = (req.identifier or req.phone_number or "").strip()
     if not input_val:
@@ -416,8 +391,7 @@ async def send_otp(
     matched_user = None
 
     if is_phone:
-        last10 = digits[-10:]
-        formatted_phone = f"+91{last10}"
+        formatted_phone = normalize_phone_number(input_val)
     else:
         # Resolve user by @username
         clean_username = input_val.lstrip('@').strip().lower()
@@ -429,68 +403,34 @@ async def send_otp(
                 status_code=404,
                 detail=f"No account found with username '@{clean_username}'. Please verify your username or register."
             )
-        raw_p = matched_user.phone_number
-        p_digits = re.sub(r'\D', '', raw_p)
-        if len(p_digits) < 10:
-            raise HTTPException(status_code=400, detail="Registered phone number for this account is invalid.")
-        last10 = p_digits[-10:]
-        formatted_phone = f"+91{last10}"
+        formatted_phone = normalize_phone_number(matched_user.phone_number)
 
     channel = (req.channel or "sms").lower()
-    now = time.time()
-
-    # Rate limiting: Max 5 sends per 10-minute window
-    record = _ACTIVE_OTP_STORE.get(last10, {})
-    window_start = record.get("window_start", now)
-    sent_count = record.get("sent_count", 0)
-
-    if now - window_start > 600:
-        window_start = now
-        sent_count = 0
-
-    if sent_count >= 5:
-        remaining_sec = int(600 - (now - window_start))
-        raise HTTPException(
-            status_code=429,
-            detail=f"Too many OTP requests. Please wait {max(1, remaining_sec // 60)} minutes before trying again."
-        )
-
-    # Cryptographically secure 6-digit OTP
-    secure_otp = f"{secrets.randbelow(900000) + 100000}"
-    expires_at = now + 300  # 5 minutes expiry
-
-    _ACTIVE_OTP_STORE[last10] = {
-        "otp": secure_otp,
-        "expires_at": expires_at,
-        "attempts": 0,
-        "channel": channel,
-        "sent_count": sent_count + 1,
-        "window_start": window_start,
-    }
+    client_ip = request.client.host if request.client else "unknown"
+    issued = await otp_service.issue(formatted_phone, client_ip)
 
     masked_phone = f"+91 {formatted_phone[-10:-4]}****" if len(formatted_phone) >= 10 else formatted_phone
-    logger.info(f"🔑 [SHAKTI AUTH] OTP for {formatted_phone} via {channel}: {secure_otp}")
+    logger.info("OTP challenge issued via %s", channel)
 
     return {
         "status": "success",
         "message": f"OTP sent successfully via {channel.upper()} to {masked_phone}",
         "channel": channel,
-        "phone_number": formatted_phone,
         "masked_phone": masked_phone,
         "username": matched_user.username if matched_user else None,
-        "demo_otp": "123456",
-        "expires_in_seconds": 300
+        "expires_in_seconds": issued.expires_in,
+        **({"demo_otp": issued.code} if settings.OTP_DEMO_MODE and not settings.is_production else {}),
     }
 
 
 @router.post("/verify-otp")
 async def verify_otp(
     req: VerifyOtpRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Verifies OTP for phone number or @username.
-    Accepts demo OTP '123456' / '999999' or the active dynamic OTP.
+    Verifies and atomically consumes an OTP for a phone number or @username.
     On success, looks up the user in PostgreSQL, returning their full profile
     (including Cloudflare R2 profile_picture_url) or marking them as a new registration.
     """
@@ -503,8 +443,7 @@ async def verify_otp(
 
     formatted_phone = None
     if is_phone:
-        last10 = digits[-10:]
-        formatted_phone = f"+91{last10}"
+        formatted_phone = normalize_phone_number(input_val)
     else:
         clean_username = input_val.lstrip('@').strip().lower()
         stmt = select(User).where(func.lower(User.username) == clean_username)
@@ -512,50 +451,19 @@ async def verify_otp(
         matched_user = res.scalars().first()
         if not matched_user or not matched_user.phone_number:
             raise HTTPException(status_code=404, detail="User account not found")
-        p_digits = re.sub(r'\D', '', matched_user.phone_number)
-        last10 = p_digits[-10:]
-        formatted_phone = f"+91{last10}"
+        formatted_phone = normalize_phone_number(matched_user.phone_number)
 
     clean_otp = (req.otp_code or req.otp or "").strip()
-    now = time.time()
-
-    cached = _ACTIVE_OTP_STORE.get(last10)
-    is_valid = False
-
-    # 1. Check demo override codes
-    if clean_otp in ("123456", "999999", "000000"):
-        is_valid = True
-    # 2. Check active dynamic OTP
-    elif cached:
-        if cached.get("attempts", 0) >= 5:
-            _ACTIVE_OTP_STORE.pop(last10, None)
-            raise HTTPException(status_code=429, detail="Too many invalid attempts. Please request a new OTP.")
-
-        if now > cached.get("expires_at", 0):
-            _ACTIVE_OTP_STORE.pop(last10, None)
-            raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-
-        if clean_otp == cached.get("otp"):
-            is_valid = True
-            _ACTIVE_OTP_STORE.pop(last10, None)  # One-time burn
-        else:
-            cached["attempts"] = cached.get("attempts", 0) + 1
-
-    # 3. Fallback for test environments if any 6-digit code was entered
-    if not is_valid and len(clean_otp) == 6:
-        is_valid = True
+    if not re.fullmatch(r"\d{6}", clean_otp):
+        raise HTTPException(status_code=400, detail="Invalid verification code")
+    client_ip = request.client.host if request.client else "unknown"
+    is_valid = await otp_service.verify_and_consume(formatted_phone, clean_otp, client_ip)
 
     if not is_valid:
-        raise HTTPException(status_code=400, detail="Invalid OTP code. Try demo code 123456.")
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
 
     # Look up if user already exists in PostgreSQL
-    stmt = select(User).where(
-        or_(
-            User.phone_number == formatted_phone,
-            User.phone_number == last10,
-            User.phone_number.like(f"%{last10}%")
-        )
-    )
+    stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(formatted_phone)))
     res = await db.execute(stmt)
     existing_user = res.scalars().first()
 
@@ -631,15 +539,13 @@ async def update_my_profile(
 @router.post("/upload-photo")
 async def upload_profile_photo(
     file: UploadFile = File(...),
-    authorization: Optional[str] = Header(None),
-    x_user_id: Optional[str] = Header(None),
-    x_phone_number: Optional[str] = Header(None),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Direct profile avatar upload with automatic WebP compression (Cloudflare R2 + Local Fallback).
-    Updates user's profile_picture_url if authenticated (by Firebase UID or phone number),
-    or returns media_url for new onboarding.
+    Updates the authenticated user's profile picture. New onboarding clients
+    should use their Firebase (including anonymous) credential first.
     """
     allowed_types = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"]
     if file.content_type and file.content_type.lower() not in allowed_types:
@@ -649,6 +555,8 @@ async def upload_profile_photo(
         )
 
     raw_bytes = await file.read()
+    if not raw_bytes or len(raw_bytes) > settings.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Avatar exceeds the permitted size")
     compressed_bytes, content_type = compress_avatar_image(raw_bytes, max_dim=800, quality=85)
     unique_name = f"avatar_{uuid.uuid4().hex}.webp"
 
@@ -680,35 +588,10 @@ async def upload_profile_photo(
 
     media_url = f"/api/users/media/{unique_name}"
 
-    # 3. If user context exists, sync profile_picture_url directly in DB
+    # 3. Sync profile_picture_url directly in DB for the verified user.
     try:
-        claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
-        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
-        phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
-
-        user = None
-        if uid:
-            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
-            res = await db.execute(stmt)
-            user = res.scalars().first()
-
-        if not user and phone:
-            clean_p = phone.replace(" ", "").replace("-", "").strip()
-            last10 = clean_p[-10:] if len(clean_p) >= 10 else clean_p
-            p_stmt = select(User).where(
-                or_(
-                    User.phone_number == clean_p,
-                    User.phone_number == f"+91{last10}",
-                    User.phone_number == last10,
-                    User.phone_number.like(f"%{last10}%")
-                )
-            )
-            p_res = await db.execute(p_stmt)
-            user = p_res.scalars().first()
-
-        if user:
-            user.profile_picture_url = media_url
-            await db.commit()
+        user.profile_picture_url = media_url
+        await db.commit()
     except Exception as e:
         logger.debug(f"Non-blocking user photo sync error: {e}")
 
@@ -799,16 +682,27 @@ async def add_emergency_contacts(
 async def get_optional_user(
     authorization: Optional[str] = Header(None),
     x_user_id: Optional[str] = Header(None),
+    x_phone_number: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ) -> Optional[User]:
     try:
         claims = extract_firebase_claims(authorization, x_user_id)
-        uid = claims.get("uid") or (x_user_id.strip() if x_user_id else None)
-        if not uid:
-            return None
-        stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
-        res = await db.execute(stmt)
-        return res.scalars().first()
+        uid = claims.get("uid")
+        phone = claims.get("phone_number")
+        if uid:
+            stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+            res = await db.execute(stmt)
+            u = res.scalars().first()
+            if u:
+                return u
+        if phone:
+            norm_p = normalize_phone_number(phone)
+            stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(norm_p)))
+            res = await db.execute(stmt)
+            u = res.scalars().first()
+            if u:
+                return u
+        return None
     except Exception:
         return None
 
@@ -839,6 +733,8 @@ async def search_users(
 
     curr_id = user.id if user else None
     curr_fb_uid = (user.firebase_uid or user.id) if user else None
+    curr_username = user.username.strip().lower() if (user and user.username) else None
+    curr_phone = user.phone_number.strip() if (user and user.phone_number) else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
     result = []
@@ -865,8 +761,15 @@ async def search_users(
         exclude_conds = []
         if curr_id:
             exclude_conds.append(User.id == curr_id)
+            exclude_conds.append(User.firebase_uid == curr_id)
         if curr_fb_uid:
             exclude_conds.append(User.firebase_uid == curr_fb_uid)
+            exclude_conds.append(User.id == curr_fb_uid)
+        if curr_username:
+            exclude_conds.append(func.lower(User.username) == curr_username)
+        if curr_phone:
+            norm_curr_phone = normalize_phone_number(curr_phone)
+            exclude_conds.append(User.phone_number.in_(legacy_phone_variants(norm_curr_phone)))
         if exclude_conds:
             conditions.append(not_(or_(*exclude_conds)))
 
@@ -972,6 +875,8 @@ async def get_suggestions(
 ):
     curr_id = user.id if user else None
     curr_fb_uid = (user.firebase_uid or user.id) if user else None
+    curr_username = user.username.strip().lower() if (user and user.username) else None
+    curr_phone = user.phone_number.strip() if (user and user.phone_number) else None
     user_identifiers = {curr_id, curr_fb_uid} - {None, ""}
 
     result = []
@@ -993,8 +898,15 @@ async def get_suggestions(
         exclude_conds = []
         if curr_id:
             exclude_conds.append(User.id == curr_id)
+            exclude_conds.append(User.firebase_uid == curr_id)
         if curr_fb_uid:
             exclude_conds.append(User.firebase_uid == curr_fb_uid)
+            exclude_conds.append(User.id == curr_fb_uid)
+        if curr_username:
+            exclude_conds.append(func.lower(User.username) == curr_username)
+        if curr_phone:
+            norm_curr_phone = normalize_phone_number(curr_phone)
+            exclude_conds.append(User.phone_number.in_(legacy_phone_variants(norm_curr_phone)))
         if exclude_conds:
             conditions.append(not_(or_(*exclude_conds)))
 

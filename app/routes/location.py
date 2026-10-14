@@ -4,14 +4,12 @@ Covers: Live location updates, shared locations, individual user live tracking,
 route history, permission sharing, and Safe & Restricted Geofences.
 Enforces strict backend authorization & canonical user IDs throughout.
 """
-from fastapi import APIRouter, HTTPException, Depends, Header, Query
+from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_
-import base64
-import json
 import logging
 
 from app.database import get_db
@@ -27,31 +25,15 @@ from app.models.sql_models import (
     Zone,
     ZoneState
 )
+from app.routes.users import get_current_user_id as get_verified_current_user_id
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/location", tags=["Location"])
 
-def get_current_user(
-    authorization: Optional[str] = Header(None),
-    x_user_id: Optional[str] = Header(None)
-) -> str:
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ")[1]
-        try:
-            payload_b64 = token.split(".")[1]
-            payload_b64 += "=" * ((4 - len(payload_b64) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
-            for key in ("user_id", "uid", "sub"):
-                if key in payload and payload[key]:
-                    return payload[key]
-        except Exception:
-            pass
-    if x_user_id and x_user_id.strip():
-        return x_user_id.strip()
-    if authorization and not authorization.startswith("Bearer "):
-        return authorization.strip()
-    raise HTTPException(status_code=401, detail="Missing or invalid authentication token")
+async def get_current_user(user_id: str = Depends(get_verified_current_user_id)) -> str:
+    """Use the same Firebase-verified identity dependency as user routes."""
+    return user_id
 
 
 class LiveLocationUpdate(BaseModel):

@@ -10,6 +10,9 @@ from typing import Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from app.database import get_db
+from app.cache.redis_client import is_redis_healthy
+from app.config import settings
+from app.routes.users import get_current_user_id
 
 router = APIRouter(prefix="/api/monitoring", tags=["Monitoring"])
 
@@ -17,7 +20,7 @@ router = APIRouter(prefix="/api/monitoring", tags=["Monitoring"])
 startup_time = time.time()
 
 @router.get("/metrics")
-async def get_metrics() -> Dict[str, Any]:
+async def get_metrics(_user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     try:
         uptime_seconds = time.time() - startup_time
         uptime_hours = uptime_seconds / 3600
@@ -66,15 +69,22 @@ async def get_status() -> Dict[str, Any]:
 async def readiness_check(db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
     try:
         await db.execute(text("SELECT 1"))
+        redis_ok = await is_redis_healthy()
+        # Redis is a required security dependency for distributed OTP in prod.
+        if settings.is_production and settings.REDIS_REQUIRED_FOR_OTP and not redis_ok:
+            raise HTTPException(status_code=503, detail={"ready": False, "error": "required authentication dependency unavailable"})
         return {
             "ready": True,
-            "database": "postgresql_connected",
+            "database": "connected",
+            "redis": "connected" if redis_ok else "not_configured",
             "timestamp": datetime.utcnow().isoformat()
         }
     except Exception as e:
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(
             status_code=503,
-            detail={"ready": False, "error": str(e)}
+            detail={"ready": False, "error": "database unavailable"}
         )
 
 @router.get("/liveness")
