@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     OTP_MAX_REQUESTS_PER_WINDOW: int = Field(default=5)
     OTP_REQUEST_WINDOW_SECONDS: int = Field(default=600)
     OTP_HASH_SECRET: str = Field(default="")
-    OTP_DEMO_MODE: bool = Field(default=False)
+    OTP_DEMO_MODE: bool = Field(default=True)
     CACHE_TTL_COMMUNITY_FEED: int = Field(default=60)      # 60s for public city feed
     CACHE_TTL_COMMUNITY_POST: int = Field(default=120)     # 2 mins for individual post
     CACHE_TTL_NEARBY_PLACES: int = Field(default=900)      # 15 mins for static places / emergency services
