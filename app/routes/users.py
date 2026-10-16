@@ -428,14 +428,17 @@ async def complete_profile(
 # ── 2.1 Username & Phone Availability Checks ──
 @router.get("/check-username")
 async def check_username(
-    username: str,
+    username: Optional[str] = None,
+    query: Optional[str] = None,
+    q: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """
     Validates format and checks uniqueness of a username (@handle).
     Prevents duplicate user handles during registration.
     """
-    clean_username = username.lstrip('@').strip().lower()
+    raw_val = username or query or q or ""
+    clean_username = raw_val.lstrip('@').strip().lower()
     if not clean_username:
         raise HTTPException(status_code=400, detail="Username cannot be empty")
 
@@ -484,14 +487,16 @@ async def check_username(
 
 @router.get("/check-phone")
 async def check_phone(
-    phone_number: str,
+    phone_number: Optional[str] = None,
+    phone: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """
     Checks if a phone number is already registered in Shakti.
     Used by registration to prevent duplicate phone registrations.
     """
-    clean_val = phone_number.strip()
+    raw_val = phone_number or phone or ""
+    clean_val = raw_val.strip()
     if not clean_val:
         raise HTTPException(status_code=400, detail="Phone number is required")
 
@@ -898,11 +903,12 @@ async def add_emergency_contacts(
 # ── 6. Search Users ──
 @router.get("/search")
 async def search_users(
-    query: str,
+    query: Optional[str] = None,
+    q: Optional[str] = None,
     user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db)
 ):
-    clean_query = (query or "").strip()
+    clean_query = (query or q or "").strip()
     if not clean_query:
         return []
 

@@ -32,15 +32,6 @@ class QrConnectRequest(BaseModel):
 class AcceptRequest(BaseModel):
     request_id: str
 
-@router.post("/request")
-async def send_connection_request(
-    req: FriendRequest,
-    user_id: str = Depends(get_current_user_id),
-    db: AsyncSession = Depends(get_db)
-):
-    target_identifier = req.target_user_id.strip()
-    if not target_identifier:
-        raise HTTPException(status_code=400, detail="Target user ID is required")
 
 async def _notify_user_connection_event(target_user: User, payload: dict, fcm_title: str, fcm_body: str):
     """

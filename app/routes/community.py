@@ -1639,7 +1639,7 @@ async def get_unsafe_spots(
 ):
     """Fetches recent community safety alerts and unsafe spots for map display."""
     stmt = select(CommunityPost).where(
-        CommunityPost.category == "Safety Alerts",
+        CommunityPost.post_type == "Safety Alerts",
         CommunityPost.status == "active"
     ).order_by(desc(CommunityPost.created_at)).limit(25)
     res = await db.execute(stmt)

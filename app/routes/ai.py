@@ -14,7 +14,8 @@ router = APIRouter(prefix="/api/ai", tags=["Shakti AI Central"])
 
 
 class AIAssistantRequest(BaseModel):
-    message: str = Field(..., description="User voice transcript or text query")
+    message: Optional[str] = Field(None, description="User voice transcript or text query")
+    prompt: Optional[str] = Field(None, description="Alias for message")
     conversation_id: Optional[str] = "default_session"
     user_id: Optional[str] = "anonymous"
     language: Optional[str] = "auto"
@@ -48,14 +49,16 @@ async def assistant_endpoint(
     Handles context loading, tool execution, safety intent, model routing,
     and structured response synthesis.
     """
-    # Anonymous safety guidance remains available, but a client-supplied ID
-    # must never select another person's AI context or memories.
+    clean_message = (request.message or request.prompt or "").strip()
+    if not clean_message:
+        raise HTTPException(status_code=400, detail="Message or prompt is required")
+
     claims = extract_firebase_claims(authorization=authorization)
     effective_user_id = claims.get("uid") or "anonymous"
 
     try:
         result = await ai_service.process_request(
-            message=request.message,
+            message=clean_message,
             user_id=effective_user_id,
             conversation_id=request.conversation_id,
             language=request.language or "auto",
