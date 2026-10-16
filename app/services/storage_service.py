@@ -114,4 +114,16 @@ class StorageService:
         except Exception:
             return False
 
+    def delete_object(self, file_key: str) -> bool:
+        """Deletes an object from Cloudflare R2 bucket."""
+        if not self.initialized:
+            return False
+        try:
+            self.s3_client.delete_object(Bucket=self.bucket_name, Key=file_key)
+            logger.info(f"🗑️ Deleted Cloudflare R2 key: {file_key}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to delete object from Cloudflare R2: {e}")
+            return False
+
 storage_service = StorageService()

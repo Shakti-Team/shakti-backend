@@ -808,7 +808,24 @@ async def upload_profile_photo(
 
     media_url = f"/api/users/media/{unique_name}"
 
-    # 3. Sync profile_picture_url directly in DB for the verified user.
+    # 3. Clean up previous avatar from R2 & local disk if exists
+    old_avatar_url = user.profile_picture_url or ""
+    if old_avatar_url and "avatar_" in old_avatar_url:
+        old_file_name = old_avatar_url.split("/")[-1]
+        if old_file_name and old_file_name != unique_name:
+            if storage_service.initialized:
+                try:
+                    await asyncio.to_thread(storage_service.delete_object, f"avatars/{old_file_name}")
+                except Exception as del_err:
+                    logger.debug(f"Old avatar R2 deletion error: {del_err}")
+            for old_p in (os.path.join(upload_folder, old_file_name), os.path.join(tmp_folder, old_file_name)):
+                try:
+                    if os.path.exists(old_p):
+                        os.remove(old_p)
+                except Exception:
+                    pass
+
+    # 4. Sync profile_picture_url directly in DB for the verified user.
     try:
         user.profile_picture_url = media_url
         await db.commit()
