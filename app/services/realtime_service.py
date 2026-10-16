@@ -165,6 +165,11 @@ class RealtimeService:
                 except Exception as e:
                     logger.debug(f"Subscribe location error: {e}")
 
+        elif msg_type in ("friend_request", "friend_accept", "friend_update", "friend_removed"):
+            target_uid = message.get("target_user_id") or message.get("to_user_id") or message.get("receiver_id")
+            if target_uid:
+                await self.send_personal_message(target_uid, message)
+
         elif msg_type in ("webrtc_call_start", "webrtc_signal") and (message.get("type") == "webrtc_call_start" or message.get("action") == "start" or "sdp" in message and message.get("type") != "webrtc_call_answer"):
             # WebRTC Call Initiation (1-on-1 or Group)
             caller_id = user_id
