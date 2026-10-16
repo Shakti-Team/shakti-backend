@@ -164,7 +164,17 @@ async def get_notifications(
 ):
     """Fetch notifications for a user, sorted newest first."""
     try:
-        query = select(Notification).where(Notification.user_id == user_id)
+        # Resolve all equivalent IDs for user (firebase_uid, id, phone)
+        u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+        u_res = await db.execute(u_stmt)
+        user_obj = u_res.scalars().first()
+        all_uids = {user_id}
+        if user_obj:
+            if user_obj.firebase_uid: all_uids.add(user_obj.firebase_uid)
+            if user_obj.id: all_uids.add(user_obj.id)
+            if user_obj.phone_number: all_uids.add(user_obj.phone_number)
+
+        query = select(Notification).where(Notification.user_id.in_(all_uids))
         if type and type.lower() != "all":
             query = query.where(Notification.type == type.lower())
         
@@ -172,18 +182,30 @@ async def get_notifications(
         res = await db.execute(query)
         notifications = res.scalars().all()
 
-        # Count unread
+        # Count unread notification rows
         unread_stmt = select(func.count(Notification.id)).where(
-            Notification.user_id == user_id,
+            Notification.user_id.in_(all_uids),
             Notification.is_read == False
         )
         unread_res = await db.execute(unread_stmt)
         unread_count = unread_res.scalar() or 0
 
+        # Also count pending incoming requests (friend / parent requests)
+        cr_stmt = select(func.count(ConnectionRequest.id)).where(
+            ConnectionRequest.to_user_id.in_(all_uids),
+            ConnectionRequest.status == "pending"
+        )
+        cr_res = await db.execute(cr_stmt)
+        pending_requests_count = cr_res.scalar() or 0
+
+        total_unread = unread_count + pending_requests_count
+
         return {
             "status": "success",
             "notifications": [n.to_dict() for n in notifications],
-            "unread_count": unread_count,
+            "unread_count": total_unread,
+            "unread_notifications": unread_count,
+            "pending_requests_count": pending_requests_count,
             "total": len(notifications),
         }
     except Exception as e:
@@ -656,7 +678,14 @@ async def mark_all_read(
     db: AsyncSession = Depends(get_db),
 ):
     """Mark all notifications for user as read."""
-    stmt = update(Notification).where(Notification.user_id == user_id).values(is_read=True)
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    user_obj = u_res.scalars().first()
+    all_uids = {user_id}
+    if user_obj:
+        if user_obj.firebase_uid: all_uids.add(user_obj.firebase_uid)
+        if user_obj.id: all_uids.add(user_obj.id)
+    stmt = update(Notification).where(Notification.user_id.in_(all_uids)).values(is_read=True)
     await db.execute(stmt)
     await db.commit()
     return {"status": "success", "message": "All notifications marked as read"}
@@ -680,7 +709,14 @@ async def clear_all_notifications(
     db: AsyncSession = Depends(get_db),
 ):
     """Clear all notifications for a user."""
-    stmt = delete(Notification).where(Notification.user_id == user_id)
+    u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+    u_res = await db.execute(u_stmt)
+    user_obj = u_res.scalars().first()
+    all_uids = {user_id}
+    if user_obj:
+        if user_obj.firebase_uid: all_uids.add(user_obj.firebase_uid)
+        if user_obj.id: all_uids.add(user_obj.id)
+    stmt = delete(Notification).where(Notification.user_id.in_(all_uids))
     await db.execute(stmt)
     await db.commit()
     return {"status": "success", "message": "All notifications cleared"}

@@ -162,6 +162,32 @@ async def send_connection_request(
     if existing:
         existing.connection_type = req.connection_type
         existing.updated_at = datetime.datetime.utcnow()
+
+        # Insert or update Notification record for recipient
+        try:
+            notif = Notification(
+                user_id=target_uid,
+                sender_id=canonical_sender,
+                sender_name=sender_name,
+                title=f"New {type_display} Request",
+                message=f"{sender_name} sent you a {type_display} connection request.",
+                type="parental_alert" if req.connection_type in ("parent", "guardian") else "friend_request",
+                priority="high",
+                data_json={
+                    "type": "friend_request",
+                    "connection_type": req.connection_type,
+                    "from_user_id": canonical_sender,
+                    "from_username": sender_username,
+                    "from_name": sender_name,
+                    "request_id": existing.id,
+                    "profile_picture_url": sender_pic,
+                },
+                is_read=False,
+            )
+            db.add(notif)
+        except Exception as e:
+            logger.warning(f"Notification insert error: {e}")
+
         await db.commit()
 
         req_payload = {
@@ -198,6 +224,32 @@ async def send_connection_request(
         status="pending",
     )
     db.add(conn_req)
+
+    # Insert Notification record for recipient in Notification table
+    try:
+        notif = Notification(
+            user_id=target_uid,
+            sender_id=canonical_sender,
+            sender_name=sender_name,
+            title=f"New {type_display} Request",
+            message=f"{sender_name} sent you a {type_display} connection request.",
+            type="parental_alert" if req.connection_type in ("parent", "guardian") else "friend_request",
+            priority="high",
+            data_json={
+                "type": "friend_request",
+                "connection_type": req.connection_type,
+                "from_user_id": canonical_sender,
+                "from_username": sender_username,
+                "from_name": sender_name,
+                "request_id": conn_req.id,
+                "profile_picture_url": sender_pic,
+            },
+            is_read=False,
+        )
+        db.add(notif)
+    except Exception as e:
+        logger.warning(f"Notification insert error: {e}")
+
     await db.commit()
 
     req_payload = {
@@ -341,6 +393,47 @@ async def accept_connection_request(
             )
         else:
             await realtime_service.send_personal_message(request.from_user_id, accept_payload)
+
+        # Mark request notification as read
+        try:
+            target_ids = [canonical_user_id, user_id]
+            if current_user and current_user.id: target_ids.append(current_user.id)
+            if current_user and current_user.firebase_uid: target_ids.append(current_user.firebase_uid)
+            await db.execute(
+                update(Notification)
+                .where(
+                    Notification.user_id.in_(target_ids),
+                    Notification.type.in_(["friend_request", "parental_alert"]),
+                    Notification.is_read == False
+                )
+                .values(is_read=True)
+            )
+        except Exception as e:
+            logger.debug(f"Mark read on accept note: {e}")
+
+        # Insert accept Notification record for requester
+        try:
+            accept_notif = Notification(
+                user_id=request.from_user_id,
+                sender_id=canonical_user_id,
+                sender_name=acceptor_name,
+                title="Request Accepted",
+                message=f"{acceptor_name} accepted your {request.connection_type} request.",
+                type="friend_accept",
+                priority="normal",
+                data_json={
+                    "type": "friend_accept",
+                    "connection_type": request.connection_type,
+                    "user_id": canonical_user_id,
+                    "name": acceptor_name,
+                },
+                is_read=False,
+            )
+            db.add(accept_notif)
+            await db.commit()
+        except Exception as e:
+            logger.warning(f"Insert accept notification error: {e}")
+
     except Exception as e:
         logger.warning(f"Failed to send friend_accept notification: {e}")
 
