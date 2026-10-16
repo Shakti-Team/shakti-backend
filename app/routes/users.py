@@ -431,11 +431,18 @@ async def check_username(
     username: Optional[str] = None,
     query: Optional[str] = None,
     q: Optional[str] = None,
+    phone_number: Optional[str] = None,
+    phone: Optional[str] = None,
+    user: Optional[User] = Depends(get_optional_user),
+    authorization: Optional[str] = Header(None),
+    x_user_id: Optional[str] = Header(None),
+    x_phone_number: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Validates format and checks uniqueness of a username (@handle).
-    Prevents duplicate user handles during registration.
+    Prevents duplicate user handles during registration, but recognizes
+    the active session user so they aren't blocked if revisiting onboarding.
     """
     raw_val = username or query or q or ""
     clean_username = raw_val.lstrip('@').strip().lower()
@@ -470,6 +477,29 @@ async def check_username(
     res = await db.execute(stmt)
     existing = res.scalars().first()
     if existing:
+        is_self = False
+        if user and (existing.id == user.id or existing.firebase_uid == user.firebase_uid):
+            is_self = True
+        caller_phone = phone_number or phone or x_phone_number
+        if caller_phone and existing.phone_number:
+            try:
+                norm_call = normalize_phone_number(caller_phone)
+                if existing.phone_number in legacy_phone_variants(norm_call):
+                    is_self = True
+            except Exception:
+                pass
+        caller_id = x_user_id
+        if caller_id and (existing.id == caller_id or existing.firebase_uid == caller_id):
+            is_self = True
+
+        if is_self:
+            return {
+                "available": True,
+                "valid": True,
+                "username": clean_username,
+                "detail": "Username is available!"
+            }
+
         return {
             "available": False,
             "valid": True,
