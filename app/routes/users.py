@@ -140,14 +140,14 @@ def extract_firebase_claims(
                     return claims
         except Exception as e:
             logger.info("Firebase token verification failed: %s", type(e).__name__)
-            if not (settings.ALLOW_INSECURE_DEV_AUTH and not settings.is_production and (x_user_id or x_phone_number)):
+            if not (settings.allow_insecure_dev_auth_effective and (x_user_id or x_phone_number)):
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication credentials") from e
 
     # This exists solely to keep local fixtures working while Firebase is not
     # configured. It is disabled by default and must never be enabled in prod.
-    if settings.ALLOW_INSECURE_DEV_AUTH and not settings.is_production and x_user_id and x_user_id.strip():
+    if settings.allow_insecure_dev_auth_effective and x_user_id and x_user_id.strip():
         claims["uid"] = x_user_id.strip()
-    if settings.ALLOW_INSECURE_DEV_AUTH and not settings.is_production and x_phone_number and x_phone_number.strip():
+    if settings.allow_insecure_dev_auth_effective and x_phone_number and x_phone_number.strip():
         claims["phone_number"] = x_phone_number.strip()
 
     return claims
@@ -227,6 +227,7 @@ async def get_current_user(
 
         try:
             user = User(
+                id=clean_uid,
                 firebase_uid=clean_uid,
                 email=claims.get("email"),
                 phone_number=normalize_phone_number(phone) if phone else None,

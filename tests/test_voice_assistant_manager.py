@@ -12,7 +12,7 @@ from app.services.voice_assistant_manager import VoiceAssistantManager
     ("mode", "expected_keywords"),
     [
         ("emergency", ["safety", "short", "one question at a time"]),
-        ("assistant", ["natural conversation", "Gemini", "remember previous"]),
+        ("chatbot", ["ChatGPT", "intelligent", "detailed"]),
     ],
 )
 def test_manager_selects_mode_specific_prompt(mode, expected_keywords):
@@ -29,10 +29,10 @@ def test_manager_includes_session_context_and_persona():
 
     prompt = manager.build_prompt(
         "I am walking home",
-        mode="assistant",
+        mode="voice_assistant",
         session_context="User is walking home after work and wants a calm conversation.",
-        persona="warm, reassuring, and natural",
+        persona="mother",
     )
 
     assert "User is walking home after work and wants a calm conversation." in prompt
-    assert "warm, reassuring, and natural" in prompt.lower()
+    assert "mother" in prompt.lower()

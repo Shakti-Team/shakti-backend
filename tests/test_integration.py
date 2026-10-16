@@ -55,11 +55,14 @@ async def test_all_services():
             print(" -> Failed to generate audio. Check your ElevenLabs key/limits.")
 
     print("\n[5] Testing Cloudflare R2 Storage Service...")
-    upload_url = storage_service.generate_presigned_upload_url("test_file.txt", "text/plain")
-    download_url = storage_service.generate_presigned_download_url("test_file.txt")
-    print(f" - Pre-signed Upload URL: {upload_url[:80]}...")
-    print(f" - Pre-signed Download URL: {download_url[:80]}...")
-    print(" -> Storage Service verification complete.")
+    if not storage_service.initialized:
+        print(" -> Skipped (Cloudflare R2 Storage not configured)")
+    else:
+        upload_url = storage_service.generate_presigned_upload_url("test_file.txt", "text/plain")
+        download_url = storage_service.generate_presigned_download_url("test_file.txt")
+        print(f" - Pre-signed Upload URL: {upload_url[:80]}...")
+        print(f" - Pre-signed Download URL: {download_url[:80]}...")
+        print(" -> Storage Service verification complete.")
 
     await close_db()
     print("\n==================================================")

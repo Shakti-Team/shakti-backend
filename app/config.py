@@ -158,6 +158,13 @@ class Settings(BaseSettings):
         return self.ENVIRONMENT.strip().lower() in {"production", "prod"}
 
     @property
+    def allow_insecure_dev_auth_effective(self) -> bool:
+        """Insecure dev authentication headers are strictly disabled in production environments."""
+        if self.is_production:
+            return False
+        return self.ALLOW_INSECURE_DEV_AUTH
+
+    @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
 

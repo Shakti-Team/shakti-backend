@@ -160,6 +160,7 @@ async def call_websocket(websocket: WebSocket):
                         voice_type=voice_type,
                         mode=mode,
                         persona=persona,
+                        session_context=payload.get("session_context"),
                         user_nickname=user_nickname,
                         user_gender=user_gender,
                         recent_turns=recent_turns,
