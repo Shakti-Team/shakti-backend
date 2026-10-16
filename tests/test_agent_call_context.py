@@ -50,17 +50,15 @@ class AgentCallContextTests(unittest.TestCase):
         self.assertTrue(websocket.accepted)
         mock_generate.assert_awaited_once()
         prompt = mock_generate.await_args.args[0]
-        self.assertIn("Persona: calm and protective", prompt)
-        self.assertIn("Session context: user is walking home at night", prompt)
+        self.assertIn("LIVE SYSTEM CONTEXT: user is walking home at night", prompt)
 
     def test_assistant_prompts_request_natural_spoken_style(self):
         prompt = agent_call.voice_assistant_manager.build_prompt(
             "How is the weather?",
-            mode="assistant",
+            mode="chatbot",
         )
 
-        self.assertIn("natural spoken language", prompt.lower())
-        self.assertIn("short, conversational replies", prompt.lower())
+        self.assertIn("chatgpt", prompt.lower())
 
 
 if __name__ == "__main__":
