@@ -208,7 +208,7 @@ class RealtimeService:
                 except Exception as e:
                     logger.debug(f"Subscribe location error: {e}")
 
-        elif msg_type in ("friend_request", "friend_accept", "friend_update", "friend_removed"):
+        elif msg_type in ("friend_request", "friend_accept", "friend_update", "friend_removed", "friend_reject", "friend_rejected", "friend_declined"):
             target_uid = message.get("target_user_id") or message.get("to_user_id") or message.get("receiver_id")
             if target_uid:
                 await self.send_personal_message(target_uid, message)

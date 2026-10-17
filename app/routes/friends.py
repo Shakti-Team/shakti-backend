@@ -151,16 +151,23 @@ async def send_connection_request(
     else:
         type_display = "Friend"
 
-    # Check if a pending request already exists
+    target_all_ids = {target_uid}
+    if target_user:
+        if target_user.id: target_all_ids.add(str(target_user.id))
+        if target_user.firebase_uid: target_all_ids.add(str(target_user.firebase_uid))
+        if target_user.phone_number: target_all_ids.add(str(target_user.phone_number))
+
+    # Check if a pending or previously rejected request already exists between sender and target
     stmt = select(ConnectionRequest).where(
-        ConnectionRequest.from_user_id == canonical_sender,
-        ConnectionRequest.to_user_id == target_uid,
-        ConnectionRequest.status == "pending"
-    )
+        ConnectionRequest.from_user_id.in_(sender_all_ids),
+        ConnectionRequest.to_user_id.in_(target_all_ids)
+    ).order_by(desc(ConnectionRequest.created_at))
     res = await db.execute(stmt)
     existing = res.scalars().first()
     if existing:
+        existing.status = "pending"
         existing.connection_type = req.connection_type
+        existing.created_at = datetime.datetime.utcnow()
         existing.updated_at = datetime.datetime.utcnow()
 
         # Insert or update Notification record for recipient
@@ -469,7 +476,46 @@ async def reject_connection_request(
 
     request.status = "rejected"
     request.updated_at = datetime.datetime.utcnow()
+
+    # Mark request notification as read
+    try:
+        u_stmt = select(User).where(or_(User.firebase_uid == user_id, User.id == user_id))
+        u_res = await db.execute(u_stmt)
+        current_user = u_res.scalars().first()
+        canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
+        target_ids = [canonical_user_id, user_id]
+        if current_user and current_user.id: target_ids.append(str(current_user.id))
+        if current_user and current_user.firebase_uid: target_ids.append(str(current_user.firebase_uid))
+
+        await db.execute(
+            update(Notification)
+            .where(
+                Notification.user_id.in_(target_ids),
+                Notification.type.in_(["friend_request", "parental_alert"]),
+                Notification.is_read == False
+            )
+            .values(is_read=True)
+        )
+    except Exception as e:
+        logger.debug(f"Mark read on reject note: {e}")
+
     await db.commit()
+
+    # Inform sender over WebSocket in real-time so their pending state clears
+    try:
+        reject_payload = {
+            "type": "friend_rejected",
+            "request_id": request.id,
+            "target_user_id": user_id,
+            "from_user_id": request.from_user_id,
+            "connection_type": request.connection_type,
+            "message": "Connection request declined",
+            "timestamp": datetime.datetime.utcnow().isoformat(),
+        }
+        await realtime_service.send_personal_message(str(request.from_user_id), reject_payload)
+    except Exception as e:
+        logger.warning(f"Failed to dispatch friend_rejected notification: {e}")
+
     return {"status": "success", "message": "Request rejected"}
 
 
@@ -755,8 +801,14 @@ async def get_incoming_requests(
     current_user = u_res.scalars().first()
     canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
 
+    curr_uids = {user_id, canonical_user_id}
+    if current_user:
+        if current_user.id: curr_uids.add(str(current_user.id))
+        if current_user.firebase_uid: curr_uids.add(str(current_user.firebase_uid))
+        if current_user.phone_number: curr_uids.add(str(current_user.phone_number))
+
     stmt = select(ConnectionRequest).where(
-        or_(ConnectionRequest.to_user_id == canonical_user_id, ConnectionRequest.to_user_id == user_id),
+        ConnectionRequest.to_user_id.in_(curr_uids),
         ConnectionRequest.status == "pending"
     ).order_by(desc(ConnectionRequest.created_at)).limit(50)
     res = await db.execute(stmt)
@@ -768,7 +820,7 @@ async def get_incoming_requests(
         from_res = await db.execute(from_stmt)
         from_user = from_res.scalars().first()
         canonical_from_id = (from_user.firebase_uid or from_user.id) if from_user else r.from_user_id
-        if canonical_from_id in (canonical_user_id, user_id):
+        if canonical_from_id in curr_uids:
             continue
 
         result.append({
@@ -795,8 +847,14 @@ async def get_sent_requests(
     current_user = u_res.scalars().first()
     canonical_user_id = (current_user.firebase_uid or current_user.id) if current_user else user_id
 
+    curr_uids = {user_id, canonical_user_id}
+    if current_user:
+        if current_user.id: curr_uids.add(str(current_user.id))
+        if current_user.firebase_uid: curr_uids.add(str(current_user.firebase_uid))
+        if current_user.phone_number: curr_uids.add(str(current_user.phone_number))
+
     stmt = select(ConnectionRequest).where(
-        or_(ConnectionRequest.from_user_id == canonical_user_id, ConnectionRequest.from_user_id == user_id),
+        ConnectionRequest.from_user_id.in_(curr_uids),
         ConnectionRequest.status == "pending"
     ).order_by(desc(ConnectionRequest.created_at)).limit(50)
     res = await db.execute(stmt)

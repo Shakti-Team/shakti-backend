@@ -7,12 +7,14 @@ from sqlalchemy import select, update, delete, and_, or_, not_, desc, asc, func,
 from fastapi import APIRouter, HTTPException, Depends, Header, Request, status, UploadFile, File
 from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 import random
 import logging
 import uuid
 import os
 import io
+import time
+import tempfile
 import asyncio
 from PIL import Image, ImageOps
 from datetime import datetime
@@ -863,7 +865,9 @@ async def get_avatar_media(file_name: str):
     }
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     local_path = os.path.join(parent_dir, "uploads", "avatars", file_name)
-    tmp_path = os.path.join("/tmp", "avatars", file_name)
+    tmp_dir = os.path.join(tempfile.gettempdir(), "shakti_avatars")
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp_path = os.path.join(tmp_dir, file_name)
 
     if os.path.exists(local_path):
         return FileResponse(local_path, media_type="image/webp", headers=headers)
@@ -881,7 +885,7 @@ async def get_avatar_media(file_name: str):
                 )
                 content = response['Body'].read()
                 content_type = response.get('ContentType', 'image/webp')
-                # Cache locally so next requests are served in <2ms from container SSD
+                # Cache locally so next requests are served in <1ms from local SSD
                 try:
                     with open(tmp_path, "wb") as f:
                         f.write(content)
@@ -956,6 +960,10 @@ async def add_emergency_contacts(
 
 
 
+# In-memory search cache for sub-millisecond fast responses: query -> (timestamp, result)
+_in_memory_search_cache: Dict[str, Tuple[float, List[dict]]] = {}
+
+
 # ── 6. Search Users ──
 @router.get("/search")
 async def search_users(
@@ -973,6 +981,26 @@ async def search_users(
     if not search_term:
         search_term = clean_query
 
+    curr_id = user.id if user else None
+    cache_key = f"{clean_query.lower()}:{curr_id or 'anon'}"
+    now = time.time()
+
+    # 1. Check in-memory fast cache (0.05ms)
+    if cache_key in _in_memory_search_cache:
+        cached_time, cached_res = _in_memory_search_cache[cache_key]
+        if (now - cached_time) < 45.0:
+            return cached_res
+
+    # 2. Check Redis cache
+    try:
+        from app.cache.cache_service import cache_service
+        redis_cached = await cache_service.get(f"search:users:{cache_key}")
+        if redis_cached is not None and isinstance(redis_cached, list):
+            _in_memory_search_cache[cache_key] = (now, redis_cached)
+            return redis_cached
+    except Exception:
+        pass
+
     pattern = f"%{search_term}%"
     alt_term = search_term.replace(' ', '_') if ' ' in search_term else search_term.replace('_', ' ')
     alt_pattern = f"%{alt_term}%"
@@ -981,7 +1009,6 @@ async def search_users(
     if phone_digits.startswith('91') and len(phone_digits) > 10:
         phone_digits = phone_digits[2:]
 
-    curr_id = user.id if user else None
     curr_fb_uid = (user.firebase_uid or user.id) if user else None
     curr_username = user.username.strip().lower() if (user and user.username) else None
     curr_phone = user.phone_number.strip() if (user and user.phone_number) else None
@@ -989,21 +1016,29 @@ async def search_users(
 
     result = []
     try:
-        # 1. Query matching users across username, name, phone, email, parent code
-        search_clauses = [
-            User.username.ilike(pattern),
-            User.username.ilike(alt_pattern),
-            User.name.ilike(pattern),
-            User.name.ilike(alt_pattern),
-            User.first_name.ilike(pattern),
-            User.last_name.ilike(pattern),
-            User.phone_number.ilike(pattern),
-            User.email.ilike(pattern),
-            User.city_name.ilike(pattern),
-            User.parent_code.ilike(pattern),
-        ]
-        if phone_digits and len(phone_digits) >= 4:
-            search_clauses.append(User.phone_number.ilike(f"%{phone_digits}%"))
+        # Fast prefix matching for short queries, comprehensive matching for full terms
+        if len(search_term) <= 2:
+            prefix_pattern = f"{search_term}%"
+            search_clauses = [
+                User.username.ilike(prefix_pattern),
+                User.name.ilike(prefix_pattern),
+                User.first_name.ilike(prefix_pattern),
+            ]
+        else:
+            search_clauses = [
+                User.username.ilike(pattern),
+                User.username.ilike(alt_pattern),
+                User.name.ilike(pattern),
+                User.name.ilike(alt_pattern),
+                User.first_name.ilike(pattern),
+                User.last_name.ilike(pattern),
+                User.phone_number.ilike(pattern),
+                User.email.ilike(pattern),
+                User.city_name.ilike(pattern),
+                User.parent_code.ilike(pattern),
+            ]
+            if phone_digits and len(phone_digits) >= 4:
+                search_clauses.append(User.phone_number.ilike(f"%{phone_digits}%"))
 
         conditions = [or_(*search_clauses)]
 
@@ -1028,31 +1063,30 @@ async def search_users(
             case((func.lower(User.username).startswith(search_term.lower()), 1), else_=2),
             desc(User.last_login_at).nulls_last(),
             desc(User.created_at).nulls_last()
-        ).limit(40)
+        ).limit(30)
 
         res = await db.execute(stmt)
         users = res.scalars().all()
 
-        # 2. Fetch current user's existing friendships and pending requests
+        # 2. Fetch current user's existing friendships and pending requests (optimized projection)
         friend_ids = set()
         sent_pending_ids = set()
         received_pending_ids = set()
 
         if user_identifiers:
             try:
-                conn_stmt = select(Connection).where(
+                conn_stmt = select(Connection.user_id_1, Connection.user_id_2).where(
                     or_(
                         Connection.user_id_1.in_(user_identifiers),
                         Connection.user_id_2.in_(user_identifiers),
                     )
                 )
                 conn_res = await db.execute(conn_stmt)
-                existing_connections = conn_res.scalars().all()
-                for c in existing_connections:
-                    friend_ids.add(c.user_id_1)
-                    friend_ids.add(c.user_id_2)
+                for r1, r2 in conn_res.all():
+                    friend_ids.add(r1)
+                    friend_ids.add(r2)
 
-                req_stmt = select(ConnectionRequest).where(
+                req_stmt = select(ConnectionRequest.from_user_id, ConnectionRequest.to_user_id).where(
                     and_(
                         or_(
                             ConnectionRequest.from_user_id.in_(user_identifiers),
@@ -1062,9 +1096,11 @@ async def search_users(
                     )
                 )
                 req_res = await db.execute(req_stmt)
-                pending_requests = req_res.scalars().all()
-                sent_pending_ids = {r.to_user_id for r in pending_requests if r.from_user_id in user_identifiers}
-                received_pending_ids = {r.from_user_id for r in pending_requests if r.to_user_id in user_identifiers}
+                for from_id, to_id in req_res.all():
+                    if from_id in user_identifiers:
+                        sent_pending_ids.add(to_id)
+                    if to_id in user_identifiers:
+                        received_pending_ids.add(from_id)
             except Exception:
                 pass
 
@@ -1111,6 +1147,19 @@ async def search_users(
                 "connection_status": conn_status,
                 "tags": [u.city_name or "Nearby", "Member"],
             })
+
+        # Store in fast in-memory cache and Redis
+        _in_memory_search_cache[cache_key] = (now, result)
+        if len(_in_memory_search_cache) > 500:
+            oldest_k = min(_in_memory_search_cache.keys(), key=lambda k: _in_memory_search_cache[k][0])
+            _in_memory_search_cache.pop(oldest_k, None)
+
+        try:
+            from app.cache.cache_service import cache_service
+            await cache_service.set(f"search:users:{cache_key}", result, ttl=60)
+        except Exception:
+            pass
+
     except Exception as e:
         logger.error(f"Search users error: {e}", exc_info=True)
 
