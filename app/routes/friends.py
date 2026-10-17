@@ -350,8 +350,29 @@ async def accept_connection_request(
         if u2.id: u2_aliases.add(u2.id)
         if u2.firebase_uid: u2_aliases.add(u2.firebase_uid)
 
-    # Automatically ensure location permission is enabled for both users across all their aliases
-    for owners, peers in [(u1_aliases, u2_aliases), (u2_aliases, u1_aliases)]:
+    # Location permissions:
+    # IF request.connection_type in ("parent", "guardian"):
+    #   'from_user_id' (u1) is Parent, 'to_user_id' (u2) is Child.
+    #   Child (u2) shares location with Parent (u1).
+    #   Parent (u1) NEVER shares location with Child (u2)!
+    # IF request.connection_type in ("child", "child_to_parent"):
+    #   'from_user_id' (u1) is Child, 'to_user_id' (u2) is Parent.
+    #   Child (u1) shares location with Parent (u2).
+    #   Parent (u2) NEVER shares location with Child (u1)!
+    # IF request.connection_type == "friend":
+    #   Mutual (2-way) sharing between friends.
+    permission_pairs = []
+    if request.connection_type in ("parent", "guardian"):
+        # Only Child (u2) shares location with Parent (u1)
+        permission_pairs = [(u2_aliases, u1_aliases)]
+    elif request.connection_type in ("child", "child_to_parent"):
+        # Only Child (u1) shares location with Parent (u2)
+        permission_pairs = [(u1_aliases, u2_aliases)]
+    else:
+        # Standard friend: mutual 2-way sharing
+        permission_pairs = [(u1_aliases, u2_aliases), (u2_aliases, u1_aliases)]
+
+    for owners, peers in permission_pairs:
         for owner in owners:
             p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
             p_res = await db.execute(p_stmt)
@@ -381,13 +402,14 @@ async def accept_connection_request(
         from app.services.parental_service import create_guardian_link
         await create_guardian_link(guardian_id=request.to_user_id, child_id=request.from_user_id)
 
-    # Immediately fetch acceptor's latest location for the requester
+    # Immediately fetch acceptor's latest location for the requester (only if requester is parent or friend)
     acceptor_name = current_user.name if current_user and current_user.name else (current_user.username if current_user else "Friend")
     latest_loc = None
-    try:
-        latest_loc = await location_service.get_user_live_location(canonical_user_id, request.from_user_id)
-    except Exception as e:
-        logger.debug(f"Could not retrieve latest location on accept: {e}")
+    if request.connection_type not in ("child", "child_to_parent"):
+        try:
+            latest_loc = await location_service.get_user_live_location(canonical_user_id, request.from_user_id)
+        except Exception as e:
+            logger.debug(f"Could not retrieve latest location on accept: {e}")
 
     # Notify requester via WebSocket and FCM push
     try:
@@ -401,7 +423,10 @@ async def accept_connection_request(
             "message": f"{acceptor_name} accepted your {request.connection_type} request.",
             "connection_type": request.connection_type,
             "user_id": canonical_user_id,
+            "target_user_id": request.from_user_id,
             "name": acceptor_name,
+            "username": current_user.username if (current_user and current_user.username) else acceptor_name,
+            "profile_picture_url": current_user.profile_picture_url if current_user else "",
             "latest_location": latest_loc,
             "timestamp": datetime.datetime.utcnow().isoformat(),
         }
@@ -448,6 +473,8 @@ async def accept_connection_request(
                     "connection_type": request.connection_type,
                     "user_id": canonical_user_id,
                     "name": acceptor_name,
+                    "username": current_user.username if (current_user and current_user.username) else acceptor_name,
+                    "profile_picture_url": current_user.profile_picture_url if current_user else "",
                 },
                 is_read=False,
             )
@@ -459,7 +486,32 @@ async def accept_connection_request(
     except Exception as e:
         logger.warning(f"Failed to send friend_accept notification: {e}")
 
-    return {"status": "success", "message": "Request accepted"}
+    requester_loc = None
+    if request.connection_type not in ("parent", "guardian"):
+        try:
+            requester_loc = await location_service.get_user_live_location(request.from_user_id, canonical_user_id)
+        except Exception as e:
+            logger.debug(f"Could not retrieve requester location on accept: {e}")
+
+    return {
+        "status": "success",
+        "message": "Request accepted",
+        "connection_type": request.connection_type,
+        "friend": {
+            "user_id": (from_user.firebase_uid or from_user.id) if from_user else request.from_user_id,
+            "id": from_user.id if from_user else request.from_user_id,
+            "firebase_uid": from_user.firebase_uid if from_user else None,
+            "username": from_user.username if (from_user and from_user.username) else (from_user.name if from_user else "Friend"),
+            "name": from_user.name or from_user.username if from_user else "Friend",
+            "profile_picture_url": from_user.profile_picture_url if from_user else "",
+            "phone_number": from_user.phone_number if from_user else "",
+            "connection_type": request.connection_type,
+            "status": "online",
+            "is_online": True,
+            "is_friend": True,
+        },
+        "latest_location": requester_loc,
+    }
 
 
 @router.post("/reject")
@@ -807,6 +859,32 @@ async def get_incoming_requests(
         if current_user.firebase_uid: curr_uids.add(str(current_user.firebase_uid))
         if current_user.phone_number: curr_uids.add(str(current_user.phone_number))
 
+    # 1. Resolve all users currently connected with caller (friends and guardians)
+    conn_stmt = select(Connection).where(
+        or_(
+            Connection.user_id_1.in_(curr_uids),
+            Connection.user_id_2.in_(curr_uids),
+        )
+    )
+    conn_res = await db.execute(conn_stmt)
+    conns = conn_res.scalars().all()
+    already_connected_ids = set()
+    for c in conns:
+        already_connected_ids.add(str(c.user_id_1))
+        already_connected_ids.add(str(c.user_id_2))
+
+    g_stmt = select(Guardian).where(
+        or_(
+            Guardian.guardian_id.in_(curr_uids),
+            Guardian.child_id.in_(curr_uids),
+        )
+    )
+    g_res = await db.execute(g_stmt)
+    guardians = g_res.scalars().all()
+    for g in guardians:
+        already_connected_ids.add(str(g.guardian_id))
+        already_connected_ids.add(str(g.child_id))
+
     stmt = select(ConnectionRequest).where(
         ConnectionRequest.to_user_id.in_(curr_uids),
         ConnectionRequest.status == "pending"
@@ -814,13 +892,28 @@ async def get_incoming_requests(
     res = await db.execute(stmt)
     requests = res.scalars().all()
     result = []
+    modified = False
 
     for r in requests:
         from_stmt = select(User).where(or_(User.firebase_uid == r.from_user_id, User.id == r.from_user_id))
         from_res = await db.execute(from_stmt)
         from_user = from_res.scalars().first()
         canonical_from_id = (from_user.firebase_uid or from_user.id) if from_user else r.from_user_id
-        if canonical_from_id in curr_uids:
+
+        from_aliases = {str(r.from_user_id), str(canonical_from_id)}
+        if from_user:
+            if from_user.id: from_aliases.add(str(from_user.id))
+            if from_user.firebase_uid: from_aliases.add(str(from_user.firebase_uid))
+            if from_user.phone_number: from_aliases.add(str(from_user.phone_number))
+
+        if canonical_from_id in curr_uids or from_aliases.intersection(curr_uids):
+            continue
+
+        # CRITICAL: If from_user is ALREADY connected with caller, auto-mark this pending request as accepted and SKIP!
+        if from_aliases.intersection(already_connected_ids):
+            r.status = "accepted"
+            r.updated_at = datetime.datetime.utcnow()
+            modified = True
             continue
 
         result.append({
@@ -833,6 +926,9 @@ async def get_incoming_requests(
             "connection_type": r.connection_type,
             "created_at": r.created_at.isoformat() if r.created_at else None
         })
+
+    if modified:
+        await db.commit()
 
     return result
 
@@ -853,6 +949,32 @@ async def get_sent_requests(
         if current_user.firebase_uid: curr_uids.add(str(current_user.firebase_uid))
         if current_user.phone_number: curr_uids.add(str(current_user.phone_number))
 
+    # 1. Resolve all users currently connected with caller (friends and guardians)
+    conn_stmt = select(Connection).where(
+        or_(
+            Connection.user_id_1.in_(curr_uids),
+            Connection.user_id_2.in_(curr_uids),
+        )
+    )
+    conn_res = await db.execute(conn_stmt)
+    conns = conn_res.scalars().all()
+    already_connected_ids = set()
+    for c in conns:
+        already_connected_ids.add(str(c.user_id_1))
+        already_connected_ids.add(str(c.user_id_2))
+
+    g_stmt = select(Guardian).where(
+        or_(
+            Guardian.guardian_id.in_(curr_uids),
+            Guardian.child_id.in_(curr_uids),
+        )
+    )
+    g_res = await db.execute(g_stmt)
+    guardians = g_res.scalars().all()
+    for g in guardians:
+        already_connected_ids.add(str(g.guardian_id))
+        already_connected_ids.add(str(g.child_id))
+
     stmt = select(ConnectionRequest).where(
         ConnectionRequest.from_user_id.in_(curr_uids),
         ConnectionRequest.status == "pending"
@@ -860,13 +982,28 @@ async def get_sent_requests(
     res = await db.execute(stmt)
     requests = res.scalars().all()
     result = []
+    modified = False
 
     for r in requests:
         to_stmt = select(User).where(or_(User.firebase_uid == r.to_user_id, User.id == r.to_user_id))
         to_res = await db.execute(to_stmt)
         to_user = to_res.scalars().first()
         canonical_to_id = (to_user.firebase_uid or to_user.id) if to_user else r.to_user_id
-        if canonical_to_id in (canonical_user_id, user_id):
+
+        to_aliases = {str(r.to_user_id), str(canonical_to_id)}
+        if to_user:
+            if to_user.id: to_aliases.add(str(to_user.id))
+            if to_user.firebase_uid: to_aliases.add(str(to_user.firebase_uid))
+            if to_user.phone_number: to_aliases.add(str(to_user.phone_number))
+
+        if canonical_to_id in curr_uids or to_aliases.intersection(curr_uids):
+            continue
+
+        # If to_user is ALREADY connected with caller, auto-mark this pending request as accepted and SKIP!
+        if to_aliases.intersection(already_connected_ids):
+            r.status = "accepted"
+            r.updated_at = datetime.datetime.utcnow()
+            modified = True
             continue
 
         result.append({
@@ -879,6 +1016,9 @@ async def get_sent_requests(
             "connection_type": r.connection_type,
             "created_at": r.created_at.isoformat() if r.created_at else None
         })
+
+    if modified:
+        await db.commit()
 
     return result
 

@@ -182,31 +182,79 @@ async def get_notifications(
         res = await db.execute(query)
         notifications = res.scalars().all()
 
+        # Resolve already connected friends & guardians
+        from app.models.sql_models import Connection, Guardian
+        conn_stmt = select(Connection).where(
+            or_(
+                Connection.user_id_1.in_(all_uids),
+                Connection.user_id_2.in_(all_uids),
+            )
+        )
+        conn_res = await db.execute(conn_stmt)
+        conns = conn_res.scalars().all()
+        already_connected_ids = set()
+        for c in conns:
+            already_connected_ids.add(str(c.user_id_1))
+            already_connected_ids.add(str(c.user_id_2))
+
+        g_stmt = select(Guardian).where(
+            or_(
+                Guardian.guardian_id.in_(all_uids),
+                Guardian.child_id.in_(all_uids),
+            )
+        )
+        g_res = await db.execute(g_stmt)
+        guardians = g_res.scalars().all()
+        for g in guardians:
+            already_connected_ids.add(str(g.guardian_id))
+            already_connected_ids.add(str(g.child_id))
+
+        filtered_notifications = []
+        for n in notifications:
+            s_id = str(n.sender_id or '')
+            if s_id in already_connected_ids and n.type in ("friend_request", "parental_alert"):
+                n.is_read = True
+                continue
+            filtered_notifications.append(n.to_dict())
+
         # Count unread notification rows
-        unread_stmt = select(func.count(Notification.id)).where(
+        unread_stmt = select(Notification).where(
             Notification.user_id.in_(all_uids),
             Notification.is_read == False
         )
         unread_res = await db.execute(unread_stmt)
-        unread_count = unread_res.scalar() or 0
+        unread_rows = unread_res.scalars().all()
+        valid_unread_count = 0
+        for n in unread_rows:
+            if str(n.sender_id or '') in already_connected_ids and n.type in ("friend_request", "parental_alert"):
+                n.is_read = True
+                continue
+            valid_unread_count += 1
 
-        # Also count pending incoming requests (friend / parent requests)
-        cr_stmt = select(func.count(ConnectionRequest.id)).where(
+        # Also count pending incoming requests from users who are NOT yet connected
+        cr_stmt = select(ConnectionRequest).where(
             ConnectionRequest.to_user_id.in_(all_uids),
             ConnectionRequest.status == "pending"
         )
         cr_res = await db.execute(cr_stmt)
-        pending_requests_count = cr_res.scalar() or 0
+        pending_requests = cr_res.scalars().all()
+        valid_pending_count = 0
+        for pr in pending_requests:
+            if str(pr.from_user_id) in already_connected_ids:
+                pr.status = "accepted"
+                continue
+            valid_pending_count += 1
 
-        total_unread = unread_count + pending_requests_count
+        await db.commit()
+        total_unread = valid_unread_count + valid_pending_count
 
         return {
             "status": "success",
-            "notifications": [n.to_dict() for n in notifications],
+            "notifications": filtered_notifications,
             "unread_count": total_unread,
-            "unread_notifications": unread_count,
-            "pending_requests_count": pending_requests_count,
-            "total": len(notifications),
+            "unread_notifications": valid_unread_count,
+            "pending_requests_count": valid_pending_count,
+            "total": len(filtered_notifications),
         }
     except Exception as e:
         logger.error(f"Error fetching notifications for {user_id}: {e}")

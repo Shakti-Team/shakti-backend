@@ -80,32 +80,27 @@ class LocationService:
         now = datetime.utcnow()
         diff = max(0.0, (now - captured_at).total_seconds())
 
-        if not is_socket_connected:
-            # Device connection is known to be offline
-            if diff < 60:
-                mins = max(1, int(diff // 60))
-                return "offline", False, f"⚪ Offline — Last seen {int(diff)}s ago"
-            elif diff < 3600:
-                mins = max(1, int(diff // 60))
-                return "offline", False, f"⚪ Offline — Last seen {mins}m ago"
-            elif diff < 86400:
-                hrs = int(diff // 3600)
-                return "offline", False, f"⚪ Offline — Last seen {hrs}h ago"
-            else:
-                days = int(diff // 86400)
-                return "offline", False, f"⚪ Offline — Last seen {days}d ago"
-
-        # Socket is connected:
+        # 1. Fresh GPS fix within live threshold (< 60s) is considered LIVE
         if diff <= settings.LOCATION_LIVE_THRESHOLD_SECONDS:
-            # Recent GPS fix + active device connection = LIVE
             return "live", True, "🟢 Live Now"
-        elif diff <= settings.LOCATION_STALE_THRESHOLD_SECONDS:
-            # Connected, but GPS sample is lagging
+
+        # 2. GPS fix is older than live threshold
+        if is_socket_connected and diff <= settings.LOCATION_STALE_THRESHOLD_SECONDS:
             mins = max(1, int(diff // 60))
             return "stale", False, f"🟡 Stale Signal — Last updated {mins}m ago"
-        else:
+
+        # 3. Older fix or device disconnected
+        if diff < 60:
+            return "offline", False, f"⚪ Offline — Last seen {int(diff)}s ago"
+        elif diff < 3600:
             mins = max(1, int(diff // 60))
             return "offline", False, f"⚪ Offline — Last seen {mins}m ago"
+        elif diff < 86400:
+            hrs = int(diff // 3600)
+            return "offline", False, f"⚪ Offline — Last seen {hrs}h ago"
+        else:
+            days = int(diff // 86400)
+            return "offline", False, f"⚪ Offline — Last seen {days}d ago"
 
     async def _resolve_place_label(self, child_id: str, lat: float, lng: float) -> Optional[str]:
         """Matches current location against child's configured Safe/Restricted zones."""
@@ -610,19 +605,19 @@ class LocationService:
             for g in g_res.scalars().all():
                 authorized.append(g.guardian_id)
 
-            # 2. Family / Parent Connections (always authorized)
+            # 2. Parent Connections: If owner is Child (user_id_2), Parent (user_id_1) is authorized.
+            # Child is NEVER authorized to receive Parent's location!
             c_stmt = select(Connection).where(
                 and_(
-                    or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids)),
-                    Connection.connection_type.in_(["parent", "guardian", "family"])
+                    Connection.user_id_2.in_(owner_uids),
+                    Connection.connection_type.in_(["parent", "guardian"])
                 )
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
-                other = c.user_id_2 if c.user_id_1 in owner_uids else c.user_id_1
-                authorized.append(other)
+                authorized.append(c.user_id_1)
 
-            # 3. Friends who have an ACTIVE Connection AND are in LocationPermission.shared_with
+            # 3. Friends who have an ACTIVE Friend Connection (excluding parent/guardian) AND are in LocationPermission.shared_with
             p_stmt = select(LocationPermission).where(
                 LocationPermission.owner_id.in_(owner_uids),
                 LocationPermission.enabled == True
@@ -631,7 +626,10 @@ class LocationService:
             perm = p_res.scalars().first()
             if perm and perm.shared_with:
                 conn_stmt = select(Connection).where(
-                    or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids))
+                    and_(
+                        or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids)),
+                        Connection.connection_type.notin_(["parent", "guardian"])
+                    )
                 )
                 conn_res = await session.execute(conn_stmt)
                 active_connections = conn_res.scalars().all()
@@ -813,36 +811,34 @@ class LocationService:
             is_authorized = bool(t_uids.intersection(r_uids))
 
             if not is_authorized:
-                # Check guardian link (Parents always authorized)
+                # Check guardian link: Requester is Guardian, Target is Child (Child NEVER authorized to see Guardian)
                 g_stmt = select(Guardian).where(
-                    or_(
-                        and_(Guardian.guardian_id.in_(r_uids), Guardian.child_id.in_(t_uids)),
-                        and_(Guardian.guardian_id.in_(t_uids), Guardian.child_id.in_(r_uids)),
-                    )
+                    and_(Guardian.guardian_id.in_(r_uids), Guardian.child_id.in_(t_uids))
                 )
                 if (await session.execute(g_stmt)).scalars().first():
                     is_authorized = True
 
             if not is_authorized:
-                # Check family/parent connection
+                # Check family/parent connection: Requester is Parent (user_id_1), Target is Child (user_id_2)
                 c_stmt = select(Connection).where(
                     and_(
-                        or_(
-                            and_(Connection.user_id_1.in_(r_uids), Connection.user_id_2.in_(t_uids)),
-                            and_(Connection.user_id_1.in_(t_uids), Connection.user_id_2.in_(r_uids)),
-                        ),
-                        Connection.connection_type.in_(["parent", "guardian", "family"])
+                        Connection.user_id_1.in_(r_uids),
+                        Connection.user_id_2.in_(t_uids),
+                        Connection.connection_type.in_(["parent", "guardian"])
                     )
                 )
                 if (await session.execute(c_stmt)).scalars().first():
                     is_authorized = True
 
             if not is_authorized:
-                # Check confirmed active friend connection AND explicit location permission
+                # Check confirmed active friend connection (NOT parent/guardian) AND explicit location permission
                 c_stmt = select(Connection).where(
-                    or_(
-                        and_(Connection.user_id_1.in_(r_uids), Connection.user_id_2.in_(t_uids)),
-                        and_(Connection.user_id_1.in_(t_uids), Connection.user_id_2.in_(r_uids)),
+                    and_(
+                        or_(
+                            and_(Connection.user_id_1.in_(r_uids), Connection.user_id_2.in_(t_uids)),
+                            and_(Connection.user_id_1.in_(t_uids), Connection.user_id_2.in_(r_uids)),
+                        ),
+                        Connection.connection_type.notin_(["parent", "guardian"])
                     )
                 )
                 conn = (await session.execute(c_stmt)).scalars().first()

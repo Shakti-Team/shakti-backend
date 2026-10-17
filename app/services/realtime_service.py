@@ -62,11 +62,14 @@ class RealtimeService:
                     completely_disconnected = True
 
         if completely_disconnected:
-            logger.info(f"User {user_id} completely disconnected from WebSocket.")
-            # Update location state to offline and broadcast presence change
-            from app.services.location_service import location_service
-            asyncio.create_task(location_service.mark_user_offline(user_id))
-            asyncio.create_task(self._notify_presence_change(user_id, is_online=False))
+            async def _delayed_disconnect():
+                await asyncio.sleep(4)
+                if not self.is_user_online(user_id):
+                    logger.info(f"User {user_id} completely disconnected from WebSocket.")
+                    from app.services.location_service import location_service
+                    await location_service.mark_user_offline(user_id)
+                    await self._notify_presence_change(user_id, is_online=False)
+            asyncio.create_task(_delayed_disconnect())
 
     async def _notify_presence_change(self, user_id: str, is_online: bool):
         try:
@@ -210,8 +213,8 @@ class RealtimeService:
 
         elif msg_type in ("friend_request", "friend_accept", "friend_update", "friend_removed", "friend_reject", "friend_rejected", "friend_declined"):
             target_uid = message.get("target_user_id") or message.get("to_user_id") or message.get("receiver_id")
-            if target_uid:
-                await self.send_personal_message(target_uid, message)
+            if target_uid and str(target_uid) != str(user_id):
+                await self.send_personal_message(str(target_uid), message)
 
         elif msg_type in ("webrtc_call_start", "webrtc_signal") and (message.get("type") == "webrtc_call_start" or message.get("action") == "start" or "sdp" in message and message.get("type") != "webrtc_call_answer"):
             # WebRTC Call Initiation (1-on-1 or Group)
