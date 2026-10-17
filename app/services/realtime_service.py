@@ -17,29 +17,56 @@ class RealtimeService:
         self.active_connections: Dict[str, List[WebSocket]] = {}
 
     def is_user_online(self, user_id: str) -> bool:
+        if not user_id:
+            return False
         return user_id in self.active_connections and len(self.active_connections[user_id]) > 0
 
     async def connect(self, user_id: str, websocket: WebSocket):
         await websocket.accept()
-        if user_id not in self.active_connections:
-            self.active_connections[user_id] = []
-        self.active_connections[user_id].append(websocket)
-        logger.info(f"User {user_id} connected via WebSocket. Active sessions: {len(self.active_connections[user_id])}")
+
+        # Resolve all aliases for this user in DB
+        aliases = {user_id}
+        canonical_uid = user_id
+        try:
+            async with get_db_context() as db_session:
+                u_stmt = select(User).where(or_(User.id == user_id, User.firebase_uid == user_id, User.phone_number == user_id))
+                u_res = await db_session.execute(u_stmt)
+                u = u_res.scalars().first()
+                if u:
+                    canonical_uid = u.id or u.firebase_uid
+                    if u.id: aliases.add(u.id)
+                    if u.firebase_uid: aliases.add(u.firebase_uid)
+                    if u.phone_number: aliases.add(u.phone_number)
+        except Exception:
+            pass
+
+        for a in aliases:
+            if a not in self.active_connections:
+                self.active_connections[a] = []
+            if websocket not in self.active_connections[a]:
+                self.active_connections[a].append(websocket)
+
+        logger.info(f"User {user_id} connected via WebSocket (registered aliases: {aliases}). Active sessions: {len(self.active_connections[user_id])}")
 
         # Broadcast online presence to authorized connections
-        asyncio.create_task(self._notify_presence_change(user_id, is_online=True))
+        asyncio.create_task(self._notify_presence_change(canonical_uid, is_online=True))
 
     def disconnect(self, user_id: str, websocket: WebSocket):
-        if user_id in self.active_connections:
-            if websocket in self.active_connections[user_id]:
-                self.active_connections[user_id].remove(websocket)
-            if len(self.active_connections[user_id]) == 0:
-                del self.active_connections[user_id]
-                logger.info(f"User {user_id} completely disconnected from WebSocket.")
-                # Update location state to offline and broadcast presence change
-                from app.services.location_service import location_service
-                asyncio.create_task(location_service.mark_user_offline(user_id))
-                asyncio.create_task(self._notify_presence_change(user_id, is_online=False))
+        all_keys = list(self.active_connections.keys())
+        completely_disconnected = False
+        for k in all_keys:
+            if websocket in self.active_connections.get(k, []):
+                self.active_connections[k].remove(websocket)
+                if len(self.active_connections[k]) == 0:
+                    del self.active_connections[k]
+                    completely_disconnected = True
+
+        if completely_disconnected:
+            logger.info(f"User {user_id} completely disconnected from WebSocket.")
+            # Update location state to offline and broadcast presence change
+            from app.services.location_service import location_service
+            asyncio.create_task(location_service.mark_user_offline(user_id))
+            asyncio.create_task(self._notify_presence_change(user_id, is_online=False))
 
     async def _notify_presence_change(self, user_id: str, is_online: bool):
         try:
@@ -65,9 +92,25 @@ class RealtimeService:
             logger.debug(f"Presence notification skipped/failed: {e}")
 
     async def send_personal_message(self, user_id: str, message: dict):
-        if user_id in self.active_connections:
+        connections_to_send = list(self.active_connections.get(user_id, []))
+        if not connections_to_send:
+            try:
+                async with get_db_context() as session:
+                    u_stmt = select(User).where(or_(User.id == user_id, User.firebase_uid == user_id, User.phone_number == user_id))
+                    u_res = await session.execute(u_stmt)
+                    u = u_res.scalars().first()
+                    if u:
+                        for cand in [u.id, u.firebase_uid, u.phone_number]:
+                            if cand and cand in self.active_connections:
+                                for ws in self.active_connections[cand]:
+                                    if ws not in connections_to_send:
+                                        connections_to_send.append(ws)
+            except Exception:
+                pass
+
+        if connections_to_send:
             disconnected = []
-            for connection in self.active_connections[user_id]:
+            for connection in connections_to_send:
                 try:
                     await connection.send_text(json.dumps(message))
                 except Exception as e:

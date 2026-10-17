@@ -87,15 +87,13 @@ async def init_db() -> bool:
                         pass
             logger.info("✅ Local SQLite database tables initialized.")
             return True
-        # Fast check if tables already exist to avoid locking on every startup/request
+        # Ensure all tables (including community_circles and circle_members) exist
         try:
-            async with engine.connect() as check_conn:
-                from sqlalchemy import text
-                await check_conn.execute(text("SELECT 1 FROM users LIMIT 1"))
-                logger.info("✅ PostgreSQL database tables verified.")
-                return True
-        except Exception:
-            logger.info("Tables not found. Proceeding with schema creation & migrations...")
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                logger.info("✅ PostgreSQL database tables verified & updated.")
+        except Exception as e:
+            logger.warning(f"Database table verification note: {e}")
 
         # Run lightweight migrations for any new columns across all PostgreSQL tables
         migrations = [

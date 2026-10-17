@@ -1370,3 +1370,75 @@ class ConsentRecord(Base):
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
 
+class CommunityCircle(Base):
+    __tablename__ = "community_circles"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    name = Column(String(128), nullable=False)
+    description = Column(Text, default="")
+    category = Column(String(64), default="Safety Watch")
+    is_public = Column(Boolean, default=True)
+    invite_code = Column(String(32), unique=True, index=True, nullable=True)
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    address = Column(String(255), default="")
+    city_name = Column(String(128), default="Nanded")
+    city_id = Column(String(64), nullable=True)
+    avatar_color = Column(String(32), default="#4F46E5")
+    icon_url = Column(Text, default="")
+    creator_id = Column(String(128), index=True, nullable=False)
+    creator_name = Column(String(128), default="")
+    creator_avatar = Column(Text, default="")
+    member_count = Column(Integer, default=1)
+    status = Column(String(32), default="active")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "circle_id": self.id,
+            "name": self.name,
+            "description": self.description or "",
+            "category": self.category or "Safety Watch",
+            "is_public": bool(self.is_public),
+            "invite_code": self.invite_code or "",
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "address": self.address or "",
+            "city_name": self.city_name or "",
+            "city_id": self.city_id or "",
+            "avatar_color": self.avatar_color or "#4F46E5",
+            "icon_url": self.icon_url or "",
+            "creator_id": self.creator_id,
+            "creator_name": self.creator_name or "",
+            "creator_avatar": self.creator_avatar or "",
+            "member_count": self.member_count or 1,
+            "status": self.status or "active",
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+class CircleMember(Base):
+    __tablename__ = "circle_members"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    circle_id = Column(String(64), ForeignKey("community_circles.id", ondelete="CASCADE"), index=True, nullable=False)
+    user_id = Column(String(128), index=True, nullable=False)
+    user_name = Column(String(128), default="")
+    user_avatar = Column(Text, default="")
+    role = Column(String(32), default="member")
+    joined_at = Column(DateTime, default=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "circle_id": self.circle_id,
+            "user_id": self.user_id,
+            "user_name": self.user_name or "",
+            "user_avatar": self.user_avatar or "",
+            "role": self.role or "member",
+            "joined_at": self.joined_at.isoformat() if self.joined_at else None,
+        }
+
+

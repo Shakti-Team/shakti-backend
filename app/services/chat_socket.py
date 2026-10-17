@@ -20,23 +20,72 @@ connected_users: Dict[str, str] = {}
 @sio.event
 async def connect(sid, environ, auth):
     logger.info(f"Socket connected: {sid}")
-    if auth and "user_id" in auth:
-        user_id = auth["user_id"]
-        connected_users[user_id] = sid
-        await sio.save_session(sid, {"user_id": user_id})
-        logger.info(f"User {user_id} connected with sid {sid}")
-    else:
-        logger.warning(f"Connection {sid} rejected: No user_id in auth")
+    user_id = None
+    phone_number = None
+
+    if auth and isinstance(auth, dict):
+        user_id = auth.get("user_id")
+        phone_number = auth.get("phone_number")
+    
+    # Fallback to query string
+    if not user_id and environ and "QUERY_STRING" in environ:
+        import urllib.parse
+        qs = urllib.parse.parse_qs(environ["QUERY_STRING"])
+        user_id = qs.get("user_id", [None])[0]
+        phone_number = qs.get("phone_number", [None])[0]
+
+    if not user_id and not phone_number:
+        logger.warning(f"Connection {sid} rejected: No user_id or phone_number in auth")
         raise socketio.exceptions.ConnectionRefusedError("Authentication failed")
+
+    from app.models.sql_models import User
+    from sqlalchemy import select, or_
+    aliases = set()
+    if user_id:
+        aliases.add(str(user_id))
+
+    canonical_uid = str(user_id or "")
+    try:
+        async with get_db_context() as db_session:
+            conds = []
+            if user_id:
+                conds.append(User.id == str(user_id))
+                conds.append(User.firebase_uid == str(user_id))
+            if phone_number:
+                from app.routes.users import normalize_phone_number, legacy_phone_variants
+                clean_p = normalize_phone_number(str(phone_number))
+                conds.append(User.phone_number.in_(legacy_phone_variants(clean_p)))
+            if conds:
+                u_stmt = select(User).where(or_(*conds))
+                u_res = await db_session.execute(u_stmt)
+                db_user = u_res.scalars().first()
+                if db_user:
+                    canonical_uid = str(db_user.id or db_user.firebase_uid)
+                    if db_user.id:
+                        aliases.add(str(db_user.id))
+                    if db_user.firebase_uid:
+                        aliases.add(str(db_user.firebase_uid))
+                    if db_user.phone_number:
+                        aliases.add(str(db_user.phone_number))
+    except Exception as e:
+        logger.debug(f"User alias resolution error in socket connect: {e}")
+
+    for a in aliases:
+        connected_users[a] = sid
+
+    await sio.save_session(sid, {"user_id": canonical_uid, "aliases": list(aliases)})
+    logger.info(f"User {canonical_uid} connected with sid {sid} (registered aliases: {aliases})")
+
 
 @sio.event
 async def disconnect(sid):
     logger.info(f"Socket disconnected: {sid}")
     session = await sio.get_session(sid)
-    if session and "user_id" in session:
-        user_id = session["user_id"]
-        if user_id in connected_users:
-            del connected_users[user_id]
+    if session:
+        aliases = session.get("aliases") or [session.get("user_id")]
+        for a in aliases:
+            if a and connected_users.get(a) == sid:
+                del connected_users[a]
 
 @sio.event
 async def join_child_tracking(sid, data):
@@ -151,6 +200,7 @@ async def join_chat(sid, data):
         await sio.enter_room(sid, room_id)
         logger.info(f"Socket {sid} joined room {room_id}")
 
+
 @sio.event
 async def leave_chat(sid, data):
     room_id = data.get("room_id")
@@ -166,13 +216,21 @@ async def send_message(sid, data):
     
     session = await sio.get_session(sid)
     sender_id = data.get("sender_id") or (session.get("user_id") if session else None)
+    sender_aliases = set(session.get("aliases") or []) if session else set()
+    if sender_id:
+        sender_aliases.add(sender_id)
     
     if room_id and message and sender_id:
         recipient_id = None
         if room_id.startswith("dm_"):
             parts = room_id.split('_')
             if len(parts) >= 3:
-                recipient_id = parts[1] if parts[2] == sender_id else parts[2]
+                if parts[1] in sender_aliases:
+                    recipient_id = parts[2]
+                elif parts[2] in sender_aliases:
+                    recipient_id = parts[1]
+                else:
+                    recipient_id = parts[1] if parts[2] == sender_id else parts[2]
 
         msg_obj = ChatMessage(
             room_id=room_id,
@@ -216,6 +274,7 @@ async def send_message(sid, data):
         data["timestamp"] = iso_now
         data["status"] = "sent"
 
+        # Emit to the Socket.IO room
         await sio.emit("receive_message", data, room=room_id, skip_sid=sid)
         
         if recipient_id:
@@ -225,13 +284,33 @@ async def send_message(sid, data):
                 "sender_id": sender_id,
                 "sender_name": sender_name,
                 "message": message,
-                "message_id": msg_id
+                "message_id": msg_id,
+                **data
             }
+            # Deliver via WebSocket
             await realtime_service.send_personal_message(recipient_id, payload)
             
-            # Send direct Socket.IO if recipient is not inside room
+            # Direct Socket.IO emit to recipient if connected
             r_sid = connected_users.get(recipient_id)
-            if r_sid:
+            if not r_sid:
+                # Check DB aliases for recipient
+                try:
+                    async with get_db_context() as db_session:
+                        from app.models.sql_models import User
+                        from sqlalchemy import select, or_
+                        ru_stmt = select(User).where(or_(User.id == recipient_id, User.firebase_uid == recipient_id, User.phone_number == recipient_id))
+                        ru_res = await db_session.execute(ru_stmt)
+                        recip_u = ru_res.scalars().first()
+                        if recip_u:
+                            for candidate in [recip_u.id, recip_u.firebase_uid, recip_u.phone_number]:
+                                if candidate and candidate in connected_users:
+                                    r_sid = connected_users[candidate]
+                                    break
+                except Exception:
+                    pass
+
+            if r_sid and r_sid != sid:
+                await sio.emit("receive_message", data, to=r_sid)
                 await sio.emit("chat_notification", payload, to=r_sid)
 
             # Trigger FCM if recipient is offline / in background

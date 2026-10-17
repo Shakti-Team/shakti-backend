@@ -328,25 +328,40 @@ async def accept_connection_request(
         )
         db.add(conn)
 
-    # Automatically ensure location permission is enabled for both users
-    for owner, peer in [(request.from_user_id, request.to_user_id), (request.to_user_id, request.from_user_id)]:
-        p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
-        p_res = await db.execute(p_stmt)
-        perm = p_res.scalars().first()
-        if perm:
-            shared = list(perm.shared_with or [])
-            if peer not in shared:
-                shared.append(peer)
-                perm.shared_with = shared
-            perm.enabled = True
-            perm.updated_at = datetime.datetime.utcnow()
-        else:
-            perm = LocationPermission(
-                owner_id=owner,
-                shared_with=[peer],
-                enabled=True,
-            )
-            db.add(perm)
+    # Resolve all aliases for from_user and to_user
+    u1_stmt = select(User).where(or_(User.id == request.from_user_id, User.firebase_uid == request.from_user_id))
+    u1 = (await db.execute(u1_stmt)).scalars().first()
+    u1_aliases = {request.from_user_id}
+    if u1:
+        if u1.id: u1_aliases.add(u1.id)
+        if u1.firebase_uid: u1_aliases.add(u1.firebase_uid)
+
+    u2_stmt = select(User).where(or_(User.id == request.to_user_id, User.firebase_uid == request.to_user_id))
+    u2 = (await db.execute(u2_stmt)).scalars().first()
+    u2_aliases = {request.to_user_id}
+    if u2:
+        if u2.id: u2_aliases.add(u2.id)
+        if u2.firebase_uid: u2_aliases.add(u2.firebase_uid)
+
+    # Automatically ensure location permission is enabled for both users across all their aliases
+    for owners, peers in [(u1_aliases, u2_aliases), (u2_aliases, u1_aliases)]:
+        for owner in owners:
+            p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
+            p_res = await db.execute(p_stmt)
+            perm = p_res.scalars().first()
+            if perm:
+                shared = set(perm.shared_with or [])
+                shared.update(peers)
+                perm.shared_with = list(shared)
+                perm.enabled = True
+                perm.updated_at = datetime.datetime.utcnow()
+            else:
+                perm = LocationPermission(
+                    owner_id=owner,
+                    shared_with=list(peers),
+                    enabled=True,
+                )
+                db.add(perm)
 
     await db.commit()
 
@@ -556,25 +571,30 @@ async def qr_instant_connect(
         pr.status = "accepted"
         pr.updated_at = datetime.datetime.utcnow()
 
-    # 3. Automatically ensure mutual location permissions
-    for owner, peer in [(canonical_sender, target_uid), (target_uid, canonical_sender)]:
-        p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
-        p_res = await db.execute(p_stmt)
-        perm = p_res.scalars().first()
-        if perm:
-            shared = list(perm.shared_with or [])
-            if peer not in shared:
-                shared.append(peer)
-                perm.shared_with = shared
-            perm.enabled = True
-            perm.updated_at = datetime.datetime.utcnow()
-        else:
-            perm = LocationPermission(
-                owner_id=owner,
-                shared_with=[peer],
-                enabled=True,
-            )
-            db.add(perm)
+    # 3. Automatically ensure mutual location permissions across all aliases
+    u1_aliases = set(sender_all_ids)
+    u2_aliases = {target_uid}
+    if target_user.id: u2_aliases.add(target_user.id)
+    if target_user.firebase_uid: u2_aliases.add(target_user.firebase_uid)
+
+    for owners, peers in [(u1_aliases, u2_aliases), (u2_aliases, u1_aliases)]:
+        for owner in owners:
+            p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
+            p_res = await db.execute(p_stmt)
+            perm = p_res.scalars().first()
+            if perm:
+                shared = set(perm.shared_with or [])
+                shared.update(peers)
+                perm.shared_with = list(shared)
+                perm.enabled = True
+                perm.updated_at = datetime.datetime.utcnow()
+            else:
+                perm = LocationPermission(
+                    owner_id=owner,
+                    shared_with=list(peers),
+                    enabled=True,
+                )
+                db.add(perm)
 
     # 4. If parent connection, establish guardian link
     if conn_type in ("parent", "guardian"):

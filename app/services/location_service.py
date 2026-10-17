@@ -723,23 +723,6 @@ class LocationService:
                 if target_id in requester_uids:
                     continue
 
-                # 1. Try in-memory / Redis state first
-                cached = await self._get_cached_state(target_id)
-                if cached:
-                    c_uid = cached.get("user_id") or cached.get("sender_id")
-                    if c_uid and c_uid in requester_uids:
-                        continue
-                    is_online = realtime_service.is_user_online(target_id)
-                    cap_dt = _parse_utc_datetime(cached.get("captured_at") or cached.get("last_seen"))
-                    status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
-                    cached["status"] = status
-                    cached["is_live"] = is_live
-                    cached["is_online"] = is_online
-                    cached["status_text"] = status_text
-                    locations.append(cached)
-                    continue
-
-                # 2. DB Fallback
                 tu_stmt = select(User).where(or_(User.firebase_uid == target_id, User.id == target_id))
                 tu = (await session.execute(tu_stmt)).scalars().first()
                 tu_uids = {target_id}
@@ -752,6 +735,32 @@ class LocationService:
                 if tu_uids & requester_uids:
                     continue
 
+                # 1. Try in-memory / Redis state first across all aliases
+                cached = None
+                for candidate_uid in tu_uids:
+                    cached = await self._get_cached_state(candidate_uid)
+                    if cached:
+                        break
+
+                if cached:
+                    c_uid = cached.get("user_id") or cached.get("sender_id")
+                    if c_uid and c_uid in requester_uids:
+                        continue
+                    is_online = any(realtime_service.is_user_online(u) for u in tu_uids)
+                    cap_dt = _parse_utc_datetime(cached.get("captured_at") or cached.get("last_seen"))
+                    status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
+                    cached["status"] = status
+                    cached["is_live"] = is_live
+                    cached["is_online"] = is_online
+                    cached["status_text"] = status_text
+                    if tu:
+                        cached["name"] = cached.get("name") or tu.name or tu.username or "User"
+                        cached["username"] = tu.username or cached.get("username") or ""
+                        cached["profile_picture_url"] = cached.get("profile_picture_url") or tu.profile_picture_url or ""
+                    locations.append(cached)
+                    continue
+
+                # 2. DB Fallback
                 loc_stmt = select(LiveLocation).where(LiveLocation.user_id.in_(tu_uids))
                 loc_res = await session.execute(loc_stmt)
                 loc = loc_res.scalars().first()
@@ -852,8 +861,13 @@ class LocationService:
             from app.services.realtime_service import realtime_service
             is_online = realtime_service.is_user_online(canonical_target)
 
-            # 1. Fast path: In-memory / Redis cache
-            cached = await self._get_cached_state(canonical_target)
+            # 1. Fast path: In-memory / Redis cache across all aliases
+            cached = None
+            for candidate_uid in t_uids:
+                cached = await self._get_cached_state(candidate_uid)
+                if cached:
+                    break
+
             if cached:
                 cap_dt = _parse_utc_datetime(cached.get("captured_at") or cached.get("last_seen"))
                 status, is_live, status_text = self._determine_freshness_status(cap_dt, is_online)
@@ -861,12 +875,14 @@ class LocationService:
                 cached["is_live"] = is_live
                 cached["is_online"] = is_online
                 cached["status_text"] = status_text
+                if t_user:
+                    cached["name"] = cached.get("name") or t_user.name or t_user.username or "User"
+                    cached["username"] = t_user.username or cached.get("username") or ""
+                    cached["profile_picture_url"] = cached.get("profile_picture_url") or t_user.profile_picture_url or ""
                 return cached
 
             # 2. Database path
-            loc_stmt = select(LiveLocation).where(
-                or_(LiveLocation.user_id == canonical_target, LiveLocation.user_id == target_user_id)
-            )
+            loc_stmt = select(LiveLocation).where(LiveLocation.user_id.in_(t_uids))
             loc = (await session.execute(loc_stmt)).scalars().first()
             if not loc:
                 return None
