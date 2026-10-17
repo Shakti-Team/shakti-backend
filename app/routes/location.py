@@ -286,8 +286,32 @@ async def toggle_friend_location_sharing(req: ToggleFriendLocationRequest, uid: 
             shared_with=current_shared,
             enabled=True
         )
-        db.add(perm)
     await db.commit()
+
+    try:
+        from app.services.realtime_service import realtime_service
+        await realtime_service.broadcast_to_user(
+            req.friend_id,
+            "location_sharing_updated",
+            {
+                "user_id": canonical_uid,
+                "shared": req.share,
+                "enabled": req.share,
+            }
+        )
+        if canonical_friend_id != req.friend_id:
+            await realtime_service.broadcast_to_user(
+                canonical_friend_id,
+                "location_sharing_updated",
+                {
+                    "user_id": canonical_uid,
+                    "shared": req.share,
+                    "enabled": req.share,
+                }
+            )
+    except Exception as e:
+        logger.debug(f"Could not broadcast location_sharing_updated: {e}")
+
     return {"status": "success", "friend_id": req.friend_id, "shared": req.share, "shared_with": current_shared}
 
 

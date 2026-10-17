@@ -626,10 +626,7 @@ class LocationService:
             perm = p_res.scalars().first()
             if perm and perm.shared_with:
                 conn_stmt = select(Connection).where(
-                    and_(
-                        or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids)),
-                        Connection.connection_type.notin_(["parent", "guardian"])
-                    )
+                    or_(Connection.user_id_1.in_(owner_uids), Connection.user_id_2.in_(owner_uids))
                 )
                 conn_res = await session.execute(conn_stmt)
                 active_connections = conn_res.scalars().all()
@@ -682,12 +679,34 @@ class LocationService:
             )
             c_res = await session.execute(c_stmt)
             for c in c_res.scalars().all():
-                other = c.user_id_2 if c.user_id_1 in requester_uids else c.user_id_1
-                allowed_targets.append(other)
+                if c.user_id_1 in requester_uids:
+                    # Requester is Parent, other is Child -> 24x7 monitoring
+                    allowed_targets.append(c.user_id_2)
+                elif c.user_id_2 in requester_uids:
+                    # Requester is Child, other is Parent -> ONLY if Parent explicitly granted permission
+                    parent_id = c.user_id_1
+                    pu_stmt = select(User).where(or_(User.firebase_uid == parent_id, User.id == parent_id))
+                    pu = (await session.execute(pu_stmt)).scalars().first()
+                    parent_uids = {parent_id}
+                    if pu:
+                        if pu.firebase_uid:
+                            parent_uids.add(pu.firebase_uid)
+                        if pu.id:
+                            parent_uids.add(pu.id)
+                    p_stmt = select(LocationPermission).where(
+                        LocationPermission.owner_id.in_(parent_uids),
+                        LocationPermission.enabled == True
+                    )
+                    perm = (await session.execute(p_stmt)).scalars().first()
+                    if perm and perm.shared_with and any(r in perm.shared_with for r in requester_uids):
+                        allowed_targets.append(parent_id)
 
             # 3. Friends who have an ACTIVE Connection AND explicitly granted permission to requester
             conn_stmt = select(Connection).where(
-                or_(Connection.user_id_1.in_(requester_uids), Connection.user_id_2.in_(requester_uids))
+                and_(
+                    or_(Connection.user_id_1.in_(requester_uids), Connection.user_id_2.in_(requester_uids)),
+                    Connection.connection_type.notin_(["parent", "guardian"])
+                )
             )
             conn_res = await session.execute(conn_stmt)
             for c in conn_res.scalars().all():

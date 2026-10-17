@@ -769,6 +769,17 @@ async def get_connections(
     res = await db.execute(stmt)
     connections = res.scalars().all()
     
+    self_uids = {user_id, canonical_user_id}
+    if current_user:
+        if current_user.firebase_uid:
+            self_uids.add(current_user.firebase_uid)
+        if current_user.id:
+            self_uids.add(current_user.id)
+
+    my_perm_stmt = select(LocationPermission).where(LocationPermission.owner_id.in_(self_uids))
+    my_perm = (await db.execute(my_perm_stmt)).scalars().first()
+    my_shared = set(my_perm.shared_with or []) if (my_perm and my_perm.enabled) else set()
+
     seen_users = {}
 
     for c in connections:
@@ -817,6 +828,25 @@ async def get_connections(
                 elif g_row.child_id == canonical_user_id:
                     is_my_guardian = True
 
+        other_uids = {other_raw_id, canonical_other_id}
+        if other_user:
+            if other_user.firebase_uid:
+                other_uids.add(other_user.firebase_uid)
+            if other_user.id:
+                other_uids.add(other_user.id)
+
+        # Check if caller shares with other
+        i_share_with_them = bool(my_shared.intersection(other_uids))
+
+        # Check if other shares with caller
+        other_perm_stmt = select(LocationPermission).where(LocationPermission.owner_id.in_(other_uids))
+        other_perm = (await db.execute(other_perm_stmt)).scalars().first()
+        other_shared = set(other_perm.shared_with or []) if (other_perm and other_perm.enabled) else set()
+        they_share_with_me = (
+            True if (c.connection_type not in ("parent", "guardian") or is_my_child)
+            else bool(other_shared.intersection(self_uids))
+        )
+
         entry = {
             "connection_id": c.id,
             "user_id": canonical_other_id,
@@ -829,6 +859,8 @@ async def get_connections(
             "is_my_guardian": is_my_guardian,
             "is_online": realtime_service.is_user_online(canonical_other_id),
             "parental_role": "guardian" if is_my_child else ("child" if is_my_guardian else None),
+            "is_sharing_location_with_me": they_share_with_me,
+            "i_am_sharing_location_with_them": i_share_with_them,
             "room_id": room_id,
             "last_message": last_msg.content if last_msg else None
         }
