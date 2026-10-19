@@ -298,18 +298,21 @@ async def join_circle(
                  (user.username if user and user.username else "Safety Guardian"))
     user_avatar = user.profile_picture_url if user and user.profile_picture_url else ""
 
-    new_member = CircleMember(
-        circle_id=circle_id,
-        user_id=user_id,
-        user_name=user_name,
-        user_avatar=user_avatar,
-        role="member"
-    )
-    db.add(new_member)
-
-    circle.member_count = (circle.member_count or 0) + 1
-    await db.commit()
-    await db.refresh(circle)
+    try:
+        new_member = CircleMember(
+            circle_id=circle_id,
+            user_id=user_id,
+            user_name=user_name,
+            user_avatar=user_avatar,
+            role="member"
+        )
+        db.add(new_member)
+        circle.member_count = (circle.member_count or 0) + 1
+        await db.commit()
+        await db.refresh(circle)
+    except Exception as e:
+        await db.rollback()
+        logger.warning(f"Handled circle join constraint: {e}")
 
     logger.info(f"User {user_id} joined circle {circle.name} ({circle_id})")
     return {
@@ -520,6 +523,7 @@ async def send_circle_message(
     await db.commit()
     await db.refresh(msg_obj)
 
+    sender_fb_uid = sender.firebase_uid if (sender and sender.firebase_uid) else user_id
     iso_now = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
     msg_data = {
         "message_id": msg_obj.id,
@@ -528,6 +532,7 @@ async def send_circle_message(
         "room_id": room_id,
         "circle_id": circle_id,
         "sender_id": user_id,
+        "sender_firebase_uid": sender_fb_uid,
         "sender_name": sender_name,
         "sender_avatar": sender_avatar,
         "content": clean_content,

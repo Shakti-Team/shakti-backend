@@ -670,6 +670,11 @@ async def send_group_message(
     sender_name = member.user_name or "Member"
     sender_avatar = member.user_avatar or ""
 
+    u_stmt = select(User).where(User.id == user_id)
+    u_res = await db.execute(u_stmt)
+    user_obj = u_res.scalars().first()
+    sender_fb_uid = user_obj.firebase_uid if user_obj else None
+
     room_id = f"group_{group_id}"
     msg_obj = ChatMessage(
         room_id=room_id,
@@ -710,6 +715,7 @@ async def send_group_message(
         "room_id": room_id,
         "group_id": group_id,
         "sender_id": user_id,
+        "sender_firebase_uid": sender_fb_uid,
         "sender_name": sender_name,
         "sender_avatar": sender_avatar,
         "content": clean_content,
