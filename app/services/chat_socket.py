@@ -8,6 +8,7 @@ import datetime
 from app.database import get_db_context
 from app.models.sql_models import ChatMessage, Notification
 from app.services.realtime_service import realtime_service
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -20,37 +21,64 @@ connected_users: Dict[str, str] = {}
 @sio.event
 async def connect(sid, environ, auth):
     logger.info(f"Socket connected: {sid}")
-    user_id = None
+    token = None
+    client_user_id = None
     phone_number = None
 
     if auth and isinstance(auth, dict):
-        user_id = auth.get("user_id")
+        token = auth.get("token")
+        client_user_id = auth.get("user_id")
         phone_number = auth.get("phone_number")
     
     # Fallback to query string
-    if not user_id and environ and "QUERY_STRING" in environ:
+    if environ and "QUERY_STRING" in environ:
         import urllib.parse
         qs = urllib.parse.parse_qs(environ["QUERY_STRING"])
-        user_id = qs.get("user_id", [None])[0]
-        phone_number = qs.get("phone_number", [None])[0]
+        if not token:
+            token = qs.get("token", [None])[0]
+        if not client_user_id:
+            client_user_id = qs.get("user_id", [None])[0]
+        if not phone_number:
+            phone_number = qs.get("phone_number", [None])[0]
 
-    if not user_id and not phone_number:
-        logger.warning(f"Connection {sid} rejected: No user_id or phone_number in auth")
-        raise socketio.exceptions.ConnectionRefusedError("Authentication failed")
+    verified_uid = None
+    if token:
+        try:
+            import firebase_admin
+            from firebase_admin import auth as fb_auth
+            if firebase_admin._apps:
+                decoded = fb_auth.verify_id_token(token)
+                verified_uid = decoded.get("uid") or decoded.get("user_id")
+            elif settings.ALLOW_INSECURE_DEV_AUTH:
+                verified_uid = token
+        except Exception as e:
+            logger.warning(f"Socket.IO token verification failed for {sid}: {e}")
+
+    # Development bypass strictly restricted to explicit setting
+    if not verified_uid and settings.ALLOW_INSECURE_DEV_AUTH:
+        verified_uid = client_user_id
+        logger.warning(f"ALLOW_INSECURE_DEV_AUTH active: permitting unverified Socket.IO connection for {client_user_id}")
+
+    if not verified_uid and not (settings.ALLOW_INSECURE_DEV_AUTH and phone_number):
+        logger.warning(f"Connection {sid} rejected: Valid auth token is required")
+        raise socketio.exceptions.ConnectionRefusedError("Authentication failed: valid token required")
 
     from app.models.sql_models import User
     from sqlalchemy import select, or_
     aliases = set()
-    if user_id:
-        aliases.add(str(user_id))
+    if verified_uid:
+        aliases.add(str(verified_uid))
 
-    canonical_uid = str(user_id or "")
+    canonical_uid = str(verified_uid or client_user_id or "")
     try:
         async with get_db_context() as db_session:
             conds = []
-            if user_id:
-                conds.append(User.id == str(user_id))
-                conds.append(User.firebase_uid == str(user_id))
+            if verified_uid:
+                conds.append(User.id == str(verified_uid))
+                conds.append(User.firebase_uid == str(verified_uid))
+            if client_user_id and settings.ALLOW_INSECURE_DEV_AUTH:
+                conds.append(User.id == str(client_user_id))
+                conds.append(User.firebase_uid == str(client_user_id))
             if phone_number:
                 from app.routes.users import normalize_phone_number, legacy_phone_variants
                 clean_p = normalize_phone_number(str(phone_number))
@@ -60,6 +88,11 @@ async def connect(sid, environ, auth):
                 u_res = await db_session.execute(u_stmt)
                 db_user = u_res.scalars().first()
                 if db_user:
+                    # Enforce identity integrity: client_user_id cannot spoof another user
+                    if client_user_id and not settings.ALLOW_INSECURE_DEV_AUTH:
+                        if str(db_user.id) != client_user_id and str(db_user.firebase_uid) != client_user_id:
+                            logger.warning(f"Connection {sid} rejected: user_id mismatch with verified token")
+                            raise socketio.exceptions.ConnectionRefusedError("Authentication failed: identity mismatch")
                     canonical_uid = str(db_user.id or db_user.firebase_uid)
                     if db_user.id:
                         aliases.add(str(db_user.id))
@@ -67,6 +100,8 @@ async def connect(sid, environ, auth):
                         aliases.add(str(db_user.firebase_uid))
                     if db_user.phone_number:
                         aliases.add(str(db_user.phone_number))
+    except socketio.exceptions.ConnectionRefusedError:
+        raise
     except Exception as e:
         logger.debug(f"User alias resolution error in socket connect: {e}")
 

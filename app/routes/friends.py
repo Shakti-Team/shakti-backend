@@ -675,7 +675,16 @@ async def qr_instant_connect(
     if target_user.id: u2_aliases.add(target_user.id)
     if target_user.firebase_uid: u2_aliases.add(target_user.firebase_uid)
 
-    for owners, peers in [(u1_aliases, u2_aliases), (u2_aliases, u1_aliases)]:
+    permission_pairs = []
+    if conn_type in ("parent", "guardian"):
+        # Sender is Guardian (u1), Target is Child (u2).
+        # Only Child (u2) shares location with Guardian (u1). Guardian never shares with child.
+        permission_pairs = [(u2_aliases, u1_aliases)]
+    else:
+        # Standard friend connection: mutual 2-way location sharing
+        permission_pairs = [(u1_aliases, u2_aliases), (u2_aliases, u1_aliases)]
+
+    for owners, peers in permission_pairs:
         for owner in owners:
             p_stmt = select(LocationPermission).where(LocationPermission.owner_id == owner)
             p_res = await db.execute(p_stmt)

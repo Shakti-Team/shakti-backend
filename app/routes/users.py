@@ -133,11 +133,13 @@ class ProfileUpdateRequest(BaseModel):
 def extract_firebase_claims(
     authorization: Optional[str] = None,
     x_user_id: Optional[str] = None,
-    x_phone_number: Optional[str] = None
+    x_phone_number: Optional[str] = None,
+    x_email: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Extracts claims from a Firebase Admin ID token if provided, and seamlessly
-    merges verified user credentials (phone_number and user_id) provided by client headers.
+    Extracts and cryptographically verifies claims from a Firebase Admin ID token.
+    Client headers (x-user-id, x-phone-number, x-email) are strictly non-authoritative
+    and will only be honored if ALLOW_INSECURE_DEV_AUTH is explicitly enabled in config.
     """
     claims = {
         "uid": None,
@@ -146,6 +148,7 @@ def extract_firebase_claims(
         "picture": None,
         "phone_number": None,
         "header_user_id": None,
+        "verified": False,
     }
 
     if authorization and authorization.startswith("Bearer "):
@@ -160,19 +163,36 @@ def extract_firebase_claims(
                 claims["name"] = decoded.get("name")
                 claims["picture"] = decoded.get("picture")
                 claims["phone_number"] = decoded.get("phone_number")
+                claims["verified"] = True
+            elif settings.ALLOW_INSECURE_DEV_AUTH:
+                # In development when Firebase Admin is not initialized
+                claims["uid"] = token
+                claims["verified"] = True
         except Exception as e:
-            logger.info("Firebase token verification note: %s", type(e).__name__)
+            logger.warning("Firebase token verification failed: %s", type(e).__name__)
+            claims["verified"] = False
+            claims["error"] = type(e).__name__
 
-    # Merge client header credentials (phone number and user ID)
-    if x_phone_number and x_phone_number.strip():
-        clean_phone = x_phone_number.strip()
-        if not claims.get("phone_number"):
-            claims["phone_number"] = clean_phone
-    if x_user_id and x_user_id.strip():
-        clean_uid = x_user_id.strip()
-        claims["header_user_id"] = clean_uid
-        if not claims.get("uid"):
-            claims["uid"] = clean_uid
+    # Client-supplied headers: strictly isolated to insecure dev/test mode
+    if settings.ALLOW_INSECURE_DEV_AUTH:
+        if x_email and x_email.strip():
+            clean_email = x_email.strip().lower()
+            if not claims.get("email"):
+                claims["email"] = clean_email
+        if x_phone_number and x_phone_number.strip():
+            clean_phone = x_phone_number.strip()
+            if not claims.get("phone_number"):
+                claims["phone_number"] = clean_phone
+        if x_user_id and x_user_id.strip():
+            clean_uid = x_user_id.strip()
+            claims["header_user_id"] = clean_uid
+            if not claims.get("uid"):
+                claims["uid"] = clean_uid
+                claims["verified"] = True
+    else:
+        # In production/default secure mode, reject header spoofing
+        if x_user_id and not claims.get("verified"):
+            logger.info("Ignoring unverified client-supplied x-user-id header in secure mode")
 
     return claims
 
@@ -181,18 +201,19 @@ async def get_current_user(
     authorization: Optional[str] = Header(None),
     x_user_id: Optional[str] = Header(None),
     x_phone_number: Optional[str] = Header(None),
+    x_email: Optional[str] = Header(None),
     db: AsyncSession = Depends(get_db)
 ) -> User:
     """
-    Authoritative dependency: Resolves the Shakti user in PostgreSQL/SQLite
-    based on verified client ID, verified phone number, or Firebase UID.
+    Authoritative dependency: Resolves the Shakti user in PostgreSQL
+    strictly based on cryptographically verified Firebase ID token.
+    Client-supplied headers cannot spoof another user's identity.
     """
-    claims = extract_firebase_claims(authorization, x_user_id, x_phone_number)
+    claims = extract_firebase_claims(authorization, x_user_id, x_phone_number, x_email)
     uid = claims.get("uid")
-    header_uid = claims.get("header_user_id") or (x_user_id.strip() if x_user_id else None)
-    phone = claims.get("phone_number") or (x_phone_number.strip() if x_phone_number else None)
+    is_verified = claims.get("verified", False)
 
-    if not uid and not phone and not header_uid:
+    if not uid or not is_verified:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing authentication credentials"
@@ -201,13 +222,13 @@ async def get_current_user(
     user = None
     now = datetime.utcnow()
 
-    # 1. Primary lookup by header_user_id (the client's registered account ID)
-    if header_uid:
-        stmt = select(User).where(or_(User.id == header_uid, User.firebase_uid == header_uid))
-        res = await db.execute(stmt)
-        user = res.scalars().first()
+    # 1. Primary lookup by verified Firebase UID (or direct User.id match)
+    stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
+    res = await db.execute(stmt)
+    user = res.scalars().first()
 
-    # 2. Secondary lookup by Phone Number (phone-based registration/login)
+    # 2. Secondary lookup by verified phone number if present in token claims
+    phone = claims.get("phone_number")
     if not user and phone:
         normalized_phone = normalize_phone_number(phone)
         p_stmt = select(User).where(User.phone_number.in_(legacy_phone_variants(normalized_phone)))
@@ -223,15 +244,10 @@ async def get_current_user(
             except Exception:
                 await db.rollback()
 
-    # 3. Tertiary lookup by Firebase UID (or internal ID)
-    if not user and uid:
-        stmt = select(User).where(or_(User.firebase_uid == uid, User.id == uid))
-        res = await db.execute(stmt)
-        user = res.scalars().first()
-
-    # 4. Fallback lookup by email (legacy accounts)
-    if not user and claims.get("email"):
-        e_stmt = select(User).where(and_(User.email != None, User.email.ilike(claims.get("email"))))
+    # 3. Tertiary lookup by verified email in token claims
+    email = claims.get("email")
+    if not user and email:
+        e_stmt = select(User).where(and_(User.email != None, User.email.ilike(email)))
         e_res = await db.execute(e_stmt)
         user = e_res.scalars().first()
         if user and uid:
@@ -242,6 +258,14 @@ async def get_current_user(
                 await db.refresh(user)
             except Exception:
                 await db.rollback()
+
+    # 4. In dev mode with ALLOW_INSECURE_DEV_AUTH, fallback lookup by header_user_id
+    if not user and settings.ALLOW_INSECURE_DEV_AUTH:
+        header_uid = claims.get("header_user_id")
+        if header_uid:
+            h_stmt = select(User).where(or_(User.id == header_uid, User.firebase_uid == header_uid))
+            h_res = await db.execute(h_stmt)
+            user = h_res.scalars().first()
 
     # 5. Auto-provision user if record does not yet exist
     if not user:
@@ -444,6 +468,16 @@ async def complete_profile(
                 detail="This phone number is already registered to another account."
             )
         user.phone_number = clean_phone
+
+    if user.email:
+        clean_email = user.email.strip().lower()
+        e_check = select(User).where(func.lower(User.email) == clean_email, User.id != user.id)
+        e_res = await db.execute(e_check)
+        if e_res.scalars().first():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email address is already associated with another Shakti account. Please log in instead."
+            )
 
     if req.profile_picture_url and req.profile_picture_url.strip():
         user.profile_picture_url = req.profile_picture_url.strip()
