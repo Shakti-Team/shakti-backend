@@ -85,6 +85,10 @@ async def init_db() -> bool:
                         await conn.execute(text(f"ALTER TABLE community_posts ADD COLUMN {col}"))
                     except Exception:
                         pass
+                try:
+                    await conn.execute(text("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255)"))
+                except Exception:
+                    pass
             logger.info("✅ Local SQLite database tables initialized.")
             return True
         # Ensure all tables (including community_circles and circle_members) exist
@@ -97,6 +101,8 @@ async def init_db() -> bool:
 
         # Run lightweight migrations for any new columns across all PostgreSQL tables
         migrations = [
+            # User security credentials
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)",
             # Community Posts columns
             "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS is_sensitive BOOLEAN DEFAULT FALSE",
             "ALTER TABLE community_posts ADD COLUMN IF NOT EXISTS sensitivity_reason VARCHAR(255)",

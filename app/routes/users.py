@@ -20,6 +20,8 @@ from PIL import Image, ImageOps
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 import re
+import hashlib
+import secrets
 from app.config import settings
 from app.services.otp_service import otp_service
 from app.services.phone_service import legacy_phone_variants, normalize_phone_number
@@ -84,12 +86,32 @@ class VerifyOtpRequest(BaseModel):
     otp: Optional[str] = None
     purpose: Optional[str] = "any"  # 'login', 'register', or 'any'
 
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000)
+    return f"{salt}${key.hex()}"
+
+def verify_password(password: str, hashed: str) -> bool:
+    if not hashed or "$" not in hashed:
+        return False
+    try:
+        salt, key_hex = hashed.split("$", 1)
+        new_key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000)
+        return secrets.compare_digest(new_key.hex(), key_hex)
+    except Exception:
+        return False
+
+class LoginPasswordRequest(BaseModel):
+    username: str
+    password: str
+
 class ProfileCompleteRequest(BaseModel):
     first_name: str
     last_name: str
-    gender: str
+    gender: Optional[str] = "Prefer not to say"
     age: Optional[int] = None
     username: Optional[str] = None
+    password: Optional[str] = None
     phone_number: Optional[str] = None
     username_suffix: Optional[str] = ""
     preferred_language: Optional[str] = "en"
@@ -425,6 +447,8 @@ async def complete_profile(
 
     if req.profile_picture_url and req.profile_picture_url.strip():
         user.profile_picture_url = req.profile_picture_url.strip()
+    if req.password and req.password.strip():
+        user.password_hash = hash_password(req.password.strip())
     user.is_profile_complete = True
     user.profile_completed_at = datetime.utcnow()
     await db.commit()
@@ -432,6 +456,44 @@ async def complete_profile(
     return {
         "status": "success",
         "message": "Profile completed successfully",
+        "user": user.to_dict()
+    }
+
+
+@router.post("/login-password")
+async def login_password(
+    req: LoginPasswordRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Direct login using @username and password.
+    """
+    clean_username = req.username.lstrip('@').strip().lower()
+    if not clean_username or not req.password:
+        raise HTTPException(status_code=400, detail="Username and password are required")
+
+    stmt = select(User).where(func.lower(User.username) == clean_username)
+    res = await db.execute(stmt)
+    user = res.scalars().first()
+
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No account found with username '@{clean_username}'"
+        )
+
+    if not user.password_hash or not verify_password(req.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect password. Please try again."
+        )
+
+    user.last_login_at = datetime.utcnow()
+    await db.commit()
+
+    return {
+        "status": "success",
+        "message": "Logged in successfully",
         "user": user.to_dict()
     }
 

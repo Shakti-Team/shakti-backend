@@ -48,6 +48,7 @@ class User(Base):
     fcm_tokens = Column(JSON, default=list)
     emergency_contacts = Column(JSON, default=list)
     phone_number = Column(String(64), index=True, nullable=True)
+    password_hash = Column(String(255), nullable=True)
     is_merchant = Column(Boolean, default=False)
     merchant_id = Column(String(64), nullable=True)
     last_login_at = Column(DateTime, default=datetime.utcnow)

@@ -28,6 +28,7 @@ class SendChatMessageRequest(BaseModel):
     client_message_id: Optional[str] = None
     media_url: Optional[str] = None
     metadata: Optional[dict] = None
+    recipient_id: Optional[str] = None
 
 @router.post("/rooms/{room_id}/messages")
 async def post_room_message(
@@ -37,8 +38,8 @@ async def post_room_message(
     db: AsyncSession = Depends(get_db)
 ):
     sender_id = user_id
-    recipient_id = None
-    if room_id.startswith("dm_"):
+    recipient_id = req.recipient_id
+    if not recipient_id and room_id.startswith("dm_"):
         parts = room_id.split('_')
         if len(parts) >= 3:
             recipient_id = parts[1] if parts[2] == sender_id else parts[2]

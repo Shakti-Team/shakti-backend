@@ -279,8 +279,8 @@ async def send_message(sid, data):
         sender_aliases.add(sender_id)
     
     if room_id and message and sender_id:
-        recipient_id = None
-        if room_id.startswith("dm_"):
+        recipient_id = data.get("recipient_id") or data.get("target_user_id")
+        if not recipient_id and room_id.startswith("dm_"):
             parts = room_id.split('_')
             if len(parts) >= 3:
                 if parts[1] in sender_aliases:
