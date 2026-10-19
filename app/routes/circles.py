@@ -383,9 +383,20 @@ async def get_circle_messages(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
-    """
-    Fetch chat message history for this circle room.
-    """
+    # 1. Verify circle exists and check access permission
+    c_stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+    c_res = await db.execute(c_stmt)
+    circle = c_res.scalars().first()
+    if not circle:
+        raise HTTPException(status_code=404, detail="Circle not found")
+
+    m_stmt = select(CircleMember).where(CircleMember.circle_id == circle_id, CircleMember.user_id == user_id)
+    m_res = await db.execute(m_stmt)
+    is_member = bool(m_res.scalars().first())
+
+    if not circle.is_public and not is_member:
+        raise HTTPException(status_code=403, detail="Access denied: You are not a member of this private circle")
+
     room_id = f"circle_{circle_id}"
     stmt = select(ChatMessage).where(ChatMessage.room_id == room_id)
 

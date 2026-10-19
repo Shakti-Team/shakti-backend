@@ -9,7 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, desc, func
 
 from app.database import get_db
-from app.models.sql_models import ChatMessage, Notification, User
+from app.models.sql_models import (
+    ChatMessage,
+    Notification,
+    User,
+    FriendGroup,
+    GroupMember,
+    ConversationReadState,
+    Connection,
+)
 from app.routes.friends import get_current_user_id
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
@@ -112,8 +120,176 @@ async def post_room_message(
 
 @router.get("/rooms")
 @router.get("/conversations")
-async def get_chat_rooms(user_id: str = Depends(get_current_user_id)):
-    return []
+async def get_chat_rooms(
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Returns unified conversation list for current user:
+    Combines 1-on-1 friend direct messages and joined Private Friends Circles,
+    sorted by most recent message, with unread indicators.
+    """
+    conversations = []
+
+    # 1. Fetch joined Friend Groups
+    gm_stmt = select(GroupMember.group_id, GroupMember.role).where(GroupMember.user_id == user_id)
+    gm_res = await db.execute(gm_stmt)
+    user_group_roles = {r[0]: r[1] for r in gm_res.all()}
+    group_ids = list(user_group_roles.keys())
+    group_room_ids = [f"group_{gid}" for gid in group_ids]
+
+    if group_ids:
+        fg_stmt = select(FriendGroup).where(FriendGroup.id.in_(group_ids), FriendGroup.status == "active")
+        fg_res = await db.execute(fg_stmt)
+        groups = fg_res.scalars().all()
+
+        lm_stmt = select(ChatMessage).where(ChatMessage.room_id.in_(group_room_ids)).order_by(desc(ChatMessage.created_at))
+        lm_res = await db.execute(lm_stmt)
+        group_last_messages = {}
+        for m in lm_res.scalars().all():
+            if m.room_id not in group_last_messages:
+                group_last_messages[m.room_id] = m
+
+        rs_stmt = select(ConversationReadState).where(
+            ConversationReadState.user_id == user_id,
+            ConversationReadState.room_id.in_(group_room_ids)
+        )
+        rs_res = await db.execute(rs_stmt)
+        group_read_states = {r.room_id: r.last_read_at for r in rs_res.scalars().all()}
+
+        for g in groups:
+            r_id = f"group_{g.id}"
+            last_m = group_last_messages.get(r_id)
+            last_m_dict = None
+            last_ts = g.updated_at or g.created_at
+            has_unread = False
+
+            if last_m:
+                dt = last_m.created_at
+                if dt and dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                last_ts = dt or last_ts
+                last_m_dict = {
+                    "id": last_m.id,
+                    "content": last_m.content,
+                    "sender_id": last_m.sender_id,
+                    "message_type": last_m.message_type,
+                    "created_at": dt.isoformat() if dt else None
+                }
+                last_read = group_read_states.get(r_id)
+                if last_m.sender_id != user_id:
+                    if not last_read or (last_read and last_m.created_at > last_read):
+                        has_unread = True
+
+            conversations.append({
+                "conversation_type": "friend_group",
+                "room_id": r_id,
+                "id": g.id,
+                "group_id": g.id,
+                "title": g.name,
+                "name": g.name,
+                "avatar_url": g.avatar_url or "",
+                "member_count": g.member_count or 1,
+                "is_admin": (user_group_roles.get(g.id) == "admin"),
+                "last_message": last_m_dict,
+                "has_unread": has_unread,
+                "updated_at": last_ts.isoformat() if last_ts else None,
+                "_sort_ts": last_ts or datetime.datetime.min
+            })
+
+    # 2. Fetch 1-on-1 Direct Messages
+    c_stmt = select(Connection).where(
+        or_(Connection.user_id_1 == user_id, Connection.user_id_2 == user_id),
+        Connection.status == "accepted"
+    )
+    c_res = await db.execute(c_stmt)
+    connections = c_res.scalars().all()
+
+    friend_ids = []
+    dm_room_map = {}
+    for c in connections:
+        fid = c.user_id_2 if c.user_id_1 == user_id else c.user_id_1
+        if fid:
+            friend_ids.append(fid)
+            sorted_uids = sorted([user_id, fid])
+            dm_room_id = f"dm_{sorted_uids[0]}_{sorted_uids[1]}"
+            dm_room_map[fid] = dm_room_id
+
+    if friend_ids:
+        fu_stmt = select(User).where(or_(User.id.in_(friend_ids), User.firebase_uid.in_(friend_ids)))
+        fu_res = await db.execute(fu_stmt)
+        friend_users = {}
+        for u in fu_res.scalars().all():
+            name = u.name if u.name else (u.username if u.username else "Friend")
+            pic = u.profile_picture_url or ""
+            friend_users[u.id] = {"name": name, "avatar": pic, "id": u.id, "username": u.username or ""}
+            if u.firebase_uid:
+                friend_users[u.firebase_uid] = {"name": name, "avatar": pic, "id": u.id, "username": u.username or ""}
+
+        all_dm_rooms = list(set(dm_room_map.values()))
+        dm_lm_stmt = select(ChatMessage).where(ChatMessage.room_id.in_(all_dm_rooms)).order_by(desc(ChatMessage.created_at))
+        dm_lm_res = await db.execute(dm_lm_stmt)
+        dm_last_messages = {}
+        for m in dm_lm_res.scalars().all():
+            if m.room_id not in dm_last_messages:
+                dm_last_messages[m.room_id] = m
+
+        dm_rs_stmt = select(ConversationReadState).where(
+            ConversationReadState.user_id == user_id,
+            ConversationReadState.room_id.in_(all_dm_rooms)
+        )
+        dm_rs_res = await db.execute(dm_rs_stmt)
+        dm_read_states = {r.room_id: r.last_read_at for r in dm_rs_res.scalars().all()}
+
+        for fid in set(friend_ids):
+            f_info = friend_users.get(fid, {"name": "Friend", "avatar": "", "id": fid, "username": ""})
+            dm_rid = dm_room_map.get(fid)
+            if not dm_rid:
+                continue
+            last_m = dm_last_messages.get(dm_rid)
+            last_m_dict = None
+            last_ts = datetime.datetime.min
+            has_unread = False
+
+            if last_m:
+                dt = last_m.created_at
+                if dt and dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                last_ts = dt or last_ts
+                last_m_dict = {
+                    "id": last_m.id,
+                    "content": last_m.content,
+                    "sender_id": last_m.sender_id,
+                    "message_type": last_m.message_type,
+                    "created_at": dt.isoformat() if dt else None
+                }
+                last_read = dm_read_states.get(dm_rid)
+                if last_m.sender_id != user_id:
+                    if not last_read or (last_read and last_m.created_at > last_read):
+                        has_unread = True
+
+            conversations.append({
+                "conversation_type": "direct_message",
+                "room_id": dm_rid,
+                "id": fid,
+                "friend_id": fid,
+                "target_user_id": fid,
+                "title": f_info["name"],
+                "name": f_info["name"],
+                "username": f_info["username"],
+                "avatar_url": f_info["avatar"],
+                "participant_photo_url": f_info["avatar"],
+                "last_message": last_m_dict,
+                "has_unread": has_unread,
+                "updated_at": last_ts.isoformat() if last_ts != datetime.datetime.min else None,
+                "_sort_ts": last_ts
+            })
+
+    conversations.sort(key=lambda x: x["_sort_ts"], reverse=True)
+    for c in conversations:
+        c.pop("_sort_ts", None)
+
+    return conversations
 
 @router.get("/history/{room_id}")
 async def get_chat_history(
@@ -213,8 +389,32 @@ class ReadReceipt(BaseModel):
     last_read_message_id: str
 
 @router.post("/rooms/{room_id}/read")
-async def mark_room_read(room_id: str, payload: ReadReceipt, user_id: str = Depends(get_current_user_id)):
-    return {"status": "success"}
+async def mark_room_read(
+    room_id: str,
+    payload: ReadReceipt,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    stmt = select(ConversationReadState).where(
+        ConversationReadState.room_id == room_id,
+        ConversationReadState.user_id == user_id
+    )
+    res = await db.execute(stmt)
+    rs = res.scalars().first()
+    now_utc = datetime.datetime.utcnow()
+    if rs:
+        rs.last_read_message_id = payload.last_read_message_id
+        rs.last_read_at = now_utc
+    else:
+        new_rs = ConversationReadState(
+            room_id=room_id,
+            user_id=user_id,
+            last_read_message_id=payload.last_read_message_id,
+            last_read_at=now_utc
+        )
+        db.add(new_rs)
+    await db.commit()
+    return {"status": "success", "room_id": room_id}
 
 @router.delete("/history/{room_id}")
 async def clear_chat_history(

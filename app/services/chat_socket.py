@@ -196,9 +196,67 @@ async def leave_child_tracking(sid, data):
 @sio.event
 async def join_chat(sid, data):
     room_id = data.get("room_id")
-    if room_id:
+    if not room_id:
+        return
+
+    session = await sio.get_session(sid)
+    user_id = session.get("user_id") if session else None
+    aliases = set(session.get("aliases") or []) if session else set()
+    if user_id:
+        aliases.add(str(user_id))
+
+    authorized = False
+    if room_id.startswith("dm_"):
+        parts = room_id.split('_')
+        if len(parts) >= 3:
+            if parts[1] in aliases or parts[2] in aliases:
+                authorized = True
+    elif room_id.startswith("circle_"):
+        circle_id = room_id.replace("circle_", "")
+        from app.models.sql_models import CommunityCircle, CircleMember
+        from sqlalchemy import select
+        try:
+            async with get_db_context() as db_session:
+                m_stmt = select(CircleMember).where(
+                    CircleMember.circle_id == circle_id,
+                    CircleMember.user_id.in_(list(aliases))
+                )
+                m_res = await db_session.execute(m_stmt)
+                if m_res.scalars().first():
+                    authorized = True
+                else:
+                    c_stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+                    c_res = await db_session.execute(c_stmt)
+                    c = c_res.scalars().first()
+                    if c and c.is_public:
+                        authorized = True
+        except Exception as e:
+            logger.warning(f"Error checking circle auth for socket join: {e}")
+    elif room_id.startswith("group_"):
+        group_id = room_id.replace("group_", "")
+        from app.models.sql_models import GroupMember
+        from sqlalchemy import select
+        try:
+            async with get_db_context() as db_session:
+                gm_stmt = select(GroupMember).where(
+                    GroupMember.group_id == group_id,
+                    GroupMember.user_id.in_(list(aliases))
+                )
+                gm_res = await db_session.execute(gm_stmt)
+                if gm_res.scalars().first():
+                    authorized = True
+        except Exception as e:
+            logger.warning(f"Error checking group auth for socket join: {e}")
+    else:
+        # Generic rooms (e.g. child tracking, broadcasts)
+        authorized = bool(user_id)
+
+    if authorized:
         await sio.enter_room(sid, room_id)
-        logger.info(f"Socket {sid} joined room {room_id}")
+        logger.info(f"Socket {sid} (user {user_id}) joined room {room_id}")
+    else:
+        logger.warning(f"Unauthorized join_chat attempt from socket {sid} for room {room_id}")
+        await sio.emit("chat_error", {"error": "Unauthorized to join this room", "room_id": room_id}, to=sid)
 
 
 @sio.event
@@ -231,6 +289,30 @@ async def send_message(sid, data):
                     recipient_id = parts[1]
                 else:
                     recipient_id = parts[1] if parts[2] == sender_id else parts[2]
+
+        group_name = "Circle"
+        group_id = None
+        other_member_ids = []
+
+        if room_id.startswith("group_"):
+            group_id = room_id.replace("group_", "")
+            from app.models.sql_models import FriendGroup, GroupMember
+            async with get_db_context() as db_session:
+                gm_stmt = select(GroupMember).where(GroupMember.group_id == group_id)
+                gm_res = await db_session.execute(gm_stmt)
+                all_gms = gm_res.scalars().all()
+                is_sender_member = any(m.user_id in sender_aliases for m in all_gms)
+                if not is_sender_member:
+                    return {"status": "error", "detail": "Unauthorized: Not a member of this group"}
+                other_member_ids = [m.user_id for m in all_gms if m.user_id not in sender_aliases]
+
+                fg_stmt = select(FriendGroup).where(FriendGroup.id == group_id)
+                fg_res = await db_session.execute(fg_stmt)
+                fg = fg_res.scalars().first()
+                if fg:
+                    fg.updated_at = datetime.datetime.utcnow()
+                    group_name = fg.name
+                await db_session.commit()
 
         msg_obj = ChatMessage(
             room_id=room_id,
@@ -324,7 +406,20 @@ async def send_message(sid, data):
                 )
             except Exception:
                 pass
-                
+
+        if other_member_ids:
+            import asyncio
+            from app.services.parental_service import send_fcm_notification
+            for om_id in other_member_ids:
+                asyncio.create_task(
+                    send_fcm_notification(
+                        om_id,
+                        f"💬 {group_name}",
+                        f"{sender_name}: {message[:100]}",
+                        {"room_id": room_id, "group_id": group_id, "type": "group_chat"}
+                    )
+                )
+
         return {"status": "success", "message": data}
     return {"status": "error", "detail": "Missing fields"}
 

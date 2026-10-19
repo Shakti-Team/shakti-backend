@@ -410,6 +410,10 @@ class ChatMessage(Base):
     media_url = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+    __table_args__ = (
+        Index("ix_chat_messages_room_created_desc", "room_id", "created_at"),
+    )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "_id": self.id,
@@ -1440,5 +1444,86 @@ class CircleMember(Base):
             "role": self.role or "member",
             "joined_at": self.joined_at.isoformat() if self.joined_at else None,
         }
+
+
+class FriendGroup(Base):
+    __tablename__ = "friend_groups"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    name = Column(String(128), nullable=False)
+    description = Column(Text, default="")
+    avatar_url = Column(Text, default="")
+    creator_id = Column(String(128), index=True, nullable=False)
+    member_count = Column(Integer, default=1)
+    status = Column(String(32), default="active")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "group_id": self.id,
+            "name": self.name,
+            "description": self.description or "",
+            "avatar_url": self.avatar_url or "",
+            "creator_id": self.creator_id,
+            "member_count": self.member_count or 1,
+            "status": self.status or "active",
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class GroupMember(Base):
+    __tablename__ = "group_members"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    group_id = Column(String(64), ForeignKey("friend_groups.id", ondelete="CASCADE"), index=True, nullable=False)
+    user_id = Column(String(128), index=True, nullable=False)
+    user_name = Column(String(128), default="")
+    user_avatar = Column(Text, default="")
+    role = Column(String(32), default="member")  # 'admin', 'member'
+    joined_at = Column(DateTime, default=datetime.utcnow)
+    muted_until = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_group_members_group_user", "group_id", "user_id", unique=True),
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "group_id": self.group_id,
+            "user_id": self.user_id,
+            "user_name": self.user_name or "",
+            "user_avatar": self.user_avatar or "",
+            "role": self.role or "member",
+            "joined_at": self.joined_at.isoformat() if self.joined_at else None,
+            "is_muted": bool(self.muted_until and self.muted_until > datetime.utcnow()),
+        }
+
+
+class ConversationReadState(Base):
+    __tablename__ = "conversation_read_states"
+
+    id = Column(String(64), primary_key=True, default=generate_uuid)
+    room_id = Column(String(128), index=True, nullable=False)
+    user_id = Column(String(128), index=True, nullable=False)
+    last_read_message_id = Column(String(64), nullable=True)
+    last_read_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("ix_conv_read_room_user", "room_id", "user_id", unique=True),
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "room_id": self.room_id,
+            "user_id": self.user_id,
+            "last_read_message_id": self.last_read_message_id,
+            "last_read_at": self.last_read_at.isoformat() if self.last_read_at else None,
+        }
+
 
 

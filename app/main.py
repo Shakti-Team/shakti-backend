@@ -40,6 +40,7 @@ from app.routes import (
     app_config,
     ai,
     circles,
+    groups,
 )
 from app.services.gemini_service import gemini_service
 from app.services.firebase_service import initialize_firebase_admin
@@ -192,6 +193,7 @@ api_app.include_router(parental.router)
 api_app.include_router(notifications.router)
 api_app.include_router(app_config.router)
 api_app.include_router(circles.router)
+api_app.include_router(groups.router)
 
 # Static Uploads directory
 UPLOAD_DIR = os.path.join(
