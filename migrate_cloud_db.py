@@ -94,6 +94,9 @@ async def run_all_migrations(target_engine=None):
         "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS is_anonymous BOOLEAN DEFAULT FALSE",
         "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'active'",
         "ALTER TABLE community_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+
+        # Chat messages optimization
+        "CREATE INDEX IF NOT EXISTS ix_chat_messages_room_created_desc ON chat_messages (room_id, created_at DESC)",
     ]
 
     print(f"[*] Executing {len(migrations)} database migrations on PostgreSQL...")

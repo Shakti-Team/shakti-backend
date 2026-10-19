@@ -46,6 +46,13 @@ class SendCircleMessageRequest(BaseModel):
     media_url: Optional[str] = None
 
 
+class ReportCircleRequest(BaseModel):
+    reason: str
+    details: Optional[str] = ""
+    reported_message_id: Optional[str] = None
+    reported_user_id: Optional[str] = None
+
+
 def _haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Returns distance in kilometers between two GPS coordinates."""
     r = 6371.0
@@ -468,6 +475,13 @@ async def send_circle_message(
     if not clean_content:
         raise HTTPException(status_code=400, detail="Message content cannot be empty")
 
+    # 1. Verify circle exists
+    c_stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+    c_res = await db.execute(c_stmt)
+    circle = c_res.scalars().first()
+    if not circle:
+        raise HTTPException(status_code=404, detail="Circle not found")
+
     room_id = f"circle_{circle_id}"
 
     # Fetch sender info
@@ -476,6 +490,24 @@ async def send_circle_message(
     sender = u_res.scalars().first()
     sender_name = sender.name if sender and sender.name else (sender.username if sender and sender.username else "Member")
     sender_avatar = sender.profile_picture_url if sender and sender.profile_picture_url else ""
+
+    # 2. Check membership or auto-join public circle
+    m_stmt = select(CircleMember).where(CircleMember.circle_id == circle_id, CircleMember.user_id == user_id)
+    m_res = await db.execute(m_stmt)
+    member = m_res.scalars().first()
+
+    if not member:
+        if not circle.is_public:
+            raise HTTPException(status_code=403, detail="Access denied: You are not a member of this private circle")
+        new_m = CircleMember(
+            circle_id=circle_id,
+            user_id=user_id,
+            user_name=sender_name,
+            user_avatar=sender_avatar,
+            role="member"
+        )
+        db.add(new_m)
+        circle.member_count = (circle.member_count or 0) + 1
 
     msg_obj = ChatMessage(
         room_id=room_id,
@@ -516,3 +548,133 @@ async def send_circle_message(
         logger.warning(f"Error broadcasting circle message: {e}")
 
     return {"status": "success", "message": msg_data}
+
+
+@router.post("/{circle_id}/report")
+async def report_circle(
+    circle_id: str,
+    payload: ReportCircleRequest,
+    db: AsyncSession = Depends(get_db),
+    user_id: str = Depends(get_current_user_id)
+):
+    """
+    Submit a community safety report against a circle, message, or user.
+    """
+    stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+    res = await db.execute(stmt)
+    circle = res.scalars().first()
+    if not circle:
+        raise HTTPException(status_code=404, detail="Circle not found")
+
+    logger.warning(
+        f"[COMMUNITY REPORT] User {user_id} reported Circle {circle_id} ('{circle.name}'): "
+        f"reason='{payload.reason}', details='{payload.details}', "
+        f"msg='{payload.reported_message_id}', target_user='{payload.reported_user_id}'"
+    )
+
+    return {
+        "status": "reported",
+        "message": "Thank you for helping keep Shakti safe. Our safety team will review this report.",
+        "circle_id": circle_id,
+        "reported_at": datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
+    }
+
+
+@router.delete("/{circle_id}/messages/{message_id}")
+async def delete_circle_message(
+    circle_id: str,
+    message_id: str,
+    db: AsyncSession = Depends(get_db),
+    user_id: str = Depends(get_current_user_id)
+):
+    """
+    Moderation endpoint: Message sender, circle creator, or circle admin can delete a message.
+    """
+    stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+    res = await db.execute(stmt)
+    circle = res.scalars().first()
+    if not circle:
+        raise HTTPException(status_code=404, detail="Circle not found")
+
+    msg_stmt = select(ChatMessage).where(ChatMessage.id == message_id)
+    msg_res = await db.execute(msg_stmt)
+    msg = msg_res.scalars().first()
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    is_sender = (msg.sender_id == user_id)
+    is_creator = (circle.creator_id == user_id)
+
+    mem_stmt = select(CircleMember).where(
+        CircleMember.circle_id == circle_id,
+        CircleMember.user_id == user_id,
+        CircleMember.role.in_(["admin", "creator", "moderator"])
+    )
+    mem_res = await db.execute(mem_stmt)
+    is_admin = (mem_res.scalars().first() is not None)
+
+    if not (is_sender or is_creator or is_admin):
+        raise HTTPException(status_code=403, detail="Not authorized to delete this message")
+
+    room_id = f"circle_{circle_id}"
+    await db.delete(msg)
+    await db.commit()
+
+    try:
+        from app.services.chat_socket import sio
+        await sio.emit("message_deleted", {"message_id": message_id, "room_id": room_id}, room=room_id)
+    except Exception as e:
+        logger.warning(f"Error emitting message_deleted: {e}")
+
+    return {"status": "deleted", "message_id": message_id}
+
+
+@router.delete("/{circle_id}/members/{target_user_id}")
+async def kick_circle_member(
+    circle_id: str,
+    target_user_id: str,
+    db: AsyncSession = Depends(get_db),
+    user_id: str = Depends(get_current_user_id)
+):
+    """
+    Moderation endpoint: Creator or Admin can remove an abusive member from a public circle.
+    """
+    stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+    res = await db.execute(stmt)
+    circle = res.scalars().first()
+    if not circle:
+        raise HTTPException(status_code=404, detail="Circle not found")
+
+    is_creator = (circle.creator_id == user_id)
+    mem_stmt = select(CircleMember).where(
+        CircleMember.circle_id == circle_id,
+        CircleMember.user_id == user_id,
+        CircleMember.role.in_(["admin", "creator", "moderator"])
+    )
+    mem_res = await db.execute(mem_stmt)
+    is_admin = (mem_res.scalars().first() is not None)
+
+    if not (is_creator or is_admin):
+        raise HTTPException(status_code=403, detail="Not authorized to manage circle members")
+
+    target_stmt = select(CircleMember).where(
+        CircleMember.circle_id == circle_id,
+        CircleMember.user_id == target_user_id
+    )
+    target_res = await db.execute(target_stmt)
+    target = target_res.scalars().first()
+    if not target:
+        raise HTTPException(status_code=404, detail="Member not found in circle")
+
+    await db.delete(target)
+    circle.member_count = max(0, (circle.member_count or 1) - 1)
+    await db.commit()
+
+    room_id = f"circle_{circle_id}"
+    try:
+        from app.services.chat_socket import sio
+        await sio.emit("member_kicked", {"user_id": target_user_id, "room_id": room_id}, room=room_id)
+    except Exception as e:
+        logger.warning(f"Error emitting member_kicked: {e}")
+
+    return {"status": "removed", "target_user_id": target_user_id, "member_count": circle.member_count}

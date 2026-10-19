@@ -178,6 +178,9 @@ async def init_db() -> bool:
             "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS shared_with JSON DEFAULT '[]'::json",
             "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS enabled BOOLEAN DEFAULT TRUE",
             "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
+
+            # Chat messages optimization
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_room_created_desc ON chat_messages (room_id, created_at DESC)",
         ]
         try:
             async with engine.begin() as m_conn:
