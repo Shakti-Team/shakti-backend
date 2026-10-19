@@ -83,6 +83,8 @@ async def list_circles(
 
     if filter == "public":
         stmt = stmt.where(CommunityCircle.is_public == True)
+    elif filter in ("my", "created", "owned"):
+        stmt = stmt.where(CommunityCircle.creator_id == user_id)
 
     stmt = stmt.order_by(desc(CommunityCircle.created_at)).limit(60)
     result = await db.execute(stmt)
@@ -337,6 +339,40 @@ async def leave_circle(
 
     logger.info(f"User {user_id} left circle {circle_id}")
     return {"status": "success", "message": "Left circle"}
+
+
+@router.delete("/{circle_id}")
+async def delete_circle(
+    circle_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Delete a safety circle (allowed for creator or admin only).
+    """
+    stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+    res = await db.execute(stmt)
+    circle = res.scalars().first()
+    if not circle:
+        raise HTTPException(status_code=404, detail="Circle not found")
+
+    is_creator = (circle.creator_id == user_id)
+    m_stmt = select(CircleMember).where(CircleMember.circle_id == circle_id, CircleMember.user_id == user_id)
+    m_res = await db.execute(m_stmt)
+    member = m_res.scalars().first()
+    is_admin = bool(member and member.role == "admin")
+
+    if not is_creator and not is_admin:
+        raise HTTPException(status_code=403, detail="Only circle creator or admin can delete this group")
+
+    # Delete members and circle
+    del_members_stmt = delete(CircleMember).where(CircleMember.circle_id == circle_id)
+    await db.execute(del_members_stmt)
+    await db.delete(circle)
+    await db.commit()
+
+    logger.info(f"User {user_id} deleted safety circle {circle_id}")
+    return {"status": "success", "message": "Circle deleted successfully"}
 
 
 @router.get("/{circle_id}/messages")
