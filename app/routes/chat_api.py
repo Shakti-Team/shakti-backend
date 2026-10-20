@@ -8,6 +8,7 @@ import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, and_, or_, desc, func
 
+from sqlalchemy.exc import IntegrityError
 from app.database import get_db
 from app.models.sql_models import (
     ChatMessage,
@@ -17,8 +18,12 @@ from app.models.sql_models import (
     GroupMember,
     ConversationReadState,
     Connection,
+    Guardian,
+    ConsentRecord,
+    generate_uuid,
 )
 from app.routes.friends import get_current_user_id
+from app.services.chat_socket import check_chat_room_access
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
 
@@ -38,13 +43,52 @@ async def post_room_message(
     db: AsyncSession = Depends(get_db)
 ):
     sender_id = user_id
-    recipient_id = req.recipient_id
-    if not recipient_id and room_id.startswith("dm_"):
-        parts = room_id.split('_')
-        if len(parts) >= 3:
-            recipient_id = parts[1] if parts[2] == sender_id else parts[2]
+    u_stmt = select(User).where(or_(User.id == sender_id, User.firebase_uid == sender_id))
+    sender_u = (await db.execute(u_stmt)).scalars().first()
+    sender_aliases = {sender_id}
+    if sender_u:
+        if sender_u.id: sender_aliases.add(str(sender_u.id))
+        if sender_u.firebase_uid: sender_aliases.add(str(sender_u.firebase_uid))
+        if sender_u.phone_number: sender_aliases.add(str(sender_u.phone_number))
 
+    authorized, resolved_recip = await check_chat_room_access(db, room_id, sender_id, sender_aliases)
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Unauthorized: Not a participant in this conversation")
+
+    recipient_id = req.recipient_id or resolved_recip
+
+    # Idempotency check via client_message_id
+    if req.client_message_id and len(req.client_message_id) <= 64:
+        existing_stmt = select(ChatMessage).where(ChatMessage.id == req.client_message_id)
+        existing = (await db.execute(existing_stmt)).scalars().first()
+        if existing:
+            iso_now = (existing.created_at.replace(tzinfo=datetime.timezone.utc).isoformat()
+                       if (existing.created_at and existing.created_at.tzinfo is None)
+                       else (existing.created_at.isoformat() if existing.created_at else datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            return {
+                "status": "success",
+                "message": {
+                    "message_id": existing.id,
+                    "id": existing.id,
+                    "client_message_id": req.client_message_id,
+                    "room_id": existing.room_id,
+                    "sender_id": existing.sender_id,
+                    "sender_name": sender_u.name if sender_u and sender_u.name else (sender_u.username if sender_u else "Friend"),
+                    "recipient_id": existing.recipient_id,
+                    "content": existing.content,
+                    "message_type": existing.message_type,
+                    "media_url": existing.media_url,
+                    "metadata": req.metadata,
+                    "created_at": iso_now,
+                    "timestamp": iso_now,
+                    "status": "sent"
+                },
+                "idempotent": True
+            }
+
+    chosen_id = req.client_message_id if (req.client_message_id and len(req.client_message_id) <= 64) else generate_uuid()
     msg_obj = ChatMessage(
+        id=chosen_id,
         room_id=room_id,
         sender_id=sender_id,
         recipient_id=recipient_id,
@@ -54,10 +98,6 @@ async def post_room_message(
     )
     db.add(msg_obj)
 
-    # Resolve sender name
-    u_stmt = select(User).where(or_(User.id == sender_id, User.firebase_uid == sender_id))
-    u_res = await db.execute(u_stmt)
-    sender_u = u_res.scalars().first()
     sender_name = sender_u.name if sender_u and sender_u.name else (sender_u.username if sender_u else "Friend")
 
     if recipient_id:
@@ -74,10 +114,39 @@ async def post_room_message(
         )
         db.add(notif)
 
-    await db.commit()
-    await db.refresh(msg_obj)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        existing_stmt = select(ChatMessage).where(ChatMessage.id == chosen_id)
+        existing = (await db.execute(existing_stmt)).scalars().first()
+        if existing:
+            iso_now = (existing.created_at.replace(tzinfo=datetime.timezone.utc).isoformat()
+                       if (existing.created_at and existing.created_at.tzinfo is None)
+                       else (existing.created_at.isoformat() if existing.created_at else datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            return {
+                "status": "success",
+                "message": {
+                    "message_id": existing.id,
+                    "id": existing.id,
+                    "client_message_id": req.client_message_id,
+                    "room_id": existing.room_id,
+                    "sender_id": existing.sender_id,
+                    "sender_name": sender_name,
+                    "recipient_id": existing.recipient_id,
+                    "content": existing.content,
+                    "message_type": existing.message_type,
+                    "media_url": existing.media_url,
+                    "metadata": req.metadata,
+                    "created_at": iso_now,
+                    "timestamp": iso_now,
+                    "status": "sent"
+                },
+                "idempotent": True
+            }
+        raise
 
-    iso_now = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
+    iso_now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     msg_data = {
         "message_id": msg_obj.id,
         "id": msg_obj.id,
@@ -200,8 +269,7 @@ async def get_chat_rooms(
 
     # 2. Fetch 1-on-1 Direct Messages
     c_stmt = select(Connection).where(
-        or_(Connection.user_id_1 == user_id, Connection.user_id_2 == user_id),
-        Connection.status == "accepted"
+        or_(Connection.user_id_1 == user_id, Connection.user_id_2 == user_id)
     )
     c_res = await db.execute(c_stmt)
     connections = c_res.scalars().all()
@@ -337,9 +405,83 @@ async def get_chat_history(
         "next_cursor": next_cursor
     }
 
+async def compute_user_unread_counts(db: AsyncSession, user_id: str) -> dict:
+    """
+    Computes real unread message counts per room for the authenticated user
+    by comparing ChatMessage.created_at against ConversationReadState.last_read_at,
+    strictly excluding messages sent by the user themselves.
+    """
+    counts = {}
+
+    u_stmt = select(User).where(or_(User.id == user_id, User.firebase_uid == user_id))
+    user_u = (await db.execute(u_stmt)).scalars().first()
+    user_aliases = {user_id}
+    if user_u:
+        if user_u.id: user_aliases.add(str(user_u.id))
+        if user_u.firebase_uid: user_aliases.add(str(user_u.firebase_uid))
+        if user_u.phone_number: user_aliases.add(str(user_u.phone_number))
+
+    # 1. Group rooms
+    gm_stmt = select(GroupMember.group_id).where(GroupMember.user_id.in_(list(user_aliases)))
+    gm_res = await db.execute(gm_stmt)
+    group_ids = [r[0] for r in gm_res.all()]
+    group_room_ids = [f"group_{gid}" for gid in group_ids]
+
+    # 2. DM rooms from active connections
+    c_stmt = select(Connection).where(
+        or_(Connection.user_id_1.in_(list(user_aliases)), Connection.user_id_2.in_(list(user_aliases)))
+    )
+    connections = (await db.execute(c_stmt)).scalars().all()
+    dm_room_ids = []
+    fid_by_room = {}
+    for c in connections:
+        fid = c.user_id_2 if c.user_id_1 in user_aliases else c.user_id_1
+        if fid:
+            sorted_uids = sorted([user_id, str(fid)])
+            r_id = f"dm_{sorted_uids[0]}_{sorted_uids[1]}"
+            dm_room_ids.append(r_id)
+            fid_by_room[r_id] = str(fid)
+
+    all_user_rooms = sorted(list(set(group_room_ids + dm_room_ids)))
+    if not all_user_rooms:
+        return {"counts": {}}
+
+    # Fetch user read states
+    rs_stmt = select(ConversationReadState).where(
+        ConversationReadState.user_id.in_(list(user_aliases)),
+        ConversationReadState.room_id.in_(all_user_rooms)
+    )
+    rs_res = await db.execute(rs_stmt)
+    read_states = {}
+    for r in rs_res.scalars().all():
+        if r.room_id not in read_states or (r.last_read_at and r.last_read_at > read_states[r.room_id]):
+            read_states[r.room_id] = r.last_read_at
+
+    # Count unread messages per room (strictly exclude user's own messages)
+    for r_id in all_user_rooms:
+        last_read = read_states.get(r_id)
+        stmt = select(func.count(ChatMessage.id)).where(
+            ChatMessage.room_id == r_id,
+            ChatMessage.sender_id.notin_(list(user_aliases))
+        )
+        if last_read:
+            stmt = stmt.where(ChatMessage.created_at > last_read)
+        count_res = await db.execute(stmt)
+        c_val = count_res.scalar() or 0
+        if c_val > 0:
+            counts[r_id] = c_val
+            fid = fid_by_room.get(r_id)
+            if fid:
+                counts[fid] = c_val
+
+    return {"counts": counts}
+
 @router.get("/unread-counts")
-async def get_chat_unread_counts(user_id: str = Depends(get_current_user_id)):
-    return {"counts": {}}
+async def get_chat_unread_counts(
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    return await compute_user_unread_counts(db, user_id)
 
 @router.get("/sync/{room_id}")
 async def sync_chat_history(

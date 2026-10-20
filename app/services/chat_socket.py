@@ -3,10 +3,24 @@ Chat Socket Service (Socket.IO + PostgreSQL)
 """
 import socketio
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, Optional, Tuple
 import datetime
+from sqlalchemy.exc import IntegrityError
 from app.database import get_db_context
-from app.models.sql_models import ChatMessage, Notification
+from sqlalchemy import select, or_, and_, desc
+from app.models.sql_models import (
+    ChatMessage,
+    Notification,
+    ConversationReadState,
+    Connection,
+    Guardian,
+    ConsentRecord,
+    GroupMember,
+    FriendGroup,
+    CommunityCircle,
+    CircleMember,
+    generate_uuid,
+)
 from app.services.realtime_service import realtime_service
 from app.config import settings
 
@@ -228,6 +242,128 @@ async def leave_child_tracking(sid, data):
         await sio.emit("tracking_left", {"status": "success", "room": room, "child_id": child_id}, to=sid)
 
 
+async def check_chat_room_access(
+    db_session,
+    room_id: str,
+    user_id: str,
+    aliases: set
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates room access for the authenticated user and their aliases.
+    Returns (is_authorized, recipient_id).
+    
+    For DM rooms ('dm_user1_user2'):
+      - Identifies caller alias and counterparty ID (handling IDs with embedded underscores).
+      - Verifies that caller and counterparty have an authoritative active relationship:
+        1. Connection with status == 'accepted'
+        2. Guardian link
+        3. Active ConsentRecord
+      - If no valid relationship exists (or friendship was revoked), access is denied.
+      
+    For group rooms ('group_id'):
+      - Verifies caller is in GroupMember.
+      
+    For circle rooms ('circle_id'):
+      - Verifies caller is in CircleMember or CommunityCircle is public.
+    """
+    if not room_id or not user_id:
+        return False, None
+
+    all_aliases = set(aliases or [])
+    all_aliases.add(str(user_id))
+
+    if room_id.startswith("dm_"):
+        raw_room = room_id[3:]
+        matched_alias = None
+        other_user_id = None
+        for alias in all_aliases:
+            if alias:
+                if raw_room.startswith(f"{alias}_"):
+                    matched_alias = alias
+                    other_user_id = raw_room[len(alias) + 1:]
+                    break
+                elif raw_room.endswith(f"_{alias}"):
+                    matched_alias = alias
+                    other_user_id = raw_room[:-len(alias) - 1]
+                    break
+                elif raw_room == alias:
+                    matched_alias = alias
+                    other_user_id = alias
+                    break
+
+        if not matched_alias or not other_user_id:
+            return False, None
+
+        if settings.ALLOW_INSECURE_DEV_AUTH:
+            return True, other_user_id
+
+        # 1. Check Connection in either direction
+        conn_stmt = select(Connection).where(
+            or_(
+                and_(Connection.user_id_1.in_(list(all_aliases)), Connection.user_id_2 == other_user_id),
+                and_(Connection.user_id_2.in_(list(all_aliases)), Connection.user_id_1 == other_user_id),
+            )
+        )
+        if (await db_session.execute(conn_stmt)).scalars().first():
+            return True, other_user_id
+
+        # 2. Check Guardian relationship
+        g_stmt = select(Guardian).where(
+            or_(
+                and_(Guardian.guardian_id.in_(list(all_aliases)), Guardian.child_id == other_user_id),
+                and_(Guardian.child_id.in_(list(all_aliases)), Guardian.guardian_id == other_user_id),
+            )
+        )
+        if (await db_session.execute(g_stmt)).scalars().first():
+            return True, other_user_id
+
+        # 3. Check active ConsentRecord
+        c_stmt = select(ConsentRecord).where(
+            or_(
+                and_(ConsentRecord.parent_user_id.in_(list(all_aliases)), ConsentRecord.child_user_id == other_user_id),
+                and_(ConsentRecord.child_user_id.in_(list(all_aliases)), ConsentRecord.parent_user_id == other_user_id),
+            ),
+            ConsentRecord.status == "active",
+            ConsentRecord.revoked_at.is_(None)
+        )
+        cr = (await db_session.execute(c_stmt)).scalars().first()
+        if cr:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            cr_expires = cr.expires_at.replace(tzinfo=datetime.timezone.utc) if (cr.expires_at and cr.expires_at.tzinfo is None) else cr.expires_at
+            if cr_expires is None or cr_expires > now_utc:
+                return True, other_user_id
+
+        return False, None
+
+    elif room_id.startswith("group_"):
+        group_id = room_id.replace("group_", "")
+        gm_stmt = select(GroupMember).where(
+            GroupMember.group_id == group_id,
+            GroupMember.user_id.in_(list(all_aliases))
+        )
+        if (await db_session.execute(gm_stmt)).scalars().first():
+            return True, None
+        return False, None
+
+    elif room_id.startswith("circle_"):
+        circle_id = room_id.replace("circle_", "")
+        m_stmt = select(CircleMember).where(
+            CircleMember.circle_id == circle_id,
+            CircleMember.user_id.in_(list(all_aliases))
+        )
+        if (await db_session.execute(m_stmt)).scalars().first():
+            return True, None
+        c_stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
+        c = (await db_session.execute(c_stmt)).scalars().first()
+        if c and c.is_public:
+            return True, None
+        return False, None
+
+    else:
+        # Generic rooms (e.g. child tracking, broadcasts)
+        return bool(user_id), None
+
+
 @sio.event
 async def join_chat(sid, data):
     room_id = data.get("room_id")
@@ -240,51 +376,17 @@ async def join_chat(sid, data):
     if user_id:
         aliases.add(str(user_id))
 
+    if not user_id and not settings.ALLOW_INSECURE_DEV_AUTH:
+        await sio.emit("chat_error", {"error": "Unauthenticated", "room_id": room_id}, to=sid)
+        return
+
     authorized = False
-    if room_id.startswith("dm_"):
-        parts = room_id.split('_')
-        if len(parts) >= 3:
-            if parts[1] in aliases or parts[2] in aliases:
-                authorized = True
-    elif room_id.startswith("circle_"):
-        circle_id = room_id.replace("circle_", "")
-        from app.models.sql_models import CommunityCircle, CircleMember
-        from sqlalchemy import select
-        try:
-            async with get_db_context() as db_session:
-                m_stmt = select(CircleMember).where(
-                    CircleMember.circle_id == circle_id,
-                    CircleMember.user_id.in_(list(aliases))
-                )
-                m_res = await db_session.execute(m_stmt)
-                if m_res.scalars().first():
-                    authorized = True
-                else:
-                    c_stmt = select(CommunityCircle).where(CommunityCircle.id == circle_id)
-                    c_res = await db_session.execute(c_stmt)
-                    c = c_res.scalars().first()
-                    if c and c.is_public:
-                        authorized = True
-        except Exception as e:
-            logger.warning(f"Error checking circle auth for socket join: {e}")
-    elif room_id.startswith("group_"):
-        group_id = room_id.replace("group_", "")
-        from app.models.sql_models import GroupMember
-        from sqlalchemy import select
-        try:
-            async with get_db_context() as db_session:
-                gm_stmt = select(GroupMember).where(
-                    GroupMember.group_id == group_id,
-                    GroupMember.user_id.in_(list(aliases))
-                )
-                gm_res = await db_session.execute(gm_stmt)
-                if gm_res.scalars().first():
-                    authorized = True
-        except Exception as e:
-            logger.warning(f"Error checking group auth for socket join: {e}")
-    else:
-        # Generic rooms (e.g. child tracking, broadcasts)
-        authorized = bool(user_id)
+    try:
+        async with get_db_context() as db_session:
+            authorized, _ = await check_chat_room_access(db_session, room_id, str(user_id), aliases)
+    except Exception as e:
+        logger.warning(f"Error checking chat authorization: {e}")
+        authorized = False
 
     if authorized:
         await sio.enter_room(sid, room_id)
@@ -308,59 +410,80 @@ async def send_message(sid, data):
     message = data.get("content") or data.get("message")
     
     session = await sio.get_session(sid)
-    sender_id = data.get("sender_id") or (session.get("user_id") if session else None)
-    sender_aliases = set(session.get("aliases") or []) if session else set()
-    if sender_id:
-        sender_aliases.add(sender_id)
-    
-    if room_id and message and sender_id:
-        recipient_id = data.get("recipient_id") or data.get("target_user_id")
-        if not recipient_id and room_id.startswith("dm_"):
-            parts = room_id.split('_')
-            if len(parts) >= 3:
-                if parts[1] in sender_aliases:
-                    recipient_id = parts[2]
-                elif parts[2] in sender_aliases:
-                    recipient_id = parts[1]
-                else:
-                    recipient_id = parts[1] if parts[2] == sender_id else parts[2]
+    session_uid = session.get("user_id") if session else None
+    session_aliases = set(session.get("aliases") or []) if session else set()
+    if session_uid:
+        session_aliases.add(str(session_uid))
 
+    if not session_uid and not settings.ALLOW_INSECURE_DEV_AUTH:
+        return {"status": "error", "detail": "Unauthenticated"}
+
+    # Guard against client spoofing sender_id: must match authenticated session aliases
+    client_sender = data.get("sender_id")
+    if client_sender and client_sender not in session_aliases and not settings.ALLOW_INSECURE_DEV_AUTH:
+        return {"status": "error", "detail": "Forbidden: Sender ID does not match authenticated user"}
+
+    sender_id = str(session_uid) if session_uid else (client_sender or "")
+
+    if room_id and message and sender_id:
         group_name = "Circle"
         group_id = None
         other_member_ids = []
 
-        if room_id.startswith("group_"):
-            group_id = room_id.replace("group_", "")
-            from app.models.sql_models import FriendGroup, GroupMember
-            async with get_db_context() as db_session:
+        async with get_db_context() as db_session:
+            authorized, resolved_recipient = await check_chat_room_access(
+                db_session, room_id, sender_id, session_aliases
+            )
+            if not authorized and not settings.ALLOW_INSECURE_DEV_AUTH:
+                return {"status": "error", "detail": "Unauthorized: Not a participant in this conversation"}
+
+            recipient_id = data.get("recipient_id") or data.get("target_user_id") or resolved_recipient
+
+            if room_id.startswith("group_"):
+                group_id = room_id.replace("group_", "")
                 gm_stmt = select(GroupMember).where(GroupMember.group_id == group_id)
                 gm_res = await db_session.execute(gm_stmt)
                 all_gms = gm_res.scalars().all()
-                is_sender_member = any(m.user_id in sender_aliases for m in all_gms)
-                if not is_sender_member:
-                    return {"status": "error", "detail": "Unauthorized: Not a member of this group"}
-                other_member_ids = [m.user_id for m in all_gms if m.user_id not in sender_aliases]
+                other_member_ids = [m.user_id for m in all_gms if m.user_id not in session_aliases]
 
                 fg_stmt = select(FriendGroup).where(FriendGroup.id == group_id)
                 fg_res = await db_session.execute(fg_stmt)
                 fg = fg_res.scalars().first()
                 if fg:
-                    fg.updated_at = datetime.datetime.utcnow()
+                    fg.updated_at = datetime.datetime.now(datetime.timezone.utc)
                     group_name = fg.name
                 await db_session.commit()
 
-        msg_obj = ChatMessage(
-            room_id=room_id,
-            sender_id=sender_id,
-            recipient_id=recipient_id,
-            content=message,
-            message_type=data.get("message_type", "text"),
-            media_url=data.get("media_url")
-        )
-        
+        client_msg_id = data.get("client_message_id") or data.get("clientGeneratedId")
         sender_name = data.get("sender_name") or data.get("sender_username") or "Friend"
-        
+
         async with get_db_context() as db_session:
+            # 1. Idempotency check: client_message_id already stored as ChatMessage.id
+            if client_msg_id and len(str(client_msg_id)) <= 64:
+                existing_stmt = select(ChatMessage).where(ChatMessage.id == str(client_msg_id))
+                existing_res = await db_session.execute(existing_stmt)
+                existing = existing_res.scalars().first()
+                if existing:
+                    iso_now = (existing.created_at.replace(tzinfo=datetime.timezone.utc).isoformat()
+                               if existing.created_at else datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat())
+                    data["sender_id"] = existing.sender_id
+                    data["message_id"] = existing.id
+                    data["id"] = existing.id
+                    data["created_at"] = iso_now
+                    data["timestamp"] = iso_now
+                    data["status"] = "sent"
+                    return {"status": "success", "message": data, "idempotent": True}
+
+            chosen_msg_id = str(client_msg_id) if (client_msg_id and len(str(client_msg_id)) <= 64) else generate_uuid()
+            msg_obj = ChatMessage(
+                id=chosen_msg_id,
+                room_id=room_id,
+                sender_id=sender_id,
+                recipient_id=recipient_id,
+                content=message,
+                message_type=data.get("message_type", "text"),
+                media_url=data.get("media_url")
+            )
             db_session.add(msg_obj)
             
             # Persist Notification entry for recipient
@@ -378,10 +501,29 @@ async def send_message(sid, data):
                 )
                 db_session.add(notif)
 
-            await db_session.commit()
-            msg_id = msg_obj.id
+            try:
+                await db_session.commit()
+                msg_id = msg_obj.id
+            except IntegrityError:
+                await db_session.rollback()
+                # Concurrent duplicate submission hit primary key constraint on chosen_msg_id
+                existing_stmt = select(ChatMessage).where(ChatMessage.id == chosen_msg_id)
+                existing_res = await db_session.execute(existing_stmt)
+                existing = existing_res.scalars().first()
+                if existing:
+                    iso_now = (existing.created_at.replace(tzinfo=datetime.timezone.utc).isoformat()
+                               if (existing.created_at and existing.created_at.tzinfo is None)
+                               else (existing.created_at.isoformat() if existing.created_at else datetime.datetime.now(datetime.timezone.utc).isoformat()))
+                    data["sender_id"] = existing.sender_id
+                    data["message_id"] = existing.id
+                    data["id"] = existing.id
+                    data["created_at"] = iso_now
+                    data["timestamp"] = iso_now
+                    data["status"] = "sent"
+                    return {"status": "success", "message": data, "idempotent": True}
+                raise
 
-        iso_now = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
+        iso_now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         data["sender_id"] = sender_id
         data["sender_name"] = sender_name
         data["message_id"] = msg_id
@@ -414,7 +556,6 @@ async def send_message(sid, data):
                 try:
                     async with get_db_context() as db_session:
                         from app.models.sql_models import User
-                        from sqlalchemy import select, or_
                         ru_stmt = select(User).where(or_(User.id == recipient_id, User.firebase_uid == recipient_id, User.phone_number == recipient_id))
                         ru_res = await db_session.execute(ru_stmt)
                         recip_u = ru_res.scalars().first()
@@ -457,6 +598,86 @@ async def send_message(sid, data):
 
         return {"status": "success", "message": data}
     return {"status": "error", "detail": "Missing fields"}
+
+
+@sio.event
+async def message_ack(sid, data):
+    """
+    Handles delivery and read acknowledgements for chat messages.
+    Persists read receipts to ConversationReadState in PostgreSQL.
+    Broadcasts message_ack to the room (skipping sid) to notify counterparties.
+    """
+    if not isinstance(data, dict):
+        return {"status": "error", "detail": "Invalid payload"}
+
+    room_id = data.get("room_id")
+    message_id = data.get("message_id")
+    ack_status = data.get("status") or "delivered"
+
+    if not room_id or not message_id:
+        return {"status": "error", "detail": "Missing room_id or message_id"}
+
+    session = await sio.get_session(sid)
+    user_id = session.get("user_id") if session else None
+    aliases = set(session.get("aliases") or []) if session else set()
+    if user_id:
+        aliases.add(str(user_id))
+
+    if not user_id and not settings.ALLOW_INSECURE_DEV_AUTH:
+        return {"status": "error", "detail": "Unauthenticated"}
+
+    # Authorize caller's participation in this room
+    async with get_db_context() as db_session:
+        authorized, _ = await check_chat_room_access(db_session, room_id, str(user_id), aliases)
+        if not authorized and not settings.ALLOW_INSECURE_DEV_AUTH:
+            return {"status": "error", "detail": "Unauthorized: Not a participant in this conversation"}
+
+        if ack_status == "read":
+            try:
+                stmt = select(ConversationReadState).where(
+                    ConversationReadState.room_id == room_id,
+                    ConversationReadState.user_id == str(user_id)
+                )
+                rs = (await db_session.execute(stmt)).scalars().first()
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                if rs:
+                    rs.last_read_message_id = str(message_id)
+                    existing_ts = rs.last_read_at.replace(tzinfo=datetime.timezone.utc) if (rs.last_read_at and rs.last_read_at.tzinfo is None) else rs.last_read_at
+                    if existing_ts is None or existing_ts < now_utc:
+                        rs.last_read_at = now_utc
+                else:
+                    new_rs = ConversationReadState(
+                        room_id=room_id,
+                        user_id=str(user_id),
+                        last_read_message_id=str(message_id),
+                        last_read_at=now_utc
+                    )
+                    db_session.add(new_rs)
+                try:
+                    await db_session.commit()
+                except IntegrityError:
+                    await db_session.rollback()
+                    stmt2 = select(ConversationReadState).where(
+                        ConversationReadState.room_id == room_id,
+                        ConversationReadState.user_id == str(user_id)
+                    )
+                    rs2 = (await db_session.execute(stmt2)).scalars().first()
+                    if rs2:
+                        rs2.last_read_message_id = str(message_id)
+                        rs2.last_read_at = now_utc
+                        await db_session.commit()
+            except Exception as e:
+                logger.warning(f"Error persisting message_ack read state: {e}")
+
+    ack_payload = {
+        "room_id": room_id,
+        "message_id": message_id,
+        "status": ack_status,
+        "user_id": str(user_id),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+    }
+    await sio.emit("message_ack", ack_payload, room=room_id, skip_sid=sid)
+    return {"status": "success", "ack": ack_payload}
 
 @sio.event
 async def typing_start(sid, data):

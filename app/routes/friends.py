@@ -879,8 +879,12 @@ async def get_connections(
 
 
 @router.get("/unread-counts")
-async def get_friends_unread_counts(user_id: str = Depends(get_current_user_id)):
-    return {"counts": {}}
+async def get_friends_unread_counts(
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    from app.routes.chat_api import compute_user_unread_counts
+    return await compute_user_unread_counts(db, user_id)
 
 
 @router.get("/requests")

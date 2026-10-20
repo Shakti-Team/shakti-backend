@@ -272,12 +272,16 @@ async def get_current_user(
         clean_uid = header_uid or uid or f"user_{str(uuid.uuid4())[:8]}"
         fallback_username = None
         if claims.get("name"):
-            fallback_username = claims.get("name").lower().replace(' ', '_')
+            name_parts = claims.get("name").strip().split()
+            if len(name_parts) >= 2:
+                cf = re.sub(r'[^a-z0-9]', '', name_parts[0].lower())
+                cl = re.sub(r'[^a-z0-9]', '', name_parts[-1].lower())
+                fallback_username = f"{cf}_{cl}" if cl else cf
+            else:
+                fallback_username = re.sub(r'[^a-z0-9]', '', claims.get("name").lower())
         elif phone:
             clean_p = phone.replace(" ", "").replace("-", "").strip()
             fallback_username = f"user_{clean_p[-6:]}"
-        elif claims.get("email"):
-            fallback_username = claims.get("email").split('@')[0].lower().replace('.', '_')
         else:
             fallback_username = f"user_{str(clean_uid)[:6]}"
 
@@ -500,23 +504,47 @@ async def login_password(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Direct login using @username and password.
+    Direct login using @username, email, or phone number and password.
     """
-    clean_username = req.username.lstrip('@').strip().lower()
-    if not clean_username or not req.password:
-        raise HTTPException(status_code=400, detail="Username and password are required")
+    clean_identifier = req.username.strip()
+    if clean_identifier.startswith('@'):
+        clean_identifier = clean_identifier[1:].strip()
+    clean_identifier = clean_identifier.lower()
 
-    stmt = select(User).where(func.lower(User.username) == clean_username)
+    if not clean_identifier or not req.password:
+        raise HTTPException(status_code=400, detail="Username, email, or phone and password are required")
+
+    phone_variants = []
+    try:
+        norm_p = normalize_phone_number(clean_identifier)
+        phone_variants = list(legacy_phone_variants(norm_p))
+    except Exception:
+        pass
+
+    conditions = [
+        func.lower(User.username) == clean_identifier,
+        func.lower(User.email) == clean_identifier,
+    ]
+    if phone_variants:
+        conditions.append(User.phone_number.in_(phone_variants))
+
+    stmt = select(User).where(or_(*conditions))
     res = await db.execute(stmt)
     user = res.scalars().first()
 
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No account found with username '@{clean_username}'"
+            detail=f"No account found matching '{req.username.strip()}'"
         )
 
-    if not user.password_hash or not verify_password(req.password, user.password_hash):
+    if not user.password_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No password set for this account. Please log in with Google."
+        )
+
+    if not verify_password(req.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect password. Please try again."
