@@ -738,3 +738,52 @@ async def share_location(sid, data):
                 r_sid = connected_users.get(r_id)
                 if r_sid:
                     await sio.emit("update_location", data, to=r_sid)
+
+
+@sio.event
+async def unsend_message(sid, data):
+    room_id = data.get("room_id")
+    message_id = data.get("message_id") or data.get("id")
+    client_message_id = data.get("client_message_id")
+
+    session = await sio.get_session(sid)
+    session_uid = session.get("user_id") if session else None
+    session_aliases = set(session.get("aliases") or []) if session else set()
+    if session_uid:
+        session_aliases.add(str(session_uid))
+
+    if not message_id and not client_message_id:
+        return {"status": "error", "detail": "Missing message_id"}
+
+    logger.info(f"🗑️ Unsend requested by {session_uid} for message {message_id} in room {room_id}")
+
+    target_msg_id = message_id or client_message_id
+
+    async with get_db_context() as db_session:
+        stmt = select(ChatMessage).where(
+            or_(
+                ChatMessage.id == str(message_id),
+                ChatMessage.id == str(client_message_id),
+            )
+        )
+        res = await db_session.execute(stmt)
+        msg = res.scalars().first()
+
+        if msg:
+            room_id = room_id or msg.room_id
+            target_msg_id = msg.id
+            await db_session.delete(msg)
+            await db_session.commit()
+            logger.info(f"✅ Deleted message {target_msg_id} from PostgreSQL")
+
+    unsend_payload = {
+        "room_id": room_id,
+        "message_id": target_msg_id,
+        "client_message_id": client_message_id or message_id,
+        "deleted_by": str(session_uid or ""),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    if room_id:
+        await sio.emit("message_unsent", unsend_payload, room=room_id, skip_sid=sid)
+
+    return {"status": "success", "unsend": unsend_payload}

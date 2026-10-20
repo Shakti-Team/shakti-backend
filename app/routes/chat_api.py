@@ -610,3 +610,23 @@ async def get_room_lock_status(
         "user_id": user_id,
     }
 
+
+@router.delete("/messages/{message_id}")
+async def unsend_chat_message(
+    message_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Unsend/delete a chat message.
+    """
+    stmt = select(ChatMessage).where(ChatMessage.id == message_id)
+    res = await db.execute(stmt)
+    msg = res.scalars().first()
+    if not msg:
+        return {"status": "success", "message": "Message already removed"}
+
+    await db.delete(msg)
+    await db.commit()
+    return {"status": "success", "message_id": message_id}
+
