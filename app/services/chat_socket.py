@@ -5,6 +5,7 @@ import socketio
 import logging
 from typing import Dict, Any, Optional, Tuple
 import datetime
+import asyncio
 from sqlalchemy.exc import IntegrityError
 from app.database import get_db_context
 from sqlalchemy import select, or_, and_, desc
@@ -25,6 +26,15 @@ from app.services.realtime_service import realtime_service
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+# Track active background tasks to prevent premature garbage collection
+_background_tasks = set()
+
+def _schedule_background_task(coro):
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
 
 # Create Async Socket.IO Server
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
@@ -430,6 +440,9 @@ async def send_message(sid, data):
         group_id = None
         other_member_ids = []
 
+        client_msg_id = data.get("client_message_id") or data.get("clientGeneratedId")
+        sender_name = data.get("sender_name") or data.get("sender_username") or "Friend"
+
         async with get_db_context() as db_session:
             authorized, resolved_recipient = await check_chat_room_access(
                 db_session, room_id, sender_id, session_aliases
@@ -452,12 +465,7 @@ async def send_message(sid, data):
                 if fg:
                     fg.updated_at = datetime.datetime.now(datetime.timezone.utc)
                     group_name = fg.name
-                await db_session.commit()
 
-        client_msg_id = data.get("client_message_id") or data.get("clientGeneratedId")
-        sender_name = data.get("sender_name") or data.get("sender_username") or "Friend"
-
-        async with get_db_context() as db_session:
             # 1. Idempotency check: client_message_id already stored as ChatMessage.id
             if client_msg_id and len(str(client_msg_id)) <= 64:
                 existing_stmt = select(ChatMessage).where(ChatMessage.id == str(client_msg_id))
@@ -568,26 +576,36 @@ async def send_message(sid, data):
                     pass
 
             if r_sid and r_sid != sid:
-                await sio.emit("receive_message", data, to=r_sid)
-                await sio.emit("chat_notification", payload, to=r_sid)
+                # Check if recipient is already actively joined in this chat room
+                in_room = False
+                try:
+                    in_room = room_id in sio.rooms(r_sid)
+                except Exception:
+                    in_room = False
 
-            # Trigger FCM if recipient is offline / in background
+                if not in_room:
+                    # Recipient is connected elsewhere in app (e.g. Map, Explore); deliver directly for overlay notification
+                    await sio.emit("receive_message", data, to=r_sid)
+                    await sio.emit("chat_notification", payload, to=r_sid)
+
+            # Trigger FCM asynchronously so sender ACK is never held hostage to external API
             try:
                 from app.services.parental_service import send_fcm_notification
-                await send_fcm_notification(
-                    recipient_id,
-                    f"💬 {sender_name}",
-                    message[:100],
-                    {"room_id": room_id, "sender_id": sender_id, "type": "chat"}
+                _schedule_background_task(
+                    send_fcm_notification(
+                        recipient_id,
+                        f"💬 {sender_name}",
+                        message[:100],
+                        {"room_id": room_id, "sender_id": sender_id, "type": "chat"}
+                    )
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"Error scheduling FCM notification: {e}")
 
         if other_member_ids:
-            import asyncio
             from app.services.parental_service import send_fcm_notification
             for om_id in other_member_ids:
-                asyncio.create_task(
+                _schedule_background_task(
                     send_fcm_notification(
                         om_id,
                         f"💬 {group_name}",

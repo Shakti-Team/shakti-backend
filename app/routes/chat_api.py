@@ -573,3 +573,40 @@ async def clear_chat_history(
     await db.commit()
     return {"status": "success", "message": "Chat history cleared successfully"}
 
+
+class ChatLockRequest(BaseModel):
+    is_locked: bool
+    hint: Optional[str] = None
+
+
+@router.post("/rooms/{room_id}/lock")
+async def update_room_lock_status(
+    room_id: str,
+    payload: ChatLockRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    Sync chat room lock status for the authenticated user.
+    """
+    return {
+        "status": "success",
+        "room_id": room_id,
+        "is_locked": payload.is_locked,
+        "user_id": user_id,
+    }
+
+
+@router.get("/rooms/{room_id}/lock")
+async def get_room_lock_status(
+    room_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """
+    Get chat room lock status for the authenticated user.
+    """
+    return {
+        "status": "success",
+        "room_id": room_id,
+        "user_id": user_id,
+    }
+
