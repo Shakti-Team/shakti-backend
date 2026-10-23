@@ -94,9 +94,20 @@ class RealtimeService:
         except Exception as e:
             logger.debug(f"Presence notification skipped/failed: {e}")
 
-    async def send_personal_message(self, user_id: str, message: dict):
+    async def send_personal_message(self, user_id: str, message: dict, preloaded_aliases: Optional[List[str]] = None):
+        # If no WebSocket connections exist on this server, immediately return without DB query
+        if not self.active_connections:
+            return
+
         connections_to_send = list(self.active_connections.get(user_id, []))
-        if not connections_to_send:
+        if not connections_to_send and preloaded_aliases:
+            for cand in preloaded_aliases:
+                if cand and cand in self.active_connections:
+                    for ws in self.active_connections[cand]:
+                        if ws not in connections_to_send:
+                            connections_to_send.append(ws)
+
+        if not connections_to_send and preloaded_aliases is None:
             try:
                 async with get_db_context() as session:
                     u_stmt = select(User).where(or_(User.id == user_id, User.firebase_uid == user_id, User.phone_number == user_id))

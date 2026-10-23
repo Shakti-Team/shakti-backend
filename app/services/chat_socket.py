@@ -520,8 +520,8 @@ async def send_message(sid, data):
                 existing = existing_res.scalars().first()
                 if existing:
                     iso_now = (existing.created_at.replace(tzinfo=datetime.timezone.utc).isoformat()
-                               if (existing.created_at and existing.created_at.tzinfo is None)
-                               else (existing.created_at.isoformat() if existing.created_at else datetime.datetime.now(datetime.timezone.utc).isoformat()))
+                                if (existing.created_at and existing.created_at.tzinfo is None)
+                                else (existing.created_at.isoformat() if existing.created_at else datetime.datetime.now(datetime.timezone.utc).isoformat()))
                     data["sender_id"] = existing.sender_id
                     data["message_id"] = existing.id
                     data["id"] = existing.id
@@ -554,24 +554,19 @@ async def send_message(sid, data):
                 "message_id": msg_id,
                 **data
             }
-            # Deliver via WebSocket
-            await realtime_service.send_personal_message(recipient_id, payload)
+            # Deliver via WebSocket (with preloaded aliases avoiding redundant DB session)
+            await realtime_service.send_personal_message(recipient_id, payload, preloaded_aliases=[recipient_id])
             
-            # Direct Socket.IO emit to recipient if connected
+            # Direct Socket.IO emit to recipient if connected (O(1) memory lookup with phone variant resolution)
             r_sid = connected_users.get(recipient_id)
-            if not r_sid:
-                # Check DB aliases for recipient
+            if not r_sid and connected_users and recipient_id:
                 try:
-                    async with get_db_context() as db_session:
-                        from app.models.sql_models import User
-                        ru_stmt = select(User).where(or_(User.id == recipient_id, User.firebase_uid == recipient_id, User.phone_number == recipient_id))
-                        ru_res = await db_session.execute(ru_stmt)
-                        recip_u = ru_res.scalars().first()
-                        if recip_u:
-                            for candidate in [recip_u.id, recip_u.firebase_uid, recip_u.phone_number]:
-                                if candidate and candidate in connected_users:
-                                    r_sid = connected_users[candidate]
-                                    break
+                    from app.routes.users import normalize_phone_number, legacy_phone_variants
+                    clean_p = normalize_phone_number(str(recipient_id))
+                    for var in legacy_phone_variants(clean_p):
+                        if var in connected_users:
+                            r_sid = connected_users[var]
+                            break
                 except Exception:
                     pass
 
@@ -635,6 +630,9 @@ async def message_ack(sid, data):
     if not room_id or not message_id:
         return {"status": "error", "detail": "Missing room_id or message_id"}
 
+    if ack_status not in ("delivered", "read"):
+        return {"status": "error", "detail": "Invalid status: only 'delivered' or 'read' accepted in message_ack"}
+
     session = await sio.get_session(sid)
     user_id = session.get("user_id") if session else None
     aliases = set(session.get("aliases") or []) if session else set()
@@ -686,6 +684,18 @@ async def message_ack(sid, data):
                         await db_session.commit()
             except Exception as e:
                 logger.warning(f"Error persisting message_ack read state: {e}")
+        elif ack_status == "delivered":
+            # Guard against status regression: if this message was already marked read, preserve read status
+            try:
+                stmt = select(ConversationReadState).where(
+                    ConversationReadState.room_id == room_id,
+                    ConversationReadState.user_id == str(user_id)
+                )
+                rs = (await db_session.execute(stmt)).scalars().first()
+                if rs and rs.last_read_message_id == str(message_id):
+                    ack_status = "read"
+            except Exception as e:
+                logger.debug(f"Note on delivery ack check: {e}")
 
     ack_payload = {
         "room_id": room_id,
