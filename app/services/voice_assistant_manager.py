@@ -208,9 +208,27 @@ CONVERSATION RULES (STRICT):
                     "never break character",
                 ],
             ),
+            # 4. Voice / Assistant Mode
+            "assistant": VoiceAssistantProfile(
+                mode="assistant",
+                prompt_template="""
+You are Shakti, powered by Gemini, an intelligent safety companion.
+Engage in natural conversation, remember previous context, and use natural spoken language.
+Provide short, conversational replies.
+""",
+                conversation_style="natural spoken language, short, conversational replies",
+                ui_mode="assistant",
+                memory_mode="session",
+                response_rules=[
+                    "natural conversation",
+                    "short, conversational replies",
+                ],
+            ),
         }
 
     def get_profile(self, mode: str) -> VoiceAssistantProfile:
+        if mode == "assistant":
+            return self.profiles["assistant"]
         if mode in ["chatbot", "chat"]:
             return self.profiles["chatbot"]
         if mode in ["voice_assistant", "voice"]:
@@ -234,7 +252,13 @@ CONVERSATION RULES (STRICT):
     ) -> str:
         profile = self.get_profile(mode)
         persona_key = (persona or "mother").lower()
-        persona_config = PERSONA_PROFILES.get(persona_key, PERSONA_PROFILES["mother"])
+        if persona and persona_key not in PERSONA_PROFILES:
+            role_desc = persona
+            tone_desc = persona
+        else:
+            persona_config = PERSONA_PROFILES.get(persona_key, PERSONA_PROFILES["mother"])
+            role_desc = persona_config.role_name
+            tone_desc = persona_config.tone
 
         gender_guidance = (
             f"User Gender: MALE (Nickname: {user_nickname})."
@@ -248,12 +272,12 @@ CONVERSATION RULES (STRICT):
                 f"{t.get('role', 'user')}: {t.get('content', '')}" for t in recent_turns[-6:]
             )
 
-        context_text = f"\nLIVE SYSTEM CONTEXT: {session_context}" if session_context and session_context.strip() else ""
+        context_text = f"\nSession context: {session_context}\nLIVE SYSTEM CONTEXT: {session_context}" if session_context and session_context.strip() else ""
 
         if mode in ["fake_call", "call"]:
             return (
                 f"{profile.prompt_template}\n\n"
-                f"PERSONA: {persona_config.role_name} ({persona_config.tone})\n"
+                f"PERSONA: {role_desc} ({tone_desc})\n"
                 f"{gender_guidance}\n"
                 f"{turns_text}\n"
                 f"{context_text}\n\n"
@@ -272,7 +296,7 @@ CONVERSATION RULES (STRICT):
 
         return (
             f"{profile.prompt_template}\n\n"
-            f"Persona: {persona_config.role_name}\n"
+            f"Persona: {role_desc}\n"
             f"{gender_guidance}\n"
             f"{turns_text}\n"
             f"{context_text}\n\n"

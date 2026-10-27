@@ -1101,25 +1101,52 @@ class LocationService:
             # Check authorization
             if target_user_id != requester_id:
                 is_authorized = False
+                # 1. Requester is Guardian, Target is Child (Child NEVER authorized to see Guardian history)
                 g_stmt = select(Guardian).where(
-                    or_(
-                        and_(Guardian.child_id == target_user_id, Guardian.guardian_id == requester_id),
-                        and_(Guardian.child_id == requester_id, Guardian.guardian_id == target_user_id),
-                    )
+                    and_(Guardian.child_id == target_user_id, Guardian.guardian_id == requester_id)
                 )
                 g_res = await session.execute(g_stmt)
                 if g_res.scalars().first():
                     is_authorized = True
                 else:
+                    # 2. Peer connection: ONLY authorized if target has actively granted sharing to requester
+                    t_stmt = select(User).where(or_(User.id == target_user_id, User.firebase_uid == target_user_id))
+                    target_user = (await session.execute(t_stmt)).scalars().first()
+                    target_aliases = {target_user_id}
+                    if target_user:
+                        if target_user.id: target_aliases.add(str(target_user.id))
+                        if target_user.firebase_uid: target_aliases.add(str(target_user.firebase_uid))
+
+                    r_stmt = select(User).where(or_(User.id == requester_id, User.firebase_uid == requester_id))
+                    req_user = (await session.execute(r_stmt)).scalars().first()
+                    req_aliases = {requester_id}
+                    if req_user:
+                        if req_user.id: req_aliases.add(str(req_user.id))
+                        if req_user.firebase_uid: req_aliases.add(str(req_user.firebase_uid))
+                        if req_user.phone_number: req_aliases.add(str(req_user.phone_number))
+
+                    # Must have an active mutual Connection
                     c_stmt = select(Connection).where(
                         or_(
-                            and_(Connection.user_id_1 == target_user_id, Connection.user_id_2 == requester_id),
-                            and_(Connection.user_id_1 == requester_id, Connection.user_id_2 == target_user_id),
+                            and_(Connection.user_id_1.in_(list(target_aliases)), Connection.user_id_2.in_(list(req_aliases))),
+                            and_(Connection.user_id_1.in_(list(req_aliases)), Connection.user_id_2.in_(list(target_aliases))),
                         )
                     )
-                    c_res = await session.execute(c_stmt)
-                    if c_res.scalars().first():
-                        is_authorized = True
+                    has_conn = (await session.execute(c_stmt)).scalars().first() is not None
+
+                    if has_conn:
+                        # Must have enabled LocationPermission where shared_with contains requester
+                        p_stmt = select(LocationPermission).where(
+                            and_(
+                                LocationPermission.owner_id.in_(list(target_aliases)),
+                                LocationPermission.enabled == True
+                            )
+                        )
+                        perm = (await session.execute(p_stmt)).scalars().first()
+                        if perm and perm.shared_with:
+                            shared_list = list(perm.shared_with)
+                            if any(alias in shared_list for alias in req_aliases):
+                                is_authorized = True
 
                 if not is_authorized:
                     raise ValueError("Unauthorized to view location history")

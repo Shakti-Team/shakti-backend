@@ -412,9 +412,13 @@ async def get_community_media_file(file_name: str):
     Serves community images reliably on Google Cloud Run & mobile client.
     Checks local container cache first, then fetches directly from Cloudflare R2 persistent storage.
     """
+    clean_name = os.path.basename(file_name)
+    if not clean_name or clean_name != file_name or ".." in file_name or "/" in file_name or "\\" in file_name:
+        raise HTTPException(status_code=400, detail="Invalid media file name")
+
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    local_path = os.path.join(parent_dir, "uploads", "community", file_name)
-    tmp_path = os.path.join("/tmp", "community", file_name)
+    local_path = os.path.join(parent_dir, "uploads", "community", clean_name)
+    tmp_path = os.path.join("/tmp", "community", clean_name)
 
     if os.path.exists(local_path):
         return FileResponse(local_path)
@@ -422,8 +426,8 @@ async def get_community_media_file(file_name: str):
         return FileResponse(tmp_path)
 
     # Also check avatars local folder if applicable
-    avatar_local_path = os.path.join(parent_dir, "uploads", "avatars", file_name)
-    avatar_tmp_path = os.path.join("/tmp", "avatars", file_name)
+    avatar_local_path = os.path.join(parent_dir, "uploads", "avatars", clean_name)
+    avatar_tmp_path = os.path.join("/tmp", "avatars", clean_name)
     if os.path.exists(avatar_local_path):
         return FileResponse(avatar_local_path)
     if os.path.exists(avatar_tmp_path):

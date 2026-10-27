@@ -34,6 +34,13 @@ class VoiceCallManager:
         self.sessions = {}
     
     async def create_session(self, user_id: str, websocket: WebSocket) -> str:
+        # Enforce max 3 concurrent active sessions per user
+        user_sessions = [s_id for s_id, s in self.sessions.items() if s.get("user_id") == user_id]
+        if len(user_sessions) >= 3:
+            oldest_s_id = user_sessions[0]
+            logger.info(f"Closing stale voice session {oldest_s_id} for user {user_id}")
+            await self.end_session(oldest_s_id, reason="superseded_by_new_session")
+
         session_id = str(uuid.uuid4())
         self.sessions[session_id] = {
             "user_id": user_id,
@@ -81,7 +88,8 @@ class VoiceCallManager:
         except Exception as e:
             logger.error(f"Failed to save voice call session: {e}")
         
-        del self.sessions[session_id]
+        if session_id in self.sessions:
+            del self.sessions[session_id]
         if session_id in active_connections:
             del active_connections[session_id]
     
@@ -111,11 +119,69 @@ class VoiceCallManager:
 
 call_manager = VoiceCallManager()
 
+
+async def _authenticate_voice_stream_ws(websocket: WebSocket) -> Optional[str]:
+    """
+    Cryptographically verifies Firebase ID token from query parameter or authorization header.
+    Never trusts client-supplied user_id without verified authentication.
+    """
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            token = auth_header.split(" ")[1].strip()
+
+    verified_uid = None
+    if token:
+        try:
+            import firebase_admin
+            from firebase_admin import auth as fb_auth
+            if firebase_admin._apps:
+                decoded = fb_auth.verify_id_token(token)
+                verified_uid = decoded.get("uid") or decoded.get("user_id")
+            elif settings.ALLOW_INSECURE_DEV_AUTH:
+                verified_uid = token
+        except Exception as e:
+            logger.warning(f"Voice stream auth token validation failed: {e}")
+
+    if not verified_uid and settings.ALLOW_INSECURE_DEV_AUTH:
+        dev_uid = websocket.query_params.get("user_id") or "dev_user"
+        logger.warning(f"ALLOW_INSECURE_DEV_AUTH active: permitting unverified voice stream for {dev_uid}")
+        return dev_uid
+
+    return verified_uid
+
+
 @router.websocket("/stream")
-async def voice_stream_websocket(websocket: WebSocket, user_id: str = Query(default="anonymous")):
+async def voice_stream_websocket(websocket: WebSocket):
+    """
+    Real-time bidirectional voice assistant WebSocket endpoint.
+    Requires token-authenticated identity, rate-limits connection attempts,
+    and cleans up session state unconditionally on disconnection.
+    """
+    verified_uid = await _authenticate_voice_stream_ws(websocket)
+    if not verified_uid:
+        logger.warning("Rejecting unauthenticated voice stream WebSocket connection.")
+        try:
+            await websocket.close(code=1008)
+        except Exception:
+            pass
+        return
+
+    try:
+        from app.services.rate_limiter import rate_limit_voice_connection, RateLimitExceeded
+        await rate_limit_voice_connection(verified_uid)
+    except RateLimitExceeded:
+        logger.warning(f"Voice stream connection rate limit exceeded for user {verified_uid}")
+        try:
+            await websocket.close(code=1008)
+        except Exception:
+            pass
+        return
+
     await websocket.accept()
-    session_id = await call_manager.create_session(user_id, websocket)
-    logger.info(f"Voice stream connected: session {session_id} for user {user_id}")
+    session_id = await call_manager.create_session(verified_uid, websocket)
+    logger.info(f"Voice stream connected: session {session_id} for user {verified_uid}")
     
     try:
         await websocket.send_json({
@@ -144,10 +210,10 @@ async def voice_stream_websocket(websocket: WebSocket, user_id: str = Query(defa
                 break
     except WebSocketDisconnect:
         logger.info(f"Voice stream disconnected: {session_id}")
-        await call_manager.end_session(session_id, reason="client_disconnected")
     except Exception as e:
-        logger.error(f"Error in voice stream: {e}")
-        await call_manager.end_session(session_id, reason="error")
+        logger.error(f"Error in voice stream {session_id}: {e}")
+    finally:
+        await call_manager.end_session(session_id, reason="stream_closed")
 
 async def process_audio_chunk(session_id: str, audio_bytes: bytes, websocket: WebSocket):
     try:

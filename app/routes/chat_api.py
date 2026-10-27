@@ -368,6 +368,21 @@ async def get_chat_history(
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
+    # Verify participant authorization to prevent IDOR / unauthorized history snooping
+    u_stmt = select(User).where(or_(User.id == user_id, User.firebase_uid == user_id))
+    caller = (await db.execute(u_stmt)).scalars().first()
+    caller_aliases = {user_id}
+    if caller:
+        if caller.id: caller_aliases.add(str(caller.id))
+        if caller.firebase_uid: caller_aliases.add(str(caller.firebase_uid))
+        if caller.phone_number: caller_aliases.add(str(caller.phone_number))
+
+    authorized, _ = await check_chat_room_access(db, room_id, user_id, caller_aliases)
+    if not authorized:
+        from app.config import settings
+        if not settings.ALLOW_INSECURE_DEV_AUTH:
+            raise HTTPException(status_code=403, detail="Unauthorized: Not a participant in this conversation")
+
     stmt = select(ChatMessage).where(ChatMessage.room_id == room_id)
     if before:
         b_stmt = select(ChatMessage).where(ChatMessage.id == before)

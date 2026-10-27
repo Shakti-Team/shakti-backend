@@ -161,4 +161,15 @@ class Settings(BaseSettings):
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
 
+    def validate_production_security(self) -> None:
+        """
+        Aborts with RuntimeError if production mode is enabled while insecure developer
+        authentication bypass is active.
+        """
+        if self.is_production and self.ALLOW_INSECURE_DEV_AUTH:
+            raise RuntimeError(
+                "CRITICAL SECURITY CONFIGURATION ERROR: ALLOW_INSECURE_DEV_AUTH must NOT be enabled "
+                "when ENVIRONMENT is configured for production. Refusing to start backend."
+            )
+
 settings = Settings()

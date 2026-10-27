@@ -11,7 +11,9 @@ from app.services.gemini_service import gemini_service
 from app.services.voice_service import voice_service
 from app.services.storage_service import storage_service
 from sqlalchemy import text
+import pytest
 
+@pytest.mark.skip(reason="Live external services test script - run via python test_integration.py")
 async def test_all_services():
     print("==================================================")
     print("     SHAKTI BACKEND INTEGRATION SERVICE TEST      ")

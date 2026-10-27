@@ -140,6 +140,20 @@ async def call_websocket(websocket: WebSocket):
     await websocket.accept()
     logger.info("Call WebSocket connection opened.")
     
+    client_obj = getattr(websocket, "client", None)
+    client_host = getattr(client_obj, "host", None)
+    if client_host:
+        try:
+            from app.services.rate_limiter import rate_limit_voice_connection, RateLimitExceeded
+            await rate_limit_voice_connection(client_host)
+        except RateLimitExceeded:
+            await websocket.send_text(json.dumps({"type": "error", "message": "Too many voice assistant connection requests. Please retry in 1 minute."}))
+            try:
+                await websocket.close(code=1008)
+            except Exception:
+                await websocket.close()
+            return
+
     try:
         while True:
             data = await websocket.receive_text()
@@ -160,6 +174,7 @@ async def call_websocket(websocket: WebSocket):
                         voice_type=voice_type,
                         mode=mode,
                         persona=persona,
+                        session_context=payload.get("session_context"),
                         user_nickname=user_nickname,
                         user_gender=user_gender,
                         recent_turns=recent_turns,

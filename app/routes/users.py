@@ -259,6 +259,7 @@ async def get_current_user(
             except Exception:
                 await db.rollback()
 
+    header_uid = None
     # 4. In dev mode with ALLOW_INSECURE_DEV_AUTH, fallback lookup by header_user_id
     if not user and settings.ALLOW_INSECURE_DEV_AUTH:
         header_uid = claims.get("header_user_id")
@@ -983,15 +984,19 @@ async def get_avatar_media(file_name: str):
     """
     Serves avatar images with Cloudflare R2 persistence fallback and caching headers.
     """
+    clean_name = os.path.basename(file_name)
+    if not clean_name or clean_name != file_name or ".." in file_name or "/" in file_name or "\\" in file_name:
+        raise HTTPException(status_code=400, detail="Invalid media file name")
+
     headers = {
         "Cache-Control": "public, max-age=604800, immutable",
         "Access-Control-Allow-Origin": "*",
     }
     parent_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    local_path = os.path.join(parent_dir, "uploads", "avatars", file_name)
+    local_path = os.path.join(parent_dir, "uploads", "avatars", clean_name)
     tmp_dir = os.path.join(tempfile.gettempdir(), "shakti_avatars")
     os.makedirs(tmp_dir, exist_ok=True)
-    tmp_path = os.path.join(tmp_dir, file_name)
+    tmp_path = os.path.join(tmp_dir, clean_name)
 
     if os.path.exists(local_path):
         return FileResponse(local_path, media_type="image/webp", headers=headers)

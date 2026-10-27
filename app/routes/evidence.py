@@ -147,7 +147,7 @@ async def upload_evidence_file(
         user_id=current_user_id,
         file_url=r2_key,
         file_type=file_type,
-        file_name=file.filename or safe_filename,
+        file_name=file.filename or f"evidence_{uuid.uuid4().hex[:8]}",
         file_size=total,
         incident_type=incident_id,
         location={"latitude": latitude, "longitude": longitude, "accuracy_meters": accuracy} if latitude is not None and longitude is not None else {},

@@ -7,11 +7,14 @@ from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 
+import logging
 from app.database import get_db
 from app.models.sql_models import ChatMessage
 from app.models.chat import ChatMessageCreate, ChatMessageDTO, ChatSessionResponse, ChatSessionCreate
 from app.services.gemini_service import gemini_service
+from app.services.rate_limiter import rate_limit_chatbot
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chatbot", tags=["Chatbot"])
 
 @router.post("/sessions", response_model=ChatSessionResponse)
@@ -25,6 +28,8 @@ async def create_or_get_session(session_data: ChatSessionCreate, db: AsyncSessio
 
 @router.post("/chat")
 async def chat_with_assistant(chat_data: ChatMessageCreate, db: AsyncSession = Depends(get_db)):
+    if chat_data.user_id:
+        await rate_limit_chatbot(chat_data.user_id)
     history = []
     try:
         # Fetch recent history safely

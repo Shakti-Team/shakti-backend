@@ -23,6 +23,8 @@ from app.models.sql_models import (
 )
 from app.services.realtime_service import realtime_service
 from app.services.chat_socket import sio, connected_users
+from app.routes.users import get_current_user_id
+from app.services.rate_limiter import rate_limit_sos
 
 logger = logging.getLogger(__name__)
 
@@ -265,15 +267,38 @@ async def get_notifications(
 async def trigger_sos_alert(
     payload: SosAlertRequest,
     db: AsyncSession = Depends(get_db),
+    current_user_id: str = Depends(get_current_user_id),
 ):
     """
     Trigger emergency SOS alert:
-    1. Finds ONLY authorized linked friends, parents, and emergency contacts.
-    2. Batch inserts emergency Notifications & ChatMessages.
-    3. Concurrently emits WebSocket & Socket.IO events for instant latency (< 50ms).
-    4. Concurrently sends non-blocking FCM push notifications.
+    1. Authenticates caller and verifies payload.user_id matches authenticated token identity.
+    2. Applies sliding-window rate limit (5 SOS requests / 60s) to prevent flood abuse.
+    3. Finds ONLY authorized linked friends, parents, and emergency contacts.
+    4. Batch inserts emergency Notifications & ChatMessages.
+    5. Concurrently emits WebSocket & Socket.IO events for instant latency (< 50ms).
+    6. Concurrently sends non-blocking FCM push notifications.
     """
-    user_id = payload.user_id
+    # Enforce verified caller identity
+    requested_id = payload.user_id
+    u_stmt = select(User).where(or_(User.id == current_user_id, User.firebase_uid == current_user_id))
+    caller = (await db.execute(u_stmt)).scalars().first()
+    caller_aliases = {current_user_id}
+    if caller:
+        if caller.id: caller_aliases.add(str(caller.id))
+        if caller.firebase_uid: caller_aliases.add(str(caller.firebase_uid))
+        if caller.phone_number: caller_aliases.add(str(caller.phone_number))
+
+    if requested_id and requested_id not in caller_aliases:
+        from app.config import settings
+        if not settings.ALLOW_INSECURE_DEV_AUTH:
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Cannot trigger SOS alert on behalf of another user"
+            )
+
+    user_id = requested_id or current_user_id
+    await rate_limit_sos(user_id)
+
     user_res = await db.execute(select(User).where(or_(User.firebase_uid == user_id, User.id == user_id)))
     user_doc = user_res.scalars().first()
     sender_name = payload.sender_name or (user_doc.name if user_doc and user_doc.name else "Your contact")

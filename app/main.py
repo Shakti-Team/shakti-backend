@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Enforce security validation before accepting any connections
+    settings.validate_production_security()
+
     # Startup
     logger.info("Starting up Shakti Safety Backend (PostgreSQL + Redis)...")
     bg_tasks = []

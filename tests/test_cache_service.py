@@ -65,6 +65,9 @@ def test_cache_serialization():
     assert now.isoformat() in serialized
 
 
+import pytest
+
+@pytest.mark.anyio
 async def test_cache_service_graceful_degradation_when_offline():
     """
     Ensures CacheService never crashes when Redis client is None or offline.
