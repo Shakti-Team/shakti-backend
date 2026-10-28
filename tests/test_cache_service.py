@@ -41,6 +41,9 @@ def test_cache_keys_normalization():
     pattern_city = CacheKeys.community_feed_pattern("Nanded")
     assert pattern_city == "shakti:community:feed:nanded:*"
 
+    key_user = CacheKeys.user_profile("user_abc123")
+    assert key_user == "shakti:user:profile:user_abc123"
+
 
 def test_cache_serialization():
     """Verify JSON encoder handles datetime, UUID, and Pydantic models."""

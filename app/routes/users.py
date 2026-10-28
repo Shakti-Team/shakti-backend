@@ -27,6 +27,7 @@ from app.services.otp_service import otp_service
 from app.services.phone_service import legacy_phone_variants, normalize_phone_number
 
 from app.database import get_db
+from app.cache import cache_service, CacheKeys
 from app.models.sql_models import (
     User,
     City,
@@ -245,9 +246,10 @@ async def get_current_user(
                 await db.rollback()
 
     # 3. Tertiary lookup by verified email in token claims
-    email = claims.get("email")
+    email = claims.get("email") or x_email
     if not user and email:
-        e_stmt = select(User).where(and_(User.email != None, User.email.ilike(email)))
+        clean_email = email.strip().lower()
+        e_stmt = select(User).where(and_(User.email != None, func.lower(User.email) == clean_email))
         e_res = await db.execute(e_stmt)
         user = e_res.scalars().first()
         if user and uid:
@@ -256,6 +258,8 @@ async def get_current_user(
                 user.last_login_at = now
                 await db.commit()
                 await db.refresh(user)
+                await cache_service.delete(CacheKeys.user_profile(user.id))
+                await cache_service.delete(CacheKeys.user_profile(uid))
             except Exception:
                 await db.rollback()
 
@@ -400,10 +404,18 @@ async def get_my_profile(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Returns the authoritative Shakti profile from PostgreSQL.
+    Returns the authoritative Shakti profile from PostgreSQL (cached in Redis).
     Flutter uses this to decide whether to skip onboarding or show setup.
     """
-    return user.to_dict()
+    canonical_id = user.id or user.firebase_uid
+    cache_key = CacheKeys.user_profile(canonical_id)
+    cached = await cache_service.get(cache_key)
+    if cached is not None:
+        return cached
+
+    profile = user.to_dict()
+    await cache_service.set(cache_key, profile, ttl=300)
+    return profile
 
 
 # ── 2. First-Time Profile Completion ──
@@ -491,6 +503,14 @@ async def complete_profile(
     user.is_profile_complete = True
     user.profile_completed_at = datetime.utcnow()
     await db.commit()
+
+    # Invalidate cached profile so subsequent /me calls return completed profile immediately
+    try:
+        await cache_service.delete(CacheKeys.user_profile(user.id))
+        if user.firebase_uid:
+            await cache_service.delete(CacheKeys.user_profile(user.firebase_uid))
+    except Exception:
+        pass
 
     return {
         "status": "success",
@@ -884,6 +904,12 @@ async def update_my_profile(
         user.profile_picture_url = req.profile_picture_url
 
     await db.commit()
+    try:
+        await cache_service.delete(CacheKeys.user_profile(user.id))
+        if user.firebase_uid:
+            await cache_service.delete(CacheKeys.user_profile(user.firebase_uid))
+    except Exception:
+        pass
     return {
         "status": "success",
         "message": "Profile updated successfully",
@@ -965,6 +991,9 @@ async def upload_profile_photo(
     try:
         user.profile_picture_url = media_url
         await db.commit()
+        await cache_service.delete(CacheKeys.user_profile(user.id))
+        if user.firebase_uid:
+            await cache_service.delete(CacheKeys.user_profile(user.firebase_uid))
     except Exception as e:
         logger.debug(f"Non-blocking user photo sync error: {e}")
 

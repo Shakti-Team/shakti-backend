@@ -96,3 +96,8 @@ class CacheKeys:
         """Cache key for active user online / heartbeat presence."""
         return f"{cls.PREFIX}:presence:{cls._normalize(user_id)}"
 
+    @classmethod
+    def user_profile(cls, user_id: str) -> str:
+        """Cache key for authoritatively storing serialized user profile."""
+        return f"{cls.PREFIX}:user:profile:{cls._normalize(user_id)}"
+
