@@ -409,24 +409,37 @@ class ChatMessage(Base):
     content = Column(Text, nullable=False)
     message_type = Column(String(32), default="text")
     media_url = Column(Text, nullable=True)
+    status = Column(String(32), default="sent", index=True)
+    client_message_id = Column(String(64), index=True, nullable=True)
+    delivered_at = Column(DateTime, nullable=True)
+    read_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (
         Index("ix_chat_messages_room_created_desc", "room_id", "created_at"),
+        Index("ix_chat_messages_room_status", "room_id", "status"),
+        Index("ix_chat_messages_client_msg_id", "client_message_id"),
     )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "_id": self.id,
             "id": self.id,
+            "message_id": self.id,
+            "client_message_id": self.client_message_id or self.id,
             "room_id": self.room_id,
             "sender_id": self.sender_id,
             "recipient_id": self.recipient_id,
             "content": self.content,
             "message_type": self.message_type,
             "media_url": self.media_url,
+            "status": self.status or "sent",
+            "delivered_at": self.delivered_at.isoformat() if self.delivered_at else None,
+            "read_at": self.read_at.isoformat() if self.read_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
+            "timestamp": self.created_at.isoformat() if self.created_at else None,
         }
+
 
 class NotificationPreference(Base):
     __tablename__ = "notification_preferences"

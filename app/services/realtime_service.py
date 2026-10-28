@@ -17,9 +17,39 @@ class RealtimeService:
         self.active_connections: Dict[str, List[WebSocket]] = {}
 
     def is_user_online(self, user_id: str) -> bool:
+        """
+        Synchronous presence check checking:
+        1. Raw WebSockets in this process
+        2. Local Socket.IO sessions
+        3. Local memory presence cache
+        """
         if not user_id:
             return False
-        return user_id in self.active_connections and len(self.active_connections[user_id]) > 0
+        if user_id in self.active_connections and len(self.active_connections[user_id]) > 0:
+            return True
+        try:
+            from app.services.chat_socket import connected_users
+            if user_id in connected_users:
+                return True
+        except Exception:
+            pass
+        try:
+            from app.cache.redis_client import is_user_online_local_sync
+            return is_user_online_local_sync(user_id)
+        except Exception:
+            return False
+
+    async def is_user_online_async(self, user_id: str) -> bool:
+        """Asynchronous presence check checking local memory first, then distributed Redis."""
+        if not user_id:
+            return False
+        if self.is_user_online(user_id):
+            return True
+        try:
+            from app.cache.redis_client import is_user_online_distributed
+            return await is_user_online_distributed(user_id)
+        except Exception:
+            return False
 
     async def connect(self, user_id: str, websocket: WebSocket):
         await websocket.accept()
@@ -48,7 +78,13 @@ class RealtimeService:
 
         logger.info(f"User {user_id} connected via WebSocket (registered aliases: {aliases}). Active sessions: {len(self.active_connections[user_id])}")
 
-        # Broadcast online presence to authorized connections
+        # Broadcast online presence to authorized connections and distributed Redis
+        try:
+            from app.cache.redis_client import set_user_online
+            asyncio.create_task(set_user_online(canonical_uid, list(aliases), ttl_seconds=180))
+        except Exception as e:
+            logger.debug(f"WS presence registration warning: {e}")
+
         asyncio.create_task(self._notify_presence_change(canonical_uid, is_online=True))
 
     def disconnect(self, user_id: str, websocket: WebSocket):
@@ -66,10 +102,16 @@ class RealtimeService:
                 await asyncio.sleep(4)
                 if not self.is_user_online(user_id):
                     logger.info(f"User {user_id} completely disconnected from WebSocket.")
+                    try:
+                        from app.cache.redis_client import set_user_offline
+                        await set_user_offline(user_id)
+                    except Exception as e:
+                        logger.debug(f"WS presence unregistration warning: {e}")
                     from app.services.location_service import location_service
                     await location_service.mark_user_offline(user_id)
                     await self._notify_presence_change(user_id, is_online=False)
             asyncio.create_task(_delayed_disconnect())
+
 
     async def _notify_presence_change(self, user_id: str, is_online: bool):
         try:

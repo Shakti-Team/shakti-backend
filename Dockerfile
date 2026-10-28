@@ -20,4 +20,5 @@ COPY . .
 EXPOSE 8080 8000
 
 # Run the FastAPI app using Uvicorn (uses Cloud Run's dynamic PORT env var, defaults to 8080)
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
+# Automatically selects uvloop and httptools on Linux/Cloud Run
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080} --loop auto --http auto"]

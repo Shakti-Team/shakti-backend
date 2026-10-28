@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from app.database import get_db_context
 from sqlalchemy import select, or_, and_, desc
 from app.models.sql_models import (
+    User,
     ChatMessage,
     Notification,
     ConversationReadState,
@@ -36,10 +37,30 @@ def _schedule_background_task(coro):
     task.add_done_callback(_background_tasks.discard)
     return task
 
-# Create Async Socket.IO Server
-sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
+# Phase C: Initialize Socket.IO AsyncServer with distributed AsyncRedisManager support
+def _init_socket_server() -> socketio.AsyncServer:
+    mgr = None
+    redis_url = (settings.REDIS_URL or "").strip()
+    if settings.REDIS_ENABLED and redis_url and (redis_url.startswith("redis://") or redis_url.startswith("rediss://")):
+        try:
+            logger.info(f"⚡ [Socket.IO] Initializing AsyncRedisManager for cross-instance scaling at {redis_url.split('@')[-1]}")
+            mgr = socketio.AsyncRedisManager(redis_url)
+        except Exception as e:
+            logger.warning(f"⚠️ [Socket.IO] Failed to initialize AsyncRedisManager ({e}); operating in single-process mode.")
+            mgr = None
 
-# Connected users mapping: user_id -> sid
+    return socketio.AsyncServer(
+        async_mode="asgi",
+        cors_allowed_origins="*",
+        client_manager=mgr,
+        ping_timeout=25,
+        ping_interval=10,
+        max_http_buffer_size=1024 * 1024,
+    )
+
+sio = _init_socket_server()
+
+# Connected users mapping: user_id -> sid (process-local fast lookup)
 connected_users: Dict[str, str] = {}
 
 @sio.event
@@ -124,6 +145,9 @@ async def connect(sid, environ, auth):
                         aliases.add(str(db_user.firebase_uid))
                     if db_user.phone_number:
                         aliases.add(str(db_user.phone_number))
+                    if db_user.username:
+                        aliases.add(str(db_user.username))
+                        aliases.add(f"@{db_user.username.lstrip('@')}")
     except socketio.exceptions.ConnectionRefusedError:
         raise
     except Exception as e:
@@ -131,9 +155,21 @@ async def connect(sid, environ, auth):
 
     for a in aliases:
         connected_users[a] = sid
+        # Enter personal distributed room for multi-device / multi-instance routing
+        try:
+            await sio.enter_room(sid, f"user_{a}")
+        except Exception as room_err:
+            logger.debug(f"Room entry note for {a}: {room_err}")
 
     await sio.save_session(sid, {"user_id": canonical_uid, "aliases": list(aliases)})
     logger.info(f"User {canonical_uid} connected with sid {sid} (registered aliases: {aliases})")
+
+    # Distributed presence lease registration
+    try:
+        from app.cache.redis_client import set_user_online
+        await set_user_online(canonical_uid, list(aliases), sid=sid)
+    except Exception as pres_err:
+        logger.debug(f"Presence registration note: {pres_err}")
 
 
 @sio.event
@@ -141,10 +177,17 @@ async def disconnect(sid):
     logger.info(f"Socket disconnected: {sid}")
     session = await sio.get_session(sid)
     if session:
-        aliases = session.get("aliases") or [session.get("user_id")]
+        user_id = session.get("user_id")
+        aliases = session.get("aliases") or [user_id]
         for a in aliases:
             if a and connected_users.get(a) == sid:
                 del connected_users[a]
+        try:
+            from app.cache.redis_client import set_user_offline
+            await set_user_offline(user_id, aliases, sid=sid)
+        except Exception as pres_err:
+            logger.debug(f"Presence cleanup note: {pres_err}")
+
 
 @sio.event
 async def join_child_tracking(sid, data):
@@ -317,6 +360,28 @@ async def check_chat_room_access(
         if (await db_session.execute(conn_stmt)).scalars().first():
             return True, other_user_id
 
+        # Fallback alias resolution for other_user_id if direct ID format differs
+        try:
+            other_stmt = select(User).where(or_(User.id == other_user_id, User.firebase_uid == other_user_id, User.username == other_user_id))
+            other_u = (await db_session.execute(other_stmt)).scalars().first()
+            other_aliases = {other_user_id}
+            if other_u:
+                if other_u.id: other_aliases.add(str(other_u.id))
+                if other_u.firebase_uid: other_aliases.add(str(other_u.firebase_uid))
+                if other_u.username: other_aliases.add(str(other_u.username))
+
+            if len(other_aliases) > 1:
+                conn_stmt2 = select(Connection).where(
+                    or_(
+                        and_(Connection.user_id_1.in_(list(all_aliases)), Connection.user_id_2.in_(list(other_aliases))),
+                        and_(Connection.user_id_2.in_(list(all_aliases)), Connection.user_id_1.in_(list(other_aliases))),
+                    )
+                )
+                if (await db_session.execute(conn_stmt2)).scalars().first():
+                    return True, other_user_id
+        except Exception:
+            pass
+
         # 2. Check Guardian relationship
         g_stmt = select(Guardian).where(
             or_(
@@ -435,6 +500,15 @@ async def send_message(sid, data):
 
     sender_id = str(session_uid) if session_uid else (client_sender or "")
 
+    # Phase C: Payload size protection (max 64KB)
+    if message and len(str(message).encode("utf-8")) > 65536:
+        return {"status": "error", "detail": "Message content exceeds maximum allowed length of 64KB"}
+
+    # Phase C: Per-user distributed rate limiting (max 25 messages per 10 seconds)
+    from app.cache.redis_client import check_chat_rate_limit
+    if not await check_chat_rate_limit(sender_id, limit=25, window_seconds=10):
+        return {"status": "error", "detail": "Rate limit exceeded. Please wait a few seconds before sending."}
+
     if room_id and message and sender_id:
         group_name = "Circle"
         group_id = None
@@ -490,7 +564,9 @@ async def send_message(sid, data):
                 recipient_id=recipient_id,
                 content=message,
                 message_type=data.get("message_type", "text"),
-                media_url=data.get("media_url")
+                media_url=data.get("media_url"),
+                status="sent",
+                client_message_id=str(client_msg_id) if (client_msg_id and len(str(client_msg_id)) <= 64) else None,
             )
             db_session.add(msg_obj)
             
@@ -557,7 +633,10 @@ async def send_message(sid, data):
             # Deliver via WebSocket (with preloaded aliases avoiding redundant DB session)
             await realtime_service.send_personal_message(recipient_id, payload, preloaded_aliases=[recipient_id])
             
-            # Direct Socket.IO emit to recipient if connected (O(1) memory lookup with phone variant resolution)
+            # Phase C: Distributed personal room broadcast across all instances and devices
+            await sio.emit("chat_notification", payload, room=f"user_{recipient_id}", skip_sid=sid)
+
+            # Direct Socket.IO emit to recipient if locally connected
             r_sid = connected_users.get(recipient_id)
             if not r_sid and connected_users and recipient_id:
                 try:
@@ -581,7 +660,6 @@ async def send_message(sid, data):
                 if not in_room:
                     # Recipient is connected elsewhere in app (e.g. Map, Explore); deliver directly for overlay notification
                     await sio.emit("receive_message", data, to=r_sid)
-                    await sio.emit("chat_notification", payload, to=r_sid)
 
             # Trigger FCM asynchronously so sender ACK is never held hostage to external API
             try:
@@ -599,7 +677,19 @@ async def send_message(sid, data):
 
         if other_member_ids:
             from app.services.parental_service import send_fcm_notification
+            group_payload = {
+                "type": "chat_notification",
+                "room_id": room_id,
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "group_name": group_name,
+                "message": message,
+                "message_id": msg_id,
+                **data
+            }
             for om_id in other_member_ids:
+                # Phase C: Distributed personal room emit to group members
+                await sio.emit("chat_notification", group_payload, room=f"user_{om_id}", skip_sid=sid)
                 _schedule_background_task(
                     send_fcm_notification(
                         om_id,
@@ -610,6 +700,7 @@ async def send_message(sid, data):
                 )
 
         return {"status": "success", "message": data}
+
     return {"status": "error", "detail": "Missing fields"}
 
 
@@ -696,6 +787,33 @@ async def message_ack(sid, data):
                     ack_status = "read"
             except Exception as e:
                 logger.debug(f"Note on delivery ack check: {e}")
+
+        # Phase D & E: Durable PostgreSQL ChatMessage status update (monotonic: sent -> delivered -> read)
+        try:
+            msg_stmt = select(ChatMessage).where(
+                or_(ChatMessage.id == str(message_id), ChatMessage.client_message_id == str(message_id))
+            )
+            msg_res = await db_session.execute(msg_stmt)
+            target_msg = msg_res.scalars().first()
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            if target_msg:
+                if ack_status == "read":
+                    target_msg.status = "read"
+                    if not target_msg.read_at:
+                        target_msg.read_at = now_utc
+                    if not target_msg.delivered_at:
+                        target_msg.delivered_at = now_utc
+                elif ack_status == "delivered":
+                    if target_msg.status != "read":
+                        target_msg.status = "delivered"
+                        if not target_msg.delivered_at:
+                            target_msg.delivered_at = now_utc
+                    else:
+                        ack_status = "read"
+                await db_session.commit()
+        except (StopIteration, Exception) as e:
+            logger.debug(f"ChatMessage durable status update note: {e}")
+
 
     ack_payload = {
         "room_id": room_id,

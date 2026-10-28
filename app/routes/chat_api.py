@@ -94,7 +94,9 @@ async def post_room_message(
         recipient_id=recipient_id,
         content=req.content,
         message_type=req.message_type or "text",
-        media_url=req.media_url
+        media_url=req.media_url,
+        status="sent",
+        client_message_id=req.client_message_id if (req.client_message_id and len(req.client_message_id) <= 64) else None,
     )
     db.add(msg_obj)
 
@@ -404,6 +406,7 @@ async def get_chat_history(
         formatted_msgs.append({
             "message_id": m.id,
             "id": m.id,
+            "client_message_id": m.client_message_id or m.id,
             "sender_id": m.sender_id,
             "recipient_id": m.recipient_id,
             "content": m.content,
@@ -411,7 +414,9 @@ async def get_chat_history(
             "media_url": m.media_url,
             "timestamp": iso_str,
             "created_at": iso_str,
-            "status": "sent"
+            "status": m.status or "sent",
+            "delivered_at": m.delivered_at.isoformat() if m.delivered_at else None,
+            "read_at": m.read_at.isoformat() if m.read_at else None,
         })
 
     next_cursor = formatted_msgs[-1]["message_id"] if formatted_msgs else None
@@ -450,12 +455,22 @@ async def compute_user_unread_counts(db: AsyncSession, user_id: str) -> dict:
     dm_room_ids = []
     fid_by_room = {}
     for c in connections:
-        fid = c.user_id_2 if c.user_id_1 in user_aliases else c.user_id_1
+        if c.user_id_1 in user_aliases:
+            my_alias = c.user_id_1
+            fid = c.user_id_2
+        else:
+            my_alias = c.user_id_2
+            fid = c.user_id_1
         if fid:
-            sorted_uids = sorted([user_id, str(fid)])
-            r_id = f"dm_{sorted_uids[0]}_{sorted_uids[1]}"
+            # 1. Primary connection-based room ID (matches Flutter app room computation)
+            r_id = f"dm_{sorted([str(my_alias), str(fid)])[0]}_{sorted([str(my_alias), str(fid)])[1]}"
             dm_room_ids.append(r_id)
             fid_by_room[r_id] = str(fid)
+            # 2. Raw caller user_id variant for test/client compatibility
+            r_id_raw = f"dm_{sorted([user_id, str(fid)])[0]}_{sorted([user_id, str(fid)])[1]}"
+            if r_id_raw != r_id:
+                dm_room_ids.append(r_id_raw)
+                fid_by_room[r_id_raw] = str(fid)
 
     all_user_rooms = sorted(list(set(group_room_ids + dm_room_ids)))
     if not all_user_rooms:
@@ -527,6 +542,7 @@ async def sync_chat_history(
         formatted_msgs.append({
             "message_id": m.id,
             "id": m.id,
+            "client_message_id": m.client_message_id or m.id,
             "sender_id": m.sender_id,
             "recipient_id": m.recipient_id,
             "content": m.content,
@@ -534,7 +550,9 @@ async def sync_chat_history(
             "media_url": m.media_url,
             "timestamp": iso_str,
             "created_at": iso_str,
-            "status": "sent"
+            "status": m.status or "sent",
+            "delivered_at": m.delivered_at.isoformat() if m.delivered_at else None,
+            "read_at": m.read_at.isoformat() if m.read_at else None,
         })
 
     next_cursor = formatted_msgs[-1]["message_id"] if formatted_msgs else None
@@ -571,6 +589,28 @@ async def mark_room_read(
             last_read_at=now_utc
         )
         db.add(new_rs)
+
+    # Monotonically mark messages in room as read
+    if payload.last_read_message_id:
+        try:
+            from sqlalchemy import update
+            lr_stmt = select(ChatMessage).where(ChatMessage.id == payload.last_read_message_id)
+            lr_msg = (await db.execute(lr_stmt)).scalars().first()
+            cutoff = lr_msg.created_at if lr_msg else None
+            upd = (
+                update(ChatMessage)
+                .where(
+                    ChatMessage.room_id == room_id,
+                    ChatMessage.sender_id != user_id,
+                    ChatMessage.status != "read"
+                )
+            )
+            if cutoff:
+                upd = upd.where(ChatMessage.created_at <= cutoff)
+            await db.execute(upd.values(status="read", read_at=now_utc))
+        except Exception as e:
+            logger.debug(f"ChatMessage mark_room_read update note: {e}")
+
     await db.commit()
     return {"status": "success", "room_id": room_id}
 

@@ -6,6 +6,14 @@ import warnings
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", message=".*google.*")
+
+# Phase B: High-concurrency async runtime configuration (uvloop where supported)
+try:
+    # pyrefly: ignore[missing-import]
+    import uvloop
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+except (ImportError, AttributeError):
+    pass
 from typing import Optional
 from datetime import datetime
 from contextlib import asynccontextmanager

@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     POSTGRES_PASSWORD: str = Field(default="root")
     POSTGRES_DB: str = Field(default="shakti_db")
     POSTGRES_SSL: bool = Field(default=False)
+    # Bounded connection pool for Cloud Run horizontal scaling
+    DB_POOL_SIZE: int = Field(default=15)
+    DB_MAX_OVERFLOW: int = Field(default=20)
+    DB_POOL_TIMEOUT: float = Field(default=30.0)
+    DB_POOL_RECYCLE: int = Field(default=1800)
 
     # API Keys
     GEMINI_API_KEY: str = Field(default="")
@@ -64,6 +69,7 @@ class Settings(BaseSettings):
     # Redis Caching Layer Config
     REDIS_URL: str = Field(default="")
     REDIS_ENABLED: bool = Field(default=True)
+    REDIS_MAX_CONNECTIONS: int = Field(default=25)
     REDIS_SOCKET_TIMEOUT: float = Field(default=2.0)
     REDIS_REQUIRED_FOR_OTP: bool = Field(default=False)
     OTP_TTL_SECONDS: int = Field(default=300)

@@ -38,4 +38,8 @@ phonenumbers>=8.13.0
 # Database Migrations
 alembic>=1.13.0
 
+# High-concurrency async runtime & fast HTTP parser (uvloop enabled on Linux/Cloud Run)
+uvloop>=0.19.0; sys_platform != "win32"
+httptools>=0.6.1
+
 

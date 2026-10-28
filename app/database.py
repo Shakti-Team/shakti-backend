@@ -56,10 +56,10 @@ else:
         database_url,
         echo=False,
         pool_pre_ping=True,
-        pool_size=30,
-        max_overflow=50,
-        pool_timeout=30.0,
-        pool_recycle=1800,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT,
+        pool_recycle=settings.DB_POOL_RECYCLE,
         connect_args=connect_args,
     )
 
@@ -85,10 +85,21 @@ async def init_db() -> bool:
                         await conn.execute(text(f"ALTER TABLE community_posts ADD COLUMN {col}"))
                     except Exception:
                         pass
+                for col in [
+                    "status VARCHAR(32) DEFAULT 'sent'",
+                    "client_message_id VARCHAR(64)",
+                    "delivered_at TIMESTAMP",
+                    "read_at TIMESTAMP",
+                ]:
+                    try:
+                        await conn.execute(text(f"ALTER TABLE chat_messages ADD COLUMN {col}"))
+                    except Exception:
+                        pass
                 try:
                     await conn.execute(text("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255)"))
                 except Exception:
                     pass
+
             logger.info("✅ Local SQLite database tables initialized.")
             return True
         # Ensure all tables (including community_circles and circle_members) exist
@@ -185,9 +196,16 @@ async def init_db() -> bool:
             "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS enabled BOOLEAN DEFAULT TRUE",
             "ALTER TABLE location_permissions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW()",
 
-            # Chat messages optimization
+            # Chat messages optimization & Phase D durability
+            "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'sent'",
+            "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS client_message_id VARCHAR(64)",
+            "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMP",
+            "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMP",
             "CREATE INDEX IF NOT EXISTS ix_chat_messages_room_created_desc ON chat_messages (room_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_room_status ON chat_messages (room_id, status)",
+            "CREATE INDEX IF NOT EXISTS ix_chat_messages_client_msg_id ON chat_messages (client_message_id)",
         ]
+
         try:
             async with engine.begin() as m_conn:
                 from sqlalchemy import text
