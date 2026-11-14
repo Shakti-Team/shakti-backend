@@ -71,7 +71,7 @@ async def lifespan(app: FastAPI):
     settings.validate_production_security()
 
     # Startup
-    logger.info("Starting up Shakti Safety Backend (PostgreSQL + Redis)...")
+    logger.info("Starting up KSHVO Safety Backend (PostgreSQL + Redis)...")
     bg_tasks = []
 
     async def _async_startup_tasks():
@@ -126,7 +126,7 @@ async def lifespan(app: FastAPI):
     # Shutdown
     for t in bg_tasks:
         t.cancel()
-    logger.info("Shutting down Shakti Safety Backend...")
+    logger.info("Shutting down KSHVO Safety Backend...")
     try:
         await close_redis()
         await close_db()
@@ -134,8 +134,8 @@ async def lifespan(app: FastAPI):
         logger.error(f"Shutdown error: {e}")
 
 api_app = FastAPI(
-    title="Shakti Safety App Backend",
-    description="FastAPI Backend for Shakti: AI-Powered Women Safety Application (PostgreSQL)",
+    title="KSHVO Safety App Backend",
+    description="FastAPI Backend for KSHVO: AI-Powered Women Safety & Universal Protection Platform (PostgreSQL)",
     version="2.0.0",
     docs_url="/api/docs",
     redoc_url="/api/redoc",
@@ -222,11 +222,11 @@ api_app.mount("/uploads/community", StaticFiles(directory=COMMUNITY_UPLOAD_DIR),
 @api_app.api_route("/", methods=["GET", "HEAD"], tags=["Root"])
 async def root():
     return {
-        "service": "Shakti Safety Backend API",
+        "service": "KSHVO Safety Backend API",
         "version": "2.0.0",
         "database": "PostgreSQL",
         "status": "operational",
-        "message": "Welcome to Shakti - AI-Powered Women Safety Platform",
+        "message": "Welcome to KSHVO - AI-Powered Women Safety Platform",
         "documentation": "/api/docs",
         "health_check": "/health",
         "timestamp": datetime.utcnow().isoformat()
@@ -238,7 +238,7 @@ async def health_check():
     health_status = {
         "status": "healthy",
         "timestamp": datetime.utcnow().isoformat(),
-        "service": "Shakti Safety Backend",
+        "service": "KSHVO Safety Backend",
         "version": "2.0.0",
         "uptime": "operational",
         "components": {
@@ -266,7 +266,7 @@ async def health_check():
 @api_app.get("/api/info", tags=["Root"])
 async def api_info():
     return {
-        "name": "Shakti Safety Backend",
+        "name": "KSHVO Safety Backend",
         "version": "2.0.0",
         "database": "PostgreSQL",
         "description": "AI-Powered Women Safety Platform with real-time features",
